@@ -1,4 +1,6 @@
-use crate::builder::detector::{NodeProjectConfig, PackageManager};
+use crate::builder::detector::{
+    DetectedRuntime, NodeProjectConfig, PackageManager, PythonPackageManager, PythonProjectConfig,
+};
 use std::fmt::Write;
 
 pub struct DockerfileGenerator;
@@ -100,6 +102,67 @@ impl DockerfileGenerator {
         );
 
         dockerfile
+    }
+
+    /// Generates a hardened, multi-stage Dockerfile for a detected Python web service.
+    pub fn generate_python(config: &PythonProjectConfig, python_version: Option<&str>) -> String {
+        let version = python_version.unwrap_or("3.12-slim");
+        let mut dockerfile = String::with_capacity(1024);
+
+        let copy_and_install = match config.package_manager {
+            PythonPackageManager::Pip => format!(
+                "COPY requirements.txt ./\n\
+                RUN pip install --upgrade pip && {install_cmd}\n",
+                install_cmd = config.install_command
+            ),
+            PythonPackageManager::Pyproject => format!(
+                "COPY pyproject.toml ./\n\
+                COPY . .\n\
+                RUN pip install --upgrade pip && {install_cmd}\n",
+                install_cmd = config.install_command
+            ),
+        };
+
+        let _ = writeln!(
+            dockerfile,
+            "# Stage 1: Builder\n\
+            FROM python:{version} AS builder\n\
+            WORKDIR /app\n\
+            RUN python -m venv /opt/venv\n\
+            ENV PATH=\"/opt/venv/bin:$PATH\"\n\
+            {copy_and_install}"
+        );
+
+        let formatted_cmd = Self::format_cmd(&config.start_command);
+        let _ = writeln!(
+            dockerfile,
+            "# Stage 2: Production Runner\n\
+            FROM python:{version} AS runner\n\
+            WORKDIR /app\n\
+            ENV PYTHONDONTWRITEBYTECODE=1\n\
+            ENV PYTHONUNBUFFERED=1\n\
+            ENV PORT=3000\n\
+            ENV PATH=\"/opt/venv/bin:$PATH\"\n\
+            RUN useradd --create-home --shell /bin/bash appuser\n\
+            COPY --from=builder --chown=appuser:appuser /opt/venv /opt/venv\n\
+            COPY --chown=appuser:appuser . .\n\
+            USER appuser\n\
+            EXPOSE 3000\n\
+            HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
+              CMD python -c \"import urllib.request; urllib.request.urlopen('http://localhost:3000/health', timeout=2)\" || exit 1\n\
+            CMD {formatted_cmd}",
+        );
+
+        dockerfile
+    }
+
+    /// Resolves the final Dockerfile for any detected runtime (custom passthrough, Node.js, or Python).
+    pub fn resolve(runtime: &DetectedRuntime) -> String {
+        match runtime {
+            DetectedRuntime::CustomDockerfile(raw) => raw.clone(),
+            DetectedRuntime::Node(cfg) => Self::generate(cfg, None),
+            DetectedRuntime::Python(cfg) => Self::generate_python(cfg, None),
+        }
     }
 
     fn format_cmd(start_command: &str) -> String {
