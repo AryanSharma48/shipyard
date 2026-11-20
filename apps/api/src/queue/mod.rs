@@ -1,10 +1,12 @@
 pub mod memory;
+pub mod sqs;
 
 use crate::error::ApiError;
 use crate::store::BoxFuture;
 use chrono::{DateTime, Utc};
 pub use memory::MemoryJobQueue;
 use serde::{Deserialize, Serialize};
+pub use sqs::SqsJobQueue;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -16,6 +18,8 @@ pub struct BuildJob {
     pub branch: String,
     pub repo_url: String,
     pub enqueued_at: DateTime<Utc>,
+    #[serde(skip)]
+    pub receipt_handle: Option<String>,
 }
 
 impl BuildJob {
@@ -34,6 +38,7 @@ impl BuildJob {
             branch,
             repo_url,
             enqueued_at: Utc::now(),
+            receipt_handle: None,
         }
     }
 }
@@ -41,4 +46,7 @@ impl BuildJob {
 pub trait JobQueue: Send + Sync {
     fn enqueue(&self, job: BuildJob) -> BoxFuture<'_, Result<(), ApiError>>;
     fn dequeue(&self) -> BoxFuture<'_, Result<Option<BuildJob>, ApiError>>;
+    fn ack(&self, _job: &BuildJob) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
