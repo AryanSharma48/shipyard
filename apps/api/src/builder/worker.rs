@@ -71,7 +71,7 @@ impl BuildWorker {
         };
 
         let result = self.execute_build(&job).await;
-        match result {
+        let outcome = match result {
             Ok(build) => {
                 let deployment = if let Some(adapter) = &self.adapter {
                     match crate::orchestrator::execute_deployment(
@@ -79,6 +79,8 @@ impl BuildWorker {
                         adapter,
                         job.project_id,
                         &job.commit_sha,
+                        None,
+                        Some(build.id),
                         None,
                     )
                     .await
@@ -93,17 +95,26 @@ impl BuildWorker {
                     None
                 };
 
-                Ok(Some((build, deployment)))
+                Some((build, deployment))
             }
             Err(err) => {
                 let reason = err.to_string();
+                let _ = self
+                    .store
+                    .save_build_logs(job.build_id, &[format!("Build failed: {reason}")])
+                    .await;
                 let failed_build = self
                     .store
                     .update_build_status(job.build_id, BuildStatus::Failed, None, Some(reason))
                     .await?;
-                Ok(Some((failed_build, None)))
+                Some((failed_build, None))
             }
-        }
+        };
+
+        // Acknowledge SQS message only after durable state persistence.
+        self.queue.ack(&job).await?;
+
+        Ok(outcome)
     }
 
     async fn execute_build(&self, job: &BuildJob) -> Result<Build, ApiError> {
@@ -125,6 +136,10 @@ impl BuildWorker {
         let result = self
             .runner
             .build_image(job.project_id, &job.commit_sha, &dockerfile)
+            .await?;
+
+        self.store
+            .save_build_logs(job.build_id, &result.logs)
             .await?;
 
         // 3. Transition: Building -> Succeeded with real container image digest

@@ -42,6 +42,7 @@ impl BuildStatus {
             (self, next),
             (BuildStatus::Queued, BuildStatus::Building)
                 | (BuildStatus::Queued, BuildStatus::Cancelled)
+                | (BuildStatus::Building, BuildStatus::Building)
                 | (BuildStatus::Building, BuildStatus::Succeeded)
                 | (BuildStatus::Building, BuildStatus::Failed)
                 | (BuildStatus::Building, BuildStatus::Cancelled)
@@ -61,6 +62,32 @@ pub struct Build {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub failure_reason: Option<String>,
+}
+
+pub const MAX_BUILD_LOG_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildLog {
+    pub build_id: Uuid,
+    pub content: String,
+    pub truncated: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Joins log lines and keeps the trailing `max_bytes` on a valid UTF-8 boundary so failure
+/// diagnostics at the end of a build are preserved without bloating storage.
+pub fn format_bounded_logs(lines: &[String], max_bytes: usize) -> (String, bool) {
+    let joined = lines.join("\n");
+    if joined.len() <= max_bytes {
+        return (joined, false);
+    }
+
+    let mut start = joined.len() - max_bytes;
+    while start < joined.len() && !joined.is_char_boundary(start) {
+        start += 1;
+    }
+
+    (joined[start..].to_string(), true)
 }
 
 #[derive(Debug, Clone, Deserialize)]

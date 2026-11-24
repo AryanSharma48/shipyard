@@ -7,22 +7,19 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 pub enum TargetType {
     #[default]
-    HostedEcs,
-    CustomerAwsEcs,
+    AwsAppRunner,
 }
 
 impl TargetType {
     pub fn as_str(&self) -> &'static str {
         match self {
-            TargetType::HostedEcs => "hosted_ecs",
-            TargetType::CustomerAwsEcs => "customer_aws_ecs",
+            TargetType::AwsAppRunner => "aws_app_runner",
         }
     }
 
     pub fn parse(value: &str) -> Result<Self, ApiError> {
         match value {
-            "hosted_ecs" => Ok(TargetType::HostedEcs),
-            "customer_aws_ecs" => Ok(TargetType::CustomerAwsEcs),
+            "aws_app_runner" => Ok(TargetType::AwsAppRunner),
             other => Err(ApiError::Internal(format!(
                 "Invalid deployment target_type in persistence layer: '{other}'"
             ))),
@@ -109,9 +106,12 @@ impl DeploymentStatus {
 pub struct Deployment {
     pub id: Uuid,
     pub project_id: Uuid,
+    pub build_id: Option<Uuid>,
+    pub environment: String,
     pub commit_sha: String,
     pub target_type: TargetType,
     pub status: DeploymentStatus,
+    pub target_url: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -121,6 +121,8 @@ pub struct Deployment {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateDeploymentRequest {
     pub project_id: Uuid,
+    pub build_id: Option<Uuid>,
+    pub environment: Option<String>,
     pub commit_sha: String,
     pub target_type: Option<TargetType>,
 }
@@ -130,6 +132,14 @@ impl CreateDeploymentRequest {
         if self.commit_sha.trim().is_empty() {
             return Err(ApiError::BadRequest(
                 "Commit SHA cannot be empty".to_string(),
+            ));
+        }
+
+        if let Some(env) = &self.environment
+            && env.trim().is_empty()
+        {
+            return Err(ApiError::BadRequest(
+                "Environment cannot be empty".to_string(),
             ));
         }
 

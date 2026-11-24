@@ -47,9 +47,10 @@ impl MockRuntimeAdapter {
 }
 
 impl RuntimeAdapter for MockRuntimeAdapter {
-    fn deploy(&self, deployment: &Deployment) -> BoxFuture<'_, Result<(), ApiError>> {
+    fn deploy(&self, deployment: &Deployment) -> BoxFuture<'_, Result<Option<String>, ApiError>> {
         let fails = self.should_fail.load(Ordering::SeqCst);
         let dep_id = deployment.id;
+        let project_id = deployment.project_id;
 
         Box::pin(async move {
             if fails {
@@ -57,7 +58,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                     "Mock adapter failed to deploy deployment '{dep_id}'"
                 )))
             } else {
-                Ok(())
+                Ok(Some(format!("https://{project_id}.mock.shipyard.local")))
             }
         })
     }

@@ -1,7 +1,10 @@
 pub mod postgres;
 
 use crate::error::ApiError;
-use crate::models::{Build, BuildStatus, Deployment, DeploymentStatus, Project};
+use crate::models::{
+    Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
+    format_bounded_logs,
+};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -38,6 +41,11 @@ pub trait ProjectStore: Send + Sync {
         status: DeploymentStatus,
         failure_reason: Option<String>,
     ) -> BoxFuture<'_, Result<Deployment, ApiError>>;
+    fn set_deployment_target_url(
+        &self,
+        id: Uuid,
+        target_url: String,
+    ) -> BoxFuture<'_, Result<Deployment, ApiError>>;
 
     fn create_build(&self, build: Build) -> BoxFuture<'_, Result<Build, ApiError>>;
     fn get_build(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Build>, ApiError>>;
@@ -52,6 +60,12 @@ pub trait ProjectStore: Send + Sync {
         image_digest: Option<String>,
         failure_reason: Option<String>,
     ) -> BoxFuture<'_, Result<Build, ApiError>>;
+    fn save_build_logs(
+        &self,
+        build_id: Uuid,
+        lines: &[String],
+    ) -> BoxFuture<'_, Result<BuildLog, ApiError>>;
+    fn get_build_logs(&self, build_id: Uuid) -> BoxFuture<'_, Result<Option<BuildLog>, ApiError>>;
 
     fn is_delivery_processed(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>>;
     fn record_delivery(&self, delivery_id: String) -> BoxFuture<'_, Result<(), ApiError>>;
@@ -62,6 +76,7 @@ pub struct MemoryProjectStore {
     projects: Arc<RwLock<HashMap<Uuid, Project>>>,
     deployments: Arc<RwLock<HashMap<Uuid, Deployment>>>,
     builds: Arc<RwLock<HashMap<Uuid, Build>>>,
+    build_logs: Arc<RwLock<HashMap<Uuid, BuildLog>>>,
     processed_deliveries: Arc<RwLock<HashSet<String>>>,
 }
 
@@ -71,6 +86,7 @@ impl MemoryProjectStore {
             projects: Arc::new(RwLock::new(HashMap::new())),
             deployments: Arc::new(RwLock::new(HashMap::new())),
             builds: Arc::new(RwLock::new(HashMap::new())),
+            build_logs: Arc::new(RwLock::new(HashMap::new())),
             processed_deliveries: Arc::new(RwLock::new(HashSet::new())),
         }
     }
@@ -129,13 +145,14 @@ impl ProjectStore for MemoryProjectStore {
     ) -> BoxFuture<'_, Result<Deployment, ApiError>> {
         Box::pin(async move {
             let mut lock = self.deployments.write().await;
-            if lock
-                .values()
-                .any(|d| d.project_id == deployment.project_id && d.status.is_active())
-            {
+            if lock.values().any(|d| {
+                d.project_id == deployment.project_id
+                    && d.environment == deployment.environment
+                    && d.status.is_active()
+            }) {
                 return Err(ApiError::Conflict(format!(
-                    "Project '{}' already has an active deployment in progress",
-                    deployment.project_id
+                    "Project '{}' already has an active deployment in progress in environment '{}'",
+                    deployment.project_id, deployment.environment
                 )));
             }
             lock.insert(deployment.id, deployment.clone());
@@ -205,10 +222,12 @@ impl ProjectStore for MemoryProjectStore {
 
             let updated = deployment.clone();
             let project_id = updated.project_id;
+            let environment = updated.environment.clone();
 
             if new_status == DeploymentStatus::Healthy {
                 for other in lock.values_mut() {
                     if other.project_id == project_id
+                        && other.environment == environment
                         && other.id != id
                         && other.status == DeploymentStatus::Healthy
                     {
@@ -218,6 +237,21 @@ impl ProjectStore for MemoryProjectStore {
             }
 
             Ok(updated)
+        })
+    }
+
+    fn set_deployment_target_url(
+        &self,
+        id: Uuid,
+        target_url: String,
+    ) -> BoxFuture<'_, Result<Deployment, ApiError>> {
+        Box::pin(async move {
+            let mut lock = self.deployments.write().await;
+            let deployment = lock.get_mut(&id).ok_or_else(|| {
+                ApiError::NotFound(format!("Deployment with ID '{id}' not found"))
+            })?;
+            deployment.target_url = Some(target_url);
+            Ok(deployment.clone())
         })
     }
 
@@ -295,6 +329,32 @@ impl ProjectStore for MemoryProjectStore {
             }
 
             Ok(build.clone())
+        })
+    }
+
+    fn save_build_logs(
+        &self,
+        build_id: Uuid,
+        lines: &[String],
+    ) -> BoxFuture<'_, Result<BuildLog, ApiError>> {
+        let (content, truncated) = format_bounded_logs(lines, MAX_BUILD_LOG_BYTES);
+        Box::pin(async move {
+            let entry = BuildLog {
+                build_id,
+                content,
+                truncated,
+                updated_at: Utc::now(),
+            };
+            let mut lock = self.build_logs.write().await;
+            lock.insert(build_id, entry.clone());
+            Ok(entry)
+        })
+    }
+
+    fn get_build_logs(&self, build_id: Uuid) -> BoxFuture<'_, Result<Option<BuildLog>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.build_logs.read().await;
+            Ok(lock.get(&build_id).cloned())
         })
     }
 

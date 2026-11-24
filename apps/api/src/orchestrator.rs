@@ -17,6 +17,8 @@ pub async fn execute_deployment(
     project_id: Uuid,
     commit_sha: &str,
     target_type: Option<TargetType>,
+    build_id: Option<Uuid>,
+    environment: Option<&str>,
 ) -> Result<Deployment, ApiError> {
     // 1. Verify target project exists
     store
@@ -24,21 +26,42 @@ pub async fn execute_deployment(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{project_id}' not found")))?;
 
-    // Check if there is a previous Healthy release to revert to on failure
+    if let Some(bid) = build_id {
+        let build = store
+            .get_build(bid)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Build with ID '{bid}' not found")))?;
+        if build.project_id != project_id {
+            return Err(ApiError::BadRequest(format!(
+                "Build '{bid}' does not belong to project '{project_id}'"
+            )));
+        }
+    }
+
+    let env_name = environment
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .unwrap_or("production")
+        .to_string();
+
+    // Check if there is a previous Healthy release in this environment to revert to on failure
     let previous_healthy = store
         .list_deployments_by_project(project_id)
         .await?
         .into_iter()
-        .find(|d| d.status == DeploymentStatus::Healthy);
+        .find(|d| d.environment == env_name && d.status == DeploymentStatus::Healthy);
 
     // 2. Initialize Queued deployment record
     let now = Utc::now();
     let deployment = Deployment {
         id: Uuid::new_v4(),
         project_id,
+        build_id,
+        environment: env_name,
         commit_sha: commit_sha.trim().to_string(),
         target_type: target_type.unwrap_or_default(),
         status: DeploymentStatus::Queued,
+        target_url: None,
         created_at: now,
         started_at: None,
         finished_at: None,
@@ -52,16 +75,23 @@ pub async fn execute_deployment(
         .update_deployment_status(saved.id, DeploymentStatus::Deploying, None)
         .await?;
 
-    // 4. Trigger runtime adapter deploy
-    if let Err(err) = adapter.deploy(&deploying).await {
-        return handle_failure_and_auto_rollback(
-            store,
-            adapter,
-            saved.id,
-            err.to_string(),
-            previous_healthy.as_ref(),
-        )
-        .await;
+    // 4. Trigger runtime adapter deploy and persist live target_url if returned
+    let target_url = match adapter.deploy(&deploying).await {
+        Ok(url) => url,
+        Err(err) => {
+            return handle_failure_and_auto_rollback(
+                store,
+                adapter,
+                saved.id,
+                err.to_string(),
+                previous_healthy.as_ref(),
+            )
+            .await;
+        }
+    };
+
+    if let Some(url) = target_url {
+        store.set_deployment_target_url(saved.id, url).await?;
     }
 
     // 5. Transition: Deploying -> Verifying and run health gate
@@ -118,7 +148,11 @@ pub async fn execute_rollback(
         .list_deployments_by_project(deployment.project_id)
         .await?
         .into_iter()
-        .find(|d| d.id != deployment_id && d.status == DeploymentStatus::Healthy);
+        .find(|d| {
+            d.id != deployment_id
+                && d.environment == deployment.environment
+                && d.status == DeploymentStatus::Healthy
+        });
 
     rollback_deployment_internal(store, adapter, deployment_id, previous_healthy.as_ref()).await
 }

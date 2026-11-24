@@ -1,5 +1,8 @@
 use crate::error::ApiError;
-use crate::models::{Build, BuildStatus, Deployment, DeploymentStatus, Project, TargetType};
+use crate::models::{
+    Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
+    TargetType, format_bounded_logs,
+};
 use crate::store::{BoxFuture, MemoryProjectStore, ProjectStore};
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -41,9 +44,12 @@ impl From<ProjectRow> for Project {
 struct DeploymentRow {
     id: Uuid,
     project_id: Uuid,
+    build_id: Option<Uuid>,
+    environment: String,
     commit_sha: String,
     target_type: String,
     status: String,
+    target_url: Option<String>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
@@ -55,14 +61,36 @@ impl DeploymentRow {
         Ok(Deployment {
             id: self.id,
             project_id: self.project_id,
+            build_id: self.build_id,
+            environment: self.environment,
             commit_sha: self.commit_sha,
             target_type: TargetType::parse(&self.target_type)?,
             status: DeploymentStatus::parse(&self.status)?,
+            target_url: self.target_url,
             created_at: self.created_at,
             started_at: self.started_at,
             finished_at: self.finished_at,
             failure_reason: self.failure_reason,
         })
+    }
+}
+
+#[derive(FromRow)]
+struct BuildLogRow {
+    build_id: Uuid,
+    content: String,
+    truncated: bool,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<BuildLogRow> for BuildLog {
+    fn from(row: BuildLogRow) -> Self {
+        Self {
+            build_id: row.build_id,
+            content: row.content,
+            truncated: row.truncated,
+            updated_at: row.updated_at,
+        }
     }
 }
 
@@ -309,39 +337,44 @@ impl ProjectStore for PgProjectStore {
                 SELECT id
                 FROM deployments
                 WHERE project_id = $1
+                  AND environment = $2
                   AND status IN ('queued', 'deploying', 'verifying')
                 LIMIT 1
                 FOR UPDATE
                 "#,
             )
             .bind(deployment.project_id)
+            .bind(&deployment.environment)
             .fetch_optional(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
             if active_id.is_some() {
                 return Err(ApiError::Conflict(format!(
-                    "Project '{}' already has an active deployment in progress",
-                    deployment.project_id
+                    "Project '{}' already has an active deployment in progress in environment '{}'",
+                    deployment.project_id, deployment.environment
                 )));
             }
 
             let row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 INSERT INTO deployments (
-                    id, project_id, commit_sha, target_type, status,
-                    failure_reason, created_at, started_at, finished_at
+                    id, project_id, build_id, environment, commit_sha, target_type, status,
+                    target_url, failure_reason, created_at, started_at, finished_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                RETURNING id, project_id, commit_sha, target_type, status,
-                          created_at, started_at, finished_at, failure_reason
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
+                          target_url, created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(deployment.id)
             .bind(deployment.project_id)
+            .bind(deployment.build_id)
+            .bind(&deployment.environment)
             .bind(&deployment.commit_sha)
             .bind(deployment.target_type.as_str())
             .bind(deployment.status.as_str())
+            .bind(&deployment.target_url)
             .bind(&deployment.failure_reason)
             .bind(deployment.created_at)
             .bind(deployment.started_at)
@@ -360,8 +393,8 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
-                SELECT id, project_id, commit_sha, target_type, status,
-                       created_at, started_at, finished_at, failure_reason
+                SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
+                       target_url, created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE id = $1
                 "#,
@@ -382,8 +415,8 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, DeploymentRow>(
                 r#"
-                SELECT id, project_id, commit_sha, target_type, status,
-                       created_at, started_at, finished_at, failure_reason
+                SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
+                       target_url, created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE project_id = $1
                 ORDER BY created_at DESC
@@ -409,8 +442,8 @@ impl ProjectStore for PgProjectStore {
 
             let current_row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
-                SELECT id, project_id, commit_sha, target_type, status,
-                       created_at, started_at, finished_at, failure_reason
+                SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
+                       target_url, created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE id = $1
                 FOR UPDATE
@@ -459,11 +492,13 @@ impl ProjectStore for PgProjectStore {
                     UPDATE deployments
                     SET status = 'superseded'
                     WHERE project_id = $1
-                      AND id <> $2
+                      AND environment = $2
+                      AND id <> $3
                       AND status = 'healthy'
                     "#,
                 )
                 .bind(current.project_id)
+                .bind(&current.environment)
                 .bind(id)
                 .execute(&mut *tx)
                 .await
@@ -478,8 +513,8 @@ impl ProjectStore for PgProjectStore {
                     finished_at = $4,
                     failure_reason = $5
                 WHERE id = $1
-                RETURNING id, project_id, commit_sha, target_type, status,
-                          created_at, started_at, finished_at, failure_reason
+                RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
+                          target_url, created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(id)
@@ -494,6 +529,32 @@ impl ProjectStore for PgProjectStore {
             tx.commit().await.map_err(map_sqlx_error)?;
 
             updated_row.into_domain()
+        })
+    }
+
+    fn set_deployment_target_url(
+        &self,
+        id: Uuid,
+        target_url: String,
+    ) -> BoxFuture<'_, Result<Deployment, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, DeploymentRow>(
+                r#"
+                UPDATE deployments
+                SET target_url = $2
+                WHERE id = $1
+                RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
+                          target_url, created_at, started_at, finished_at, failure_reason
+                "#,
+            )
+            .bind(id)
+            .bind(target_url)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| ApiError::NotFound(format!("Deployment with ID '{id}' not found")))?;
+
+            row.into_domain()
         })
     }
 
@@ -658,6 +719,53 @@ impl ProjectStore for PgProjectStore {
             tx.commit().await.map_err(map_sqlx_error)?;
 
             updated_row.into_domain()
+        })
+    }
+
+    fn save_build_logs(
+        &self,
+        build_id: Uuid,
+        lines: &[String],
+    ) -> BoxFuture<'_, Result<BuildLog, ApiError>> {
+        let (content, truncated) = format_bounded_logs(lines, MAX_BUILD_LOG_BYTES);
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, BuildLogRow>(
+                r#"
+                INSERT INTO build_logs (build_id, content, truncated, updated_at)
+                VALUES ($1, $2, $3, NOW())
+                ON CONFLICT (build_id) DO UPDATE
+                SET content = EXCLUDED.content,
+                    truncated = EXCLUDED.truncated,
+                    updated_at = NOW()
+                RETURNING build_id, content, truncated, updated_at
+                "#,
+            )
+            .bind(build_id)
+            .bind(content)
+            .bind(truncated)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.into())
+        })
+    }
+
+    fn get_build_logs(&self, build_id: Uuid) -> BoxFuture<'_, Result<Option<BuildLog>, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, BuildLogRow>(
+                r#"
+                SELECT build_id, content, truncated, updated_at
+                FROM build_logs
+                WHERE build_id = $1
+                "#,
+            )
+            .bind(build_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.map(Into::into))
         })
     }
 

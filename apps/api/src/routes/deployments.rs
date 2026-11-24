@@ -20,6 +20,8 @@ pub async fn create_deployment(
         payload.project_id,
         &payload.commit_sha,
         payload.target_type,
+        payload.build_id,
+        payload.environment.as_deref(),
     )
     .await?;
 

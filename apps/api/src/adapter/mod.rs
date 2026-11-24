@@ -7,7 +7,8 @@ use crate::store::BoxFuture;
 pub use mock::MockRuntimeAdapter;
 
 pub trait RuntimeAdapter: Send + Sync {
-    fn deploy(&self, deployment: &Deployment) -> BoxFuture<'_, Result<(), ApiError>>;
+    /// Deploys a release and optionally returns its live HTTPS target URL.
+    fn deploy(&self, deployment: &Deployment) -> BoxFuture<'_, Result<Option<String>, ApiError>>;
     fn check_health(&self, deployment: &Deployment) -> BoxFuture<'_, Result<bool, ApiError>>;
     fn rollback(
         &self,
