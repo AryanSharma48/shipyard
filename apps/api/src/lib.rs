@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod auth;
 pub mod builder;
 pub mod error;
 pub mod models;
@@ -9,7 +10,7 @@ pub mod store;
 
 use adapter::RuntimeAdapter;
 use axum::{
-    Router,
+    Router, middleware,
     routing::{get, post},
 };
 use queue::JobQueue;
@@ -22,6 +23,7 @@ pub struct AppState {
     pub adapter: Arc<dyn RuntimeAdapter>,
     pub queue: Arc<dyn JobQueue>,
     pub webhook_secret: String,
+    pub api_key: Option<String>,
 }
 
 impl AppState {
@@ -36,7 +38,20 @@ impl AppState {
             adapter,
             queue,
             webhook_secret,
+            api_key: None,
         }
+    }
+
+    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        self
+    }
+
+    pub fn with_queue(mut self, queue: Arc<dyn JobQueue>) -> Self {
+        self.queue = queue;
+        self
     }
 
     pub fn in_memory() -> Self {
@@ -47,6 +62,7 @@ impl AppState {
             adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret: secret,
+            api_key: None,
         }
     }
 
@@ -58,6 +74,7 @@ impl AppState {
             adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret: secret,
+            api_key: None,
         }
     }
 
@@ -67,6 +84,7 @@ impl AppState {
             adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret,
+            api_key: None,
         }
     }
 
@@ -78,6 +96,7 @@ impl AppState {
             adapter,
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret: secret,
+            api_key: None,
         }
     }
 
@@ -89,13 +108,17 @@ impl AppState {
             adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
             queue,
             webhook_secret: secret,
+            api_key: None,
         }
+    }
+
+    pub fn in_memory_with_api_key(api_key: String) -> Self {
+        Self::in_memory().with_api_key(Some(api_key))
     }
 }
 
 pub fn create_app(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(routes::health::health))
+    let protected = Router::new()
         .route(
             "/projects",
             post(routes::projects::create_project).get(routes::projects::list_projects),
@@ -119,9 +142,18 @@ pub fn create_app(state: AppState) -> Router {
             post(routes::deployments::rollback_deployment),
         )
         .route("/builds/{id}", get(routes::builds::get_build))
+        .route("/builds/{id}/logs", get(routes::builds::get_build_logs))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_api_key,
+        ));
+
+    Router::new()
+        .route("/health", get(routes::health::health))
         .route(
             "/webhooks/github",
             post(routes::webhooks::handle_github_webhook),
         )
+        .merge(protected)
         .with_state(state)
 }
