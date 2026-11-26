@@ -157,19 +157,41 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
     let project_builds = store.list_builds_by_project(project_id).await.unwrap();
     assert_eq!(project_builds.len(), 1);
 
+    let saved_logs = store
+        .save_build_logs(
+            build_id,
+            &["installing deps".to_string(), "pushed digest".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_logs.content, "installing deps\npushed digest");
+    assert!(!saved_logs.truncated);
+
     // 2. Run two deployments via shared orchestrator and verify Healthy -> Superseded
     let store_arc: Arc<dyn ProjectStore> = Arc::new(store.clone());
     let adapter: Arc<dyn shipyard_api::adapter::RuntimeAdapter> =
         Arc::new(MockRuntimeAdapter::new());
 
-    let first_dep = execute_deployment(&store_arc, &adapter, project_id, "sha-v1", None)
-        .await
-        .unwrap();
+    let first_dep = execute_deployment(
+        &store_arc,
+        &adapter,
+        project_id,
+        "sha-v1",
+        None,
+        Some(build_id),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(first_dep.status, DeploymentStatus::Healthy);
+    assert_eq!(first_dep.build_id, Some(build_id));
+    assert_eq!(first_dep.environment, "production");
+    assert!(first_dep.target_url.is_some());
 
-    let second_dep = execute_deployment(&store_arc, &adapter, project_id, "sha-v2", None)
-        .await
-        .unwrap();
+    let second_dep =
+        execute_deployment(&store_arc, &adapter, project_id, "sha-v2", None, None, None)
+            .await
+            .unwrap();
     assert_eq!(second_dep.status, DeploymentStatus::Healthy);
 
     let refreshed_first = store.get_deployment(first_dep.id).await.unwrap().unwrap();
@@ -179,9 +201,12 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
     let active_dep = Deployment {
         id: Uuid::new_v4(),
         project_id,
+        build_id: None,
+        environment: "production".to_string(),
         commit_sha: "sha-active".to_string(),
-        target_type: TargetType::HostedEcs,
+        target_type: TargetType::AwsAppRunner,
         status: DeploymentStatus::Queued,
+        target_url: None,
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,
@@ -192,9 +217,12 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
     let overlapping = Deployment {
         id: Uuid::new_v4(),
         project_id,
+        build_id: None,
+        environment: "production".to_string(),
         commit_sha: "sha-overlap".to_string(),
-        target_type: TargetType::HostedEcs,
+        target_type: TargetType::AwsAppRunner,
         status: DeploymentStatus::Queued,
+        target_url: None,
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,
@@ -261,12 +289,20 @@ async fn test_pg_control_plane_restart_durability() {
             .unwrap();
 
         store_instance_1
+            .save_build_logs(build_id, &["durable build log line".to_string()])
+            .await
+            .unwrap();
+
+        store_instance_1
             .create_deployment(Deployment {
                 id: deployment_id,
                 project_id,
+                build_id: Some(build_id),
+                environment: "production".to_string(),
                 commit_sha: "durability-sha-001".to_string(),
-                target_type: TargetType::HostedEcs,
+                target_type: TargetType::AwsAppRunner,
                 status: DeploymentStatus::Queued,
+                target_url: Some("https://durable.awsapprunner.com".to_string()),
                 created_at: now,
                 started_at: None,
                 finished_at: None,
@@ -287,14 +323,24 @@ async fn test_pg_control_plane_restart_durability() {
     assert!(recovered_build.is_some());
     assert_eq!(recovered_build.unwrap().status, BuildStatus::Queued);
 
+    let recovered_logs = store_instance_2
+        .get_build_logs(build_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_logs.content, "durable build log line");
+
     let recovered_deployment = store_instance_2
         .get_deployment(deployment_id)
         .await
+        .unwrap()
         .unwrap();
-    assert!(recovered_deployment.is_some());
+    assert_eq!(recovered_deployment.status, DeploymentStatus::Queued);
+    assert_eq!(recovered_deployment.build_id, Some(build_id));
+    assert_eq!(recovered_deployment.environment, "production");
     assert_eq!(
-        recovered_deployment.unwrap().status,
-        DeploymentStatus::Queued
+        recovered_deployment.target_url.as_deref(),
+        Some("https://durable.awsapprunner.com")
     );
 
     let delivery_still_recorded = store_instance_2
