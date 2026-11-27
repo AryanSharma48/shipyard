@@ -44,7 +44,7 @@ async fn test_create_deployment_success() {
     let payload = serde_json::json!({
         "project_id": project_id,
         "commit_sha": "a1b2c3d4e5f6",
-        "target_type": "hosted_ecs"
+        "target_type": "aws_app_runner"
     });
 
     let req = Request::builder()
@@ -60,8 +60,10 @@ async fn test_create_deployment_success() {
     let json = response_json(res.into_body()).await;
     assert_eq!(json["project_id"], project_id);
     assert_eq!(json["commit_sha"], "a1b2c3d4e5f6");
-    assert_eq!(json["target_type"], "hosted_ecs");
+    assert_eq!(json["environment"], "production");
+    assert_eq!(json["target_type"], "aws_app_runner");
     assert_eq!(json["status"], "healthy");
+    assert!(json["target_url"].as_str().unwrap().starts_with("https://"));
     assert!(json["id"].is_string());
     assert!(json["started_at"].is_string());
     assert!(json["finished_at"].is_string());
@@ -309,9 +311,12 @@ async fn test_overlapping_active_deployment_returns_conflict() {
     let active = Deployment {
         id: Uuid::new_v4(),
         project_id,
+        build_id: None,
+        environment: "production".to_string(),
         commit_sha: "sha-in-progress".to_string(),
-        target_type: TargetType::HostedEcs,
+        target_type: TargetType::AwsAppRunner,
         status: DeploymentStatus::Deploying,
+        target_url: None,
         created_at: chrono::Utc::now(),
         started_at: Some(chrono::Utc::now()),
         finished_at: None,
@@ -446,4 +451,137 @@ async fn test_manual_rollback_endpoint_transitions_failed_to_rolled_back() {
         .unwrap();
     let conflict_res = app.oneshot(conflict_req).await.unwrap();
     assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn test_environments_do_not_conflict_with_each_other() {
+    let state = AppState::in_memory();
+    let app = create_app(state.clone());
+    let project_id = Uuid::parse_str(&create_test_project(&app).await).unwrap();
+
+    // Active deployment in staging should not block production
+    state
+        .store
+        .create_deployment(Deployment {
+            id: Uuid::new_v4(),
+            project_id,
+            build_id: None,
+            environment: "staging".to_string(),
+            commit_sha: "sha-staging".to_string(),
+            target_type: TargetType::AwsAppRunner,
+            status: DeploymentStatus::Deploying,
+            target_url: None,
+            created_at: chrono::Utc::now(),
+            started_at: Some(chrono::Utc::now()),
+            finished_at: None,
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+
+    let payload = serde_json::json!({
+        "project_id": project_id,
+        "commit_sha": "sha-prod",
+        "environment": "production"
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/deployments")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let json = response_json(res.into_body()).await;
+    assert_eq!(json["environment"], "production");
+    assert_eq!(json["status"], "healthy");
+}
+
+#[tokio::test]
+async fn test_api_key_guard_protects_control_plane_but_allows_health_and_webhooks() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let state = AppState::in_memory_with_secret("hook-secret".to_string())
+        .with_api_key(Some("operator-secret-key".to_string()));
+    let app = create_app(state);
+
+    // 1. Protected route without Bearer token -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Protected route with wrong Bearer token -> 401
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Protected route with valid Bearer token -> 200
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .header(header::AUTHORIZATION, "Bearer operator-secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // 4. GET /health stays public
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // 5. Signed POST /webhooks/github stays accessible without Bearer token
+    let body = r#"{"zen":"ping"}"#;
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"hook-secret").unwrap();
+    mac.update(body.as_bytes());
+    let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+    let hook = app
+        .oneshot(
+            Request::builder()
+                .uri("/webhooks/github")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-github-event", "ping")
+                .header("x-hub-signature-256", sig)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hook.status(), StatusCode::OK);
 }
