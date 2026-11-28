@@ -1,4 +1,5 @@
 use shipyard_api::builder::BuildWorker;
+use shipyard_api::queue::SqsJobQueue;
 use shipyard_api::store::PgProjectStore;
 use shipyard_api::{AppState, create_app};
 use std::sync::Arc;
@@ -9,7 +10,8 @@ use tokio::net::TcpListener;
 async fn main() {
     let _ = dotenvy::dotenv();
 
-    let state = match std::env::var("DATABASE_URL") {
+    let api_key = std::env::var("SHIPYARD_API_KEY").ok();
+    let mut state = match std::env::var("DATABASE_URL") {
         Ok(db_url) if !db_url.trim().is_empty() => {
             let pg_store = PgProjectStore::connect(&db_url)
                 .await
@@ -19,13 +21,29 @@ async fn main() {
                 .await
                 .expect("Failed to run PostgreSQL migrations");
             println!("Connected to PostgreSQL and verified schema migrations");
-            AppState::with_store(Arc::new(pg_store))
+            AppState::with_store(Arc::new(pg_store)).with_api_key(api_key)
         }
         _ => {
             println!("DATABASE_URL not set; starting with in-memory store");
-            AppState::in_memory()
+            AppState::in_memory().with_api_key(api_key)
         }
     };
+
+    if let Ok(queue_url) = std::env::var("SQS_QUEUE_URL")
+        && !queue_url.trim().is_empty()
+    {
+        let sqs_queue = SqsJobQueue::from_env(queue_url.trim()).await;
+        state = state.with_queue(Arc::new(sqs_queue));
+        println!("Configured AWS SQS job queue");
+    } else {
+        println!("SQS_QUEUE_URL not set; using in-memory job queue");
+    }
+
+    if state.api_key.is_none() {
+        eprintln!(
+            "Warning: SHIPYARD_API_KEY is not set; control-plane endpoints are unauthenticated"
+        );
+    }
 
     let worker = BuildWorker::with_adapter(
         state.store.clone(),
