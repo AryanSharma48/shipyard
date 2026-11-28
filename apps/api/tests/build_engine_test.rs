@@ -6,10 +6,11 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use shipyard_api::adapter::MockRuntimeAdapter;
 use shipyard_api::builder::{
-    BuildWorker, ContainerRunner, DockerfileGenerator, MockContainerRunner, NodeDetector,
-    NodeProjectConfig, PackageManager,
+    BuildWorker, ContainerRunner, DetectedRuntime, DockerfileGenerator, MockContainerRunner,
+    NodeDetector, NodeProjectConfig, PackageManager, PythonDetector, PythonPackageManager,
+    PythonProjectConfig, detect_from_dir,
 };
-use shipyard_api::models::{Build, BuildStatus, DeploymentStatus, Project};
+use shipyard_api::models::{Build, BuildStatus, DeploymentStatus, Project, format_bounded_logs};
 use shipyard_api::queue::{BuildJob, JobQueue, MemoryJobQueue};
 use shipyard_api::store::{MemoryProjectStore, ProjectStore};
 use shipyard_api::{AppState, create_app};
@@ -307,8 +308,16 @@ async fn test_build_worker_automated_deployment_success() {
     assert!(triggered_deployment.is_some());
     let dep = triggered_deployment.unwrap();
     assert_eq!(dep.project_id, project_id);
+    assert_eq!(dep.build_id, Some(build_id));
+    assert_eq!(dep.environment, "production");
     assert_eq!(dep.commit_sha, "commit-deploy-999");
     assert_eq!(dep.status, DeploymentStatus::Healthy);
+    assert!(dep.target_url.as_deref().unwrap().starts_with("https://"));
+
+    // Verify persisted build logs
+    let logs = store.get_build_logs(build_id).await.unwrap().unwrap();
+    assert!(!logs.truncated);
+    assert!(logs.content.contains("Reading Dockerfile"));
 
     // Verify store has the deployment persisted
     let deployments = store.list_deployments_by_project(project_id).await.unwrap();
@@ -581,4 +590,395 @@ async fn test_build_worker_with_custom_runner_and_logs() {
     assert_eq!(finished.status, BuildStatus::Succeeded);
     assert!(finished.image_digest.is_some());
     assert!(finished.image_digest.unwrap().starts_with("sha256:"));
+}
+
+#[test]
+fn test_format_bounded_logs_truncates_tail_on_utf8_boundary() {
+    let lines = vec!["🚀".repeat(20), "final-error-line".to_string()];
+    let (content, truncated) = format_bounded_logs(&lines, 25);
+    assert!(truncated);
+    assert!(content.len() <= 25);
+    assert!(content.ends_with("final-error-line"));
+}
+
+#[tokio::test]
+async fn test_get_build_logs_route() {
+    use http_body_util::BodyExt;
+
+    let store = Arc::new(MemoryProjectStore::new());
+    let queue = Arc::new(MemoryJobQueue::new());
+    let state = AppState::new(
+        store.clone(),
+        Arc::new(MockRuntimeAdapter::new()),
+        queue.clone(),
+        "secret".to_string(),
+    );
+    let app = create_app(state);
+
+    let project_id = Uuid::new_v4();
+    let build_id = Uuid::new_v4();
+    store
+        .create_build(Build {
+            id: build_id,
+            project_id,
+            commit_sha: "logs-sha".to_string(),
+            branch: "main".to_string(),
+            status: BuildStatus::Queued,
+            image_digest: None,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+
+    // Queued build returns empty logs
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/builds/{build_id}/logs"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["content"], "");
+    assert_eq!(body["truncated"], false);
+
+    // After saving logs, route returns them
+    store
+        .save_build_logs(
+            build_id,
+            &["step 1".to_string(), "step 2 complete".to_string()],
+        )
+        .await
+        .unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/builds/{build_id}/logs"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["content"], "step 1\nstep 2 complete");
+
+    // Non-existent build returns 404
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/builds/{}/logs", Uuid::new_v4()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_build_worker_acknowledges_job_and_recovers_interrupted_building_state() {
+    use shipyard_api::error::ApiError;
+    use shipyard_api::store::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AckTrackingQueue {
+        inner: MemoryJobQueue,
+        ack_count: AtomicUsize,
+    }
+
+    impl JobQueue for AckTrackingQueue {
+        fn enqueue(&self, job: BuildJob) -> BoxFuture<'_, Result<(), ApiError>> {
+            self.inner.enqueue(job)
+        }
+
+        fn dequeue(&self) -> BoxFuture<'_, Result<Option<BuildJob>, ApiError>> {
+            self.inner.dequeue()
+        }
+
+        fn ack(&self, _job: &BuildJob) -> BoxFuture<'_, Result<(), ApiError>> {
+            self.ack_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let store = Arc::new(MemoryProjectStore::new());
+    let queue = Arc::new(AckTrackingQueue {
+        inner: MemoryJobQueue::new(),
+        ack_count: AtomicUsize::new(0),
+    });
+    let worker = BuildWorker::new(store.clone(), queue.clone());
+
+    let project_id = Uuid::new_v4();
+    let build_id = Uuid::new_v4();
+
+    // Simulate a build left in `building` state after a prior worker crash
+    store
+        .create_build(Build {
+            id: build_id,
+            project_id,
+            commit_sha: "recover-sha-123".to_string(),
+            branch: "main".to_string(),
+            status: BuildStatus::Building,
+            image_digest: None,
+            created_at: chrono::Utc::now(),
+            started_at: Some(chrono::Utc::now()),
+            finished_at: None,
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+
+    queue
+        .enqueue(BuildJob::new(
+            build_id,
+            project_id,
+            "recover-sha-123".to_string(),
+            "main".to_string(),
+            "https://github.com/org/repo".to_string(),
+        ))
+        .await
+        .unwrap();
+
+    let recovered = worker.process_one_job().await.unwrap().unwrap();
+    assert_eq!(recovered.status, BuildStatus::Succeeded);
+    assert!(recovered.image_digest.is_some());
+    assert_eq!(queue.ack_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_sqs_job_queue_enqueue_dequeue_and_ack_over_http() {
+    use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+    use shipyard_api::queue::SqsJobQueue;
+    use std::collections::VecDeque;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockSqsState {
+        messages: Mutex<VecDeque<(String, String)>>,
+        deleted_handles: Mutex<Vec<String>>,
+    }
+
+    async fn sqs_handler(
+        State(state): State<Arc<MockSqsState>>,
+        headers: HeaderMap,
+        raw_body: axum::body::Bytes,
+    ) -> Json<serde_json::Value> {
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(content_type, "application/x-amz-json-1.0");
+
+        let body: serde_json::Value = serde_json::from_slice(&raw_body).unwrap();
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=test-key/"));
+        assert!(auth.contains("/ap-southeast-2/sqs/aws4_request"));
+
+        let target = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+
+        match target {
+            "AmazonSQS.SendMessage" => {
+                let msg_body = body["MessageBody"].as_str().unwrap().to_string();
+                let handle = format!("rh-{}", Uuid::new_v4());
+                state.messages.lock().await.push_back((msg_body, handle));
+                Json(serde_json::json!({ "MessageId": "msg-1" }))
+            }
+            "AmazonSQS.ReceiveMessage" => {
+                if let Some((msg_body, handle)) = state.messages.lock().await.pop_front() {
+                    Json(serde_json::json!({
+                        "Messages": [{
+                            "MessageId": "msg-1",
+                            "ReceiptHandle": handle,
+                            "Body": msg_body
+                        }]
+                    }))
+                } else {
+                    Json(serde_json::json!({}))
+                }
+            }
+            "AmazonSQS.DeleteMessage" => {
+                let handle = body["ReceiptHandle"].as_str().unwrap().to_string();
+                state.deleted_handles.lock().await.push(handle);
+                Json(serde_json::json!({}))
+            }
+            other => panic!("Unexpected SQS target: {other}"),
+        }
+    }
+
+    let sqs_state = Arc::new(MockSqsState::default());
+    let app = Router::new()
+        .route("/123456789012/shipyard-build-queue", post(sqs_handler))
+        .with_state(sqs_state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let queue_url = format!("http://{addr}/123456789012/shipyard-build-queue");
+    let sqs = SqsJobQueue::new(queue_url, "ap-southeast-2", "test-key", "test-secret", None);
+
+    let job = BuildJob::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "sqs-sha-123".to_string(),
+        "main".to_string(),
+        "https://github.com/org/repo".to_string(),
+    );
+
+    sqs.enqueue(job.clone()).await.unwrap();
+
+    let dequeued = sqs.dequeue().await.unwrap().unwrap();
+    assert_eq!(dequeued.build_id, job.build_id);
+    assert_eq!(dequeued.commit_sha, "sqs-sha-123");
+    assert!(dequeued.receipt_handle.is_some());
+
+    sqs.ack(&dequeued).await.unwrap();
+    let deleted = sqs_state.deleted_handles.lock().await;
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0], dequeued.receipt_handle.unwrap());
+
+    assert!(sqs.dequeue().await.unwrap().is_none());
+}
+
+#[test]
+fn test_python_detector_fastapi_django_and_pyproject() {
+    let fastapi = PythonDetector::detect(
+        Some("fastapi==0.115.0\nuvicorn[standard]"),
+        None,
+        &["app/main.py"],
+    )
+    .unwrap();
+    assert_eq!(fastapi.package_manager, PythonPackageManager::Pip);
+    assert_eq!(
+        fastapi.install_command,
+        "pip install --no-cache-dir -r requirements.txt"
+    );
+    assert_eq!(
+        fastapi.start_command,
+        "uvicorn app.main:app --host 0.0.0.0 --port 3000"
+    );
+
+    let django = PythonDetector::detect(
+        None,
+        Some("[project]\nname = \"web\"\ndependencies = [\"django>=5.0\", \"gunicorn\"]"),
+        &["manage.py", "mysite/wsgi.py"],
+    )
+    .unwrap();
+    assert_eq!(django.package_manager, PythonPackageManager::Pyproject);
+    assert_eq!(django.install_command, "pip install --no-cache-dir .");
+    assert_eq!(
+        django.start_command,
+        "gunicorn mysite.wsgi:application --bind 0.0.0.0:3000"
+    );
+
+    assert!(PythonDetector::detect(None, None, &[]).is_err());
+}
+
+#[test]
+fn test_dockerfile_generator_python_hardened() {
+    let config = PythonProjectConfig {
+        package_manager: PythonPackageManager::Pip,
+        install_command: "pip install --no-cache-dir -r requirements.txt".to_string(),
+        start_command: "uvicorn main:app --host 0.0.0.0 --port 3000".to_string(),
+    };
+
+    let dockerfile = DockerfileGenerator::generate_python(&config, None);
+    assert!(dockerfile.contains("FROM python:3.12-slim AS builder"));
+    assert!(dockerfile.contains("RUN python -m venv /opt/venv"));
+    assert!(dockerfile.contains("USER appuser"));
+    assert!(dockerfile.contains("EXPOSE 3000"));
+    assert!(dockerfile.contains("HEALTHCHECK"));
+    assert!(dockerfile.contains(
+        "CMD [\"uvicorn\", \"main:app\", \"--host\", \"0.0.0.0\", \"--port\", \"3000\"]"
+    ));
+}
+
+#[test]
+fn test_detect_from_dir_custom_dockerfile_passthrough_node_python_and_unsupported() {
+    let base = std::env::temp_dir().join(format!("shipyard-detect-{}", Uuid::new_v4()));
+
+    // 1. Custom Dockerfile wins over package.json / requirements.txt
+    let custom_dir = base.join("custom");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(
+        custom_dir.join("Dockerfile"),
+        "FROM golang:1.23-alpine\nCMD [\"./server\"]\n",
+    )
+    .unwrap();
+    std::fs::write(custom_dir.join("package.json"), r#"{"name":"ignored"}"#).unwrap();
+
+    let detected = detect_from_dir(&custom_dir).unwrap();
+    assert!(matches!(detected, DetectedRuntime::CustomDockerfile(_)));
+    assert_eq!(
+        DockerfileGenerator::resolve(&detected),
+        "FROM golang:1.23-alpine\nCMD [\"./server\"]\n"
+    );
+
+    // 2. Node lockfile detection (pnpm-lock.yaml without packageManager field)
+    let node_dir = base.join("node-pnpm");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    std::fs::write(
+        node_dir.join("package.json"),
+        r#"{"name":"api","scripts":{"build":"tsc","start":"node dist/index.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(node_dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'").unwrap();
+
+    let detected_node = detect_from_dir(&node_dir).unwrap();
+    match &detected_node {
+        DetectedRuntime::Node(cfg) => {
+            assert_eq!(cfg.package_manager, PackageManager::Pnpm);
+            assert_eq!(cfg.install_command, "pnpm install --frozen-lockfile");
+            assert_eq!(cfg.start_command, "pnpm start");
+        }
+        other => panic!("Expected Node runtime, got {other:?}"),
+    }
+    assert!(DockerfileGenerator::resolve(&detected_node).contains("FROM node:20-alpine"));
+
+    // 3. Python nested app/main.py detection
+    let py_dir = base.join("py-fastapi");
+    std::fs::create_dir_all(py_dir.join("app")).unwrap();
+    std::fs::write(py_dir.join("requirements.txt"), "fastapi\nuvicorn\n").unwrap();
+    std::fs::write(py_dir.join("app/main.py"), "app = object()\n").unwrap();
+
+    let detected_py = detect_from_dir(&py_dir).unwrap();
+    match &detected_py {
+        DetectedRuntime::Python(cfg) => {
+            assert_eq!(
+                cfg.start_command,
+                "uvicorn app.main:app --host 0.0.0.0 --port 3000"
+            );
+        }
+        other => panic!("Expected Python runtime, got {other:?}"),
+    }
+    assert!(DockerfileGenerator::resolve(&detected_py).contains("FROM python:3.12-slim"));
+
+    // 4. Unsupported empty dir returns BadRequest
+    let empty_dir = base.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let err = detect_from_dir(&empty_dir).unwrap_err();
+    assert!(err.to_string().contains("Unsupported repository"));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
