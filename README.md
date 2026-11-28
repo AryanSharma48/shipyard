@@ -1,6 +1,6 @@
 # Shipyard Cloud
 
-A Rust-powered cloud-native deployment control plane for Node.js web services and APIs, providing reproducible releases, GitHub push-to-deploy webhooks, PostgreSQL persistence, health-gated rollouts, and verified host deployments on AWS infrastructure.
+A Rust-powered cloud-native deployment control plane for Node.js, Python, and custom-Dockerfile web services and APIs, providing reproducible releases, per-project runtime environment variables, GitHub push-to-deploy webhooks, PostgreSQL persistence, health-gated rollouts, and verified host deployments on AWS infrastructure.
 
 For the full product and architectural specification, see [PRD.md](PRD.md).
 
@@ -31,7 +31,7 @@ flowchart TD
     API --> Queue[JobQueue - Memory / SQS]
     Queue --> Worker[BuildWorker - NodeDetector + DockerfileGenerator]
     Worker --> Orch[Deploy Orchestrator]
-    Orch --> Adapter[RuntimeAdapter - Mock / ECS Fargate]
+    Orch --> Adapter[RuntimeAdapter - Mock / AWS App Runner]
     Adapter --> Gate{Health Verification}
     Gate -->|Pass| Healthy[Healthy Release]
     Gate -->|Fail| AutoRB[Auto-Rollback to Prior Healthy Release]
@@ -45,7 +45,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Control Plane API** | Rust, Axum, Tokio | Asynchronous HTTP API, state machines, and webhook signature verification |
 | **Persistence** | PostgreSQL (Neon), SQLx | Connection-pooled storage (`PgProjectStore`) and embedded schema migrations |
-| **Build Engine** | Rust (`NodeDetector`, `DockerfileGenerator`) | Package manager detection (`npm`, `pnpm`, `yarn`) and hardened multi-stage Dockerfiles |
+| **Build Engine** | Rust + AWS CodeBuild | Auto-detects Node.js (`npm`, `pnpm`, `yarn`) and Python, supports custom `Dockerfile`s, and builds hardened images |
 | **CI/CD** | GitHub Actions | Automated formatting, testing (`cargo test --locked`), and release packaging |
 | **Compute** | AWS EC2 (Ubuntu 24.04) | Hosts `shipyard.service` supervised by systemd behind Caddy HTTPS |
 | **Artifacts** | Amazon S3 | Private bucket (`shipyard-artifacts-123`) storing release binaries by commit SHA |
@@ -63,7 +63,8 @@ flowchart TD
 | `GET` | `/projects/{id}` | Retrieve a single project by UUID |
 | `GET` | `/projects/{id}/builds` | List builds for a project |
 | `GET` | `/builds/{id}` | Retrieve a build record and image digest (`sha256:...`) |
-| `POST` | `/deployments` | Trigger a deployment (`project_id`, `commit_sha`, optional `target_type`) |
+| `GET` | `/builds/{id}/logs` | Retrieve bounded build logs stored in PostgreSQL |
+| `POST` | `/deployments` | Trigger a deployment (`project_id`, `commit_sha`, optional `build_id`, `environment`, `target_type`) |
 | `GET` | `/deployments/{id}` | Retrieve deployment state and diagnostic `failure_reason` |
 | `GET` | `/projects/{id}/deployments` | List deployment history for a project |
 | `POST` | `/deployments/{id}/rollback` | Trigger rollback for a `failed` deployment (`Failed -> RollingBack -> RolledBack`) |
@@ -86,6 +87,8 @@ Copy `.env.example` to `.env`:
 ```env
 DATABASE_URL=postgresql://<user>:<password>@<host>/<db>?sslmode=require
 GITHUB_WEBHOOK_SECRET=<your-webhook-secret>
+SHIPYARD_API_KEY=<operator-bearer-token>
+SQS_QUEUE_URL=https://sqs.<region>.amazonaws.com/<account-id>/shipyard-build-queue
 ```
 
 When `DATABASE_URL` is set, `shipyard-api` automatically runs embedded migrations from `apps/api/migrations/` on startup and persists all projects, builds, deployments, and processed webhook delivery IDs in PostgreSQL.
@@ -134,5 +137,5 @@ GitHub Actions executes CI, uploads the Linux release binary to S3, and runs `/o
 | **Milestone 1** | Infrastructure & CI/CD Foundation (Rust API, GitHub Actions CI/Release, S3 artifacts, SSM EC2 deploy) | Completed |
 | **Milestone 2** | Control Plane Domain & Build Engine (Projects/Builds/Deployments REST API, GitHub webhooks, `NodeDetector`, `DockerfileGenerator`, `BuildWorker`, auto-rollback) | Completed |
 | **Milestone 3** | PostgreSQL Persistence & Database Migrations (`sqlx::migrate!`, `PgProjectStore` on Neon, restart durability, overlapping-deployment guard) | Completed |
-| **Milestone 4** | AWS ECS/Fargate & SQS Integration (`SqsJobQueue`, `EcsRuntimeAdapter`, ECR digest publishing, `infra/` definitions) | Next |
-| **Milestone 5** | Dashboard & Observability (`apps/web/` React + TypeScript + Vite UI, CloudWatch log aggregation) | Planned |
+| **Milestone 4** | AWS App Runner, CodeBuild & SQS Integration (`SqsJobQueue`, `AppRunnerRuntimeAdapter`, CodeBuild -> ECR, Node/Python + custom `Dockerfile`, per-project env vars, Terraform `infra/`) | In Progress |
+| **Milestone 5** | Dashboard, Hybrid Observability & GitHub OAuth (`apps/web/` React + TypeScript + Vite UI, env var editor, CloudWatch runtime logs, GitHub OAuth) | Planned |
