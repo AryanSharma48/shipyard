@@ -25,6 +25,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct MockEcsServiceRecord {
     service_name: String,
+    service_arn: String,
     task_def_arn: String,
     desired_count: u64,
     status: String,
@@ -106,6 +107,14 @@ async fn mock_ecs_rpc(
                 Json(json!({ "taskDefinition": { "taskDefinitionArn": arn } })),
             )
         }
+        "AmazonEC2ContainerServiceV20141113.ListServices" => {
+            let services = state.services.lock().await;
+            let arns: Vec<Value> = services
+                .values()
+                .map(|svc| Value::String(svc.service_arn.clone()))
+                .collect();
+            (StatusCode::OK, Json(json!({ "serviceArns": arns })))
+        }
         "AmazonEC2ContainerServiceV20141113.DescribeServices" => {
             let services = state.services.lock().await;
             let requested = body
@@ -115,11 +124,16 @@ async fn mock_ecs_rpc(
                 .unwrap_or_default();
             let list: Vec<Value> = requested
                 .iter()
-                .filter_map(|name| name.as_str())
-                .filter_map(|name| services.get(name))
+                .filter_map(|id| id.as_str())
+                .filter_map(|id| {
+                    services
+                        .values()
+                        .find(|svc| svc.service_name == id || svc.service_arn == id)
+                })
                 .map(|svc| {
                     json!({
                         "serviceName": svc.service_name,
+                        "serviceArn": svc.service_arn,
                         "taskDefinition": svc.task_def_arn,
                         "desiredCount": svc.desired_count,
                         "status": svc.status,
@@ -135,6 +149,9 @@ async fn mock_ecs_rpc(
                 .and_then(|v| v.as_str())
                 .unwrap_or("shipyard-svc")
                 .to_string();
+            let service_arn = format!(
+                "arn:aws:ecs:ap-southeast-2:123456789012:service/shipyard-cluster/{service_name}"
+            );
             let task_def_arn = body
                 .get("taskDefinition")
                 .and_then(|v| v.as_str())
@@ -147,6 +164,7 @@ async fn mock_ecs_rpc(
 
             let record = MockEcsServiceRecord {
                 service_name: service_name.clone(),
+                service_arn: service_arn.clone(),
                 task_def_arn: task_def_arn.clone(),
                 desired_count,
                 status: "ACTIVE".to_string(),
@@ -161,6 +179,7 @@ async fn mock_ecs_rpc(
                 Json(json!({
                     "service": {
                         "serviceName": service_name,
+                        "serviceArn": service_arn,
                         "taskDefinition": task_def_arn,
                         "desiredCount": desired_count,
                         "status": "ACTIVE",
@@ -193,6 +212,7 @@ async fn mock_ecs_rpc(
                 Json(json!({
                     "service": {
                         "serviceName": svc.service_name,
+                        "serviceArn": svc.service_arn,
                         "taskDefinition": svc.task_def_arn,
                         "desiredCount": svc.desired_count,
                         "status": svc.status,
@@ -208,9 +228,9 @@ async fn mock_ecs_rpc(
             let services = state.services.lock().await;
             let arns = match services.get(service_name) {
                 Some(svc) if svc.desired_count > 0 => {
-                    vec![json!(
-                        "arn:aws:ecs:ap-southeast-2:123456789012:task/shipyard-cluster/task-1"
-                    )]
+                    vec![json!(format!(
+                        "arn:aws:ecs:ap-southeast-2:123456789012:task/shipyard-cluster/{service_name}"
+                    ))]
                 }
                 _ => Vec::new(),
             };
@@ -218,16 +238,22 @@ async fn mock_ecs_rpc(
         }
         "AmazonEC2ContainerServiceV20141113.DescribeTasks" => {
             let services = state.services.lock().await;
+            let req_task_arn = body
+                .get("tasks")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let svc_name = req_task_arn.rsplit('/').next().unwrap_or("");
             let task_def = services
-                .values()
-                .next()
+                .get(svc_name)
                 .map(|s| s.task_def_arn.clone())
                 .unwrap_or_default();
             (
                 StatusCode::OK,
                 Json(json!({
                     "tasks": [{
-                        "taskArn": "arn:aws:ecs:ap-southeast-2:123456789012:task/shipyard-cluster/task-1",
+                        "taskArn": req_task_arn,
                         "taskDefinitionArn": task_def,
                         "lastStatus": "RUNNING",
                         "attachments": [{
@@ -632,4 +658,93 @@ async fn test_ecs_missing_digest_fails_without_calling_aws() {
     assert!(mock_state.task_defs.lock().await.is_empty());
     assert!(mock_state.create_calls.lock().await.is_empty());
     assert!(mock_state.update_calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_ecs_graceful_shutdown_sleeps_all_running_services_and_wakes_on_next_request() {
+    let (port, mock_url, mock_state) = start_mock_ecs_server().await;
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+
+    let (proj_one, build_one) =
+        seed_project_and_build(&store, "app-one", "sha-one", Some("sha256:one111")).await;
+    let (proj_two, build_two) =
+        seed_project_and_build(&store, "app-two", "sha-two", Some("sha256:two222")).await;
+
+    let dep_one = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        proj_one.id,
+        "sha-one",
+        None,
+        Some(build_one.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    let dep_two = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        proj_two.id,
+        "sha-two",
+        None,
+        Some(build_two.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep_one.status, DeploymentStatus::Healthy);
+    assert_eq!(dep_two.status, DeploymentStatus::Healthy);
+
+    // Shutdown scales all active services to 0 even though the 15-min idle timeout hasn't elapsed.
+    let slept = adapter.sleep_all_services().await.unwrap();
+    assert_eq!(slept, 2);
+
+    {
+        let services = mock_state.services.lock().await;
+        assert_eq!(services.len(), 2);
+        assert!(services.values().all(|svc| svc.desired_count == 0));
+    }
+
+    // Boot a brand-new adapter (empty in-memory cache simulating fresh EC2 restart).
+    let rebooted_adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+    let app = create_app(AppState::new(
+        store,
+        rebooted_adapter,
+        Arc::new(shipyard_api::queue::MemoryJobQueue::new()),
+        "test-secret".to_string(),
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/apps/app-one/hello")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"hello-from-fargate-spot");
+
+    // Only app-one woke up; app-two stays parked at desiredCount == 0.
+    let services = mock_state.services.lock().await;
+    let one_svc = services
+        .values()
+        .find(|s| {
+            s.service_name
+                .contains(&proj_one.id.simple().to_string()[..8])
+        })
+        .unwrap();
+    let two_svc = services
+        .values()
+        .find(|s| {
+            s.service_name
+                .contains(&proj_two.id.simple().to_string()[..8])
+        })
+        .unwrap();
+    assert_eq!(one_svc.desired_count, 1);
+    assert_eq!(two_svc.desired_count, 0);
 }

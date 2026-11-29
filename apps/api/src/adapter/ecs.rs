@@ -782,6 +782,100 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             Ok(put_to_sleep)
         })
     }
+
+    fn sleep_all_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
+        let adapter = self.clone();
+
+        Box::pin(async move {
+            let mut service_arns = Vec::new();
+            let mut next_token: Option<String> = None;
+
+            for _ in 0..20 {
+                let mut payload = json!({ "cluster": adapter.config.cluster_name });
+                if let Some(token) = &next_token {
+                    payload["nextToken"] = Value::String(token.clone());
+                }
+                let list_resp = adapter.ecs_rpc("ListServices", &payload).await?;
+
+                if let Some(arns) = list_resp.get("serviceArns").and_then(|v| v.as_array()) {
+                    for arn in arns.iter().filter_map(|v| v.as_str()) {
+                        service_arns.push(arn.to_string());
+                    }
+                }
+
+                next_token = list_resp
+                    .get("nextToken")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string);
+                if next_token.is_none() {
+                    break;
+                }
+            }
+
+            let mut put_to_sleep = 0;
+            for chunk in service_arns.chunks(10) {
+                let desc_resp = adapter
+                    .ecs_rpc(
+                        "DescribeServices",
+                        &json!({
+                            "cluster": adapter.config.cluster_name,
+                            "services": chunk,
+                        }),
+                    )
+                    .await?;
+
+                let Some(services) = desc_resp.get("services").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+
+                for svc in services {
+                    let status = svc.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let desired = svc
+                        .get("desiredCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let service_id = svc
+                        .get("serviceName")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| svc.get("serviceArn").and_then(|v| v.as_str()));
+
+                    if status == "ACTIVE"
+                        && desired > 0
+                        && let Some(service_name) = service_id
+                    {
+                        match adapter
+                            .ecs_rpc(
+                                "UpdateService",
+                                &json!({
+                                    "cluster": adapter.config.cluster_name,
+                                    "service": service_name,
+                                    "desiredCount": 0,
+                                }),
+                            )
+                            .await
+                        {
+                            Ok(_) => put_to_sleep += 1,
+                            Err(err) => {
+                                eprintln!(
+                                    "Failed to scale ECS service '{service_name}' to 0 during shutdown: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut routes = adapter.routes.write().await;
+            for route in routes.values_mut() {
+                route.sleeping = true;
+                route.upstream_url = None;
+            }
+
+            Ok(put_to_sleep)
+        })
+    }
 }
 
 fn extract_task_eni_id(task: &Value) -> Option<String> {

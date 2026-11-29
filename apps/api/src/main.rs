@@ -119,6 +119,7 @@ async fn main() {
         }
     });
 
+    let shutdown_adapter = state.adapter.clone();
     let app = create_app(state);
 
     let listener = TcpListener::bind("127.0.0.1:3000")
@@ -127,7 +128,52 @@ async fn main() {
 
     println!("Shipyard API listening on http://127.0.0.1:3000");
 
-    axum::serve(listener, app).await.expect("Server failed");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("Server failed");
+
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        shutdown_adapter.sleep_all_services(),
+    )
+    .await
+    {
+        Ok(Ok(count)) => {
+            println!("Graceful shutdown: scaled {count} running ECS service(s) to 0");
+        }
+        Ok(Err(err)) => {
+            eprintln!("Graceful shutdown ECS cleanup error: {err}");
+        }
+        Err(_) => {
+            eprintln!("Graceful shutdown timed out waiting to scale ECS services to 0");
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 #[cfg(test)]

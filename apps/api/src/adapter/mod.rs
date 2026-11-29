@@ -34,4 +34,9 @@ pub trait RuntimeAdapter: Send + Sync {
     fn sleep_idle_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
         Box::pin(async { Ok(0) })
     }
+
+    /// Scales all active running services to 0 (used during graceful control-plane shutdown).
+    fn sleep_all_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
+        Box::pin(async { Ok(0) })
+    }
 }
