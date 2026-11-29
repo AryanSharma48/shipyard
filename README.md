@@ -1,91 +1,105 @@
 # Shipyard Cloud
 
-A Rust-powered cloud-native deployment control plane for Node.js, Python, and custom-Dockerfile web services and APIs, providing reproducible releases, per-project runtime environment variables, GitHub push-to-deploy webhooks, PostgreSQL persistence, health-gated rollouts, and verified host deployments on AWS infrastructure.
+A Rust-powered cloud-native deployment control plane that builds Node.js, Python, and custom-`Dockerfile` web services from GitHub to AWS (`CodeBuild -> ECR -> App Runner`) with scoped runtime environment variables, health-gated rollouts, and automatic rollback on failure.
 
-For the full product and architectural specification, see [PRD.md](PRD.md).
+> [!NOTE]
+> [PRD.md](PRD.md) is the canonical product specification, architecture reference, and milestone roadmap for Shipyard Cloud.
+
+---
+
+## Key Capabilities & Reliability Guarantees
+
+- **Zero-Config & Custom Container Builds:** Auto-detects **Node.js** (`npm`, `pnpm`, `yarn`) and **Python** (`requirements.txt` / `pyproject.toml` for FastAPI, Flask, Django, Gunicorn) to synthesize hardened, non-root multi-stage Dockerfiles with `HEALTHCHECK` probes, or passes through a repository-provided `Dockerfile` directly.
+- **Isolated AWS CodeBuild -> ECR Pipeline:** Untrusted repository builds never execute on the control plane host. `CodeBuildContainerRunner` triggers `shipyard-builder`, clones at the exact `commit_sha`, pushes to Amazon ECR (`shipyard-apps`), captures bounded CloudWatch Logs into PostgreSQL, and resolves immutable OCI image digests (`sha256:...`).
+- **Scoped & Redacted Runtime Env Vars:** Project/environment runtime variables (`PUT`, `GET`, `DELETE /projects/{id}/env`) are isolated by `(project_id, environment)` and masked (`********`) on every HTTP read so secrets never leak.
+- **Failure-Resilient Orchestration:** Supports SQS + Dead-Letter Queue (`shipyard-build-dlq`) recovery, HMAC-SHA256 webhook verification with `X-GitHub-Delivery` deduplication, per-environment overlapping-deployment conflict guards, and automated rollback (`Failed -> RollingBack -> RolledBack`) when health verification fails.
 
 ---
 
 ## Architecture
 
-Shipyard separates control plane self-deployment (GitHub Actions -> S3 -> AWS SSM -> EC2) from managed application deployments (GitHub Webhook -> Rust Control Plane -> Build Worker -> Runtime Adapter).
+Shipyard separates **managed application deployments** (`Pipeline B`) from **control plane self-deployment** (`Pipeline A`).
+
+### Managed Application Pipeline (Pipeline B)
 
 ```mermaid
 flowchart TD
-    Tag[Git Tag v*] --> CI[GitHub Actions: Test & Build]
-    CI --> S3[(Amazon S3)]
-    CI --> SSM[AWS Systems Manager]
-    SSM --> Host[EC2: /opt/shipyard/deploy.sh]
+    Webhook["GitHub Push (POST /webhooks/github)"] --> API["Shipyard Control Plane (Axum + Tokio)"]
+    API --> PG[("PostgreSQL / Neon (sqlx)")]
+    API --> Queue["JobQueue (Memory / AWS SQS + DLQ)"]
+    Queue --> Worker["BuildWorker + Runtime Detector"]
+    Worker --> CodeBuild["AWS CodeBuild (shipyard-builder)"]
+    CodeBuild --> ECR[("Amazon ECR (sha256 digest)")]
+    CodeBuild --> CWLogs["CloudWatch Build Logs -> PostgreSQL"]
+    Worker --> Orch["Deploy Orchestrator"]
+    Orch --> Adapter["RuntimeAdapter (Mock / AWS App Runner)"]
+    Adapter --> Gate{"Health Verification"}
+    Gate -->|Pass| Healthy["Healthy (Previous -> Superseded)"]
+    Gate -->|Fail| Rollback["Auto-Rollback to Prior Healthy Release"]
+```
+
+### Control Plane Self-Deployment (Pipeline A)
+
+```mermaid
+flowchart LR
+    Tag["Git Tag v*"] --> CI["GitHub Actions (fmt, test, release)"]
+    CI --> S3[("Amazon S3 (shipyard-artifacts-123)")]
+    CI --> SSM["AWS Systems Manager (SSM)"]
+    SSM --> Host["EC2 Ubuntu 24.04 (/opt/shipyard/deploy.sh)"]
     S3 -.->|Pull Binary| Host
-    Host --> Check{Health Check}
-    Check -->|Pass| Active[Deployment Confirmed]
-    Check -->|Fail| Rollback[Automatic Rollback]
-```
-
-### Managed Application Pipeline
-
-```mermaid
-flowchart TD
-    Webhook[POST /webhooks/github] --> API[Shipyard API - Axum/Tokio]
-    API --> PG[(PostgreSQL / Neon via sqlx)]
-    API --> Queue[JobQueue - Memory / SQS]
-    Queue --> Worker[BuildWorker - NodeDetector + DockerfileGenerator]
-    Worker --> Orch[Deploy Orchestrator]
-    Orch --> Adapter[RuntimeAdapter - Mock / AWS App Runner]
-    Adapter --> Gate{Health Verification}
-    Gate -->|Pass| Healthy[Healthy Release]
-    Gate -->|Fail| AutoRB[Auto-Rollback to Prior Healthy Release]
+    Host --> Probe{"GET /health"}
+    Probe -->|Pass| Live["shipyard.service Active"]
+    Probe -->|Fail| LocalRB["Restore Previous Binary"]
 ```
 
 ---
 
-## Technology Stack
+## Repository Layout & Tech Stack
 
-| Component | Technology | Role |
+```text
+shipyard-cloud/
+├── apps/
+│   └── api/                       # Rust / Axum control plane & build worker
+│       ├── migrations/            # Embedded SQLx PostgreSQL migrations (0001–0004)
+│       ├── src/
+│       │   ├── adapter/           # RuntimeAdapter trait & MockRuntimeAdapter
+│       │   ├── builder/           # Node/Python/Dockerfile detector, template generator, CodeBuild runner, worker
+│       │   ├── models/            # Project, Build, Deployment, Environment, EnvVar domain models
+│       │   ├── queue/             # JobQueue trait, MemoryJobQueue, SqsJobQueue
+│       │   ├── routes/            # Axum HTTP handlers (health, projects, env_vars, builds, deployments, webhooks)
+│       │   ├── store/             # ProjectStore trait, MemoryProjectStore, PgProjectStore
+│       │   ├── aws.rs             # Shared zero-SDK AWS SigV4 HTTP client & CloudWatch Logs reader
+│       │   ├── auth.rs            # Constant-time Bearer API key middleware
+│       │   └── orchestrator.rs    # Deployment & auto-rollback state machine
+│       └── tests/                 # Route, build engine, webhook, and PostgreSQL integration tests
+├── infra/                         # Terraform IaC (SQS + DLQ, ECR lifecycle, CodeBuild, App Runner IAM)
+└── .github/workflows/             # CI, tagged EC2 release, and Terraform workflows
+```
+
+| Layer | Technology | Purpose |
 | :--- | :--- | :--- |
-| **Control Plane API** | Rust, Axum, Tokio | Asynchronous HTTP API, state machines, and webhook signature verification |
-| **Persistence** | PostgreSQL (Neon), SQLx | Connection-pooled storage (`PgProjectStore`) and embedded schema migrations |
-| **Build Engine** | Rust + AWS CodeBuild | Auto-detects Node.js (`npm`, `pnpm`, `yarn`) and Python, supports custom `Dockerfile`s, and builds hardened images |
-| **CI/CD** | GitHub Actions | Automated formatting, testing (`cargo test --locked`), and release packaging |
-| **Compute** | AWS EC2 (Ubuntu 24.04) | Hosts `shipyard.service` supervised by systemd behind Caddy HTTPS |
-| **Artifacts** | Amazon S3 | Private bucket (`shipyard-artifacts-123`) storing release binaries by commit SHA |
-| **Deployment** | AWS Systems Manager (SSM) | Outbound HTTPS command execution (`/opt/shipyard/deploy.sh`) with local rollback |
+| **Control Plane API** | Rust 2024, Axum 0.8, Tokio | HTTP routes, state machine validation, webhook verification, background worker |
+| **Persistence** | PostgreSQL (Neon), SQLx 0.8 | Connection-pooled storage (`PgProjectStore`) and embedded migrations |
+| **AWS Integration** | Custom SigV4 (`reqwest`, `hmac`, `sha2`) | Lightweight JSON-RPC client for SQS, CodeBuild, ECR, CloudWatch Logs, and App Runner |
+| **Infrastructure** | Terraform (`infra/`) | Provisions SQS + DLQ, ECR repo & lifecycle policy, CodeBuild project, and IAM roles |
+| **Self-Deploy CI/CD** | GitHub Actions, S3, AWS SSM, systemd | Automated testing, release artifact upload, and health-checked EC2 updates |
 
 ---
 
-## API Reference
-
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| `GET` | `/health` | Control plane health probe (`{"status":"ok","service":"shipyard-api"}`) |
-| `POST` | `/projects` | Register a project (`name`, `repo_url`, optional `default_branch`) |
-| `GET` | `/projects` | List registered projects ordered by creation timestamp |
-| `GET` | `/projects/{id}` | Retrieve a single project by UUID |
-| `PUT` | `/projects/{id}/env` | Upsert project/environment runtime environment variables (returns masked values) |
-| `GET` | `/projects/{id}/env` | List masked runtime environment variables for a project/environment |
-| `DELETE` | `/projects/{id}/env/{key}` | Delete a runtime environment variable from a project/environment |
-| `GET` | `/projects/{id}/builds` | List builds for a project |
-| `GET` | `/builds/{id}` | Retrieve a build record and image digest (`sha256:...`) |
-| `GET` | `/builds/{id}/logs` | Retrieve bounded build logs stored in PostgreSQL |
-| `POST` | `/deployments` | Trigger a deployment (`project_id`, `commit_sha`, optional `build_id`, `environment`, `target_type`) |
-| `GET` | `/deployments/{id}` | Retrieve deployment state and diagnostic `failure_reason` |
-| `GET` | `/projects/{id}/deployments` | List deployment history for a project |
-| `POST` | `/deployments/{id}/rollback` | Trigger rollback for a `failed` deployment (`Failed -> RollingBack -> RolledBack`) |
-| `POST` | `/webhooks/github` | Verify `X-Hub-Signature-256`, deduplicate via `X-GitHub-Delivery`, and enqueue builds |
-
----
-
-## Local Development
+## Getting Started
 
 ### Prerequisites
 
-- Rust toolchain (stable, 2024 edition)
-- Cargo
-- Optional: PostgreSQL / Neon connection string in `.env` (falls back to `MemoryProjectStore` if `DATABASE_URL` is unset)
+- Rust toolchain (`1.93+`, 2024 edition) and Cargo
+- Optional: PostgreSQL / Neon connection string (`DATABASE_URL`)
+- Optional: AWS infrastructure provisioned via `infra/` (`SQS_QUEUE_URL`, `ECR_REPOSITORY_URL`, IAM credentials)
 
-### Environment Variables
+> [!TIP]
+> For local development and testing, `shipyard-api` requires zero external services. When `DATABASE_URL`, `SQS_QUEUE_URL`, and `ECR_REPOSITORY_URL` are unset, it automatically falls back to `MemoryProjectStore`, `MemoryJobQueue`, and `MockContainerRunner`.
 
-Copy `.env.example` to `.env`:
+### Configuration
+
+Copy `.env.example` to `.env` and fill in the services you want enabled:
 
 ```env
 DATABASE_URL=postgresql://<user>:<password>@<host>/<db>?sslmode=require
@@ -100,42 +114,76 @@ ECR_REPOSITORY_URL=<account-id>.dkr.ecr.<region>.amazonaws.com/shipyard-apps
 GITHUB_TOKEN=<optional-github-token-for-private-repos>
 ```
 
-When `DATABASE_URL` is set, `shipyard-api` automatically runs embedded migrations from `apps/api/migrations/` on startup and persists all projects, builds, deployments, and processed webhook delivery IDs in PostgreSQL.
-
-### Commands
+### Local Commands
 
 ```bash
-# Check code formatting
+# Start the control plane API and background worker (http://127.0.0.1:3000)
+cargo run
+
+# Verify formatting and strict Clippy lints
 cargo fmt --all -- --check
-
-# Format codebase automatically
-cargo fmt --all
-
-# Run Clippy lints
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all unit, route, build-engine, and PostgreSQL integration tests
+# Run all unit, route, build-engine, doctest, and PostgreSQL integration tests
 cargo test --workspace --locked
-
-# Start control plane locally (http://127.0.0.1:3000)
-cargo run
 
 # Build optimized release binary
 cargo build --release --locked
 ```
 
----
-
-## Release Procedure
-
-To trigger an automated deployment to EC2 via `.github/workflows/release.yml`:
+### Provision AWS Infrastructure (Optional)
 
 ```bash
-git tag v0.1.5
-git push origin v0.1.5
+terraform -chdir=infra init
+terraform -chdir=infra apply
 ```
 
-GitHub Actions executes CI, uploads the Linux release binary to S3, and runs `/opt/shipyard/deploy.sh` via AWS SSM with health verification and automatic local rollback.
+---
+
+## API Reference
+
+> [!IMPORTANT]
+> When `SHIPYARD_API_KEY` is configured, all control-plane endpoints below require `Authorization: Bearer <SHIPYARD_API_KEY>`. Only `GET /health` and HMAC-SHA256 verified `POST /webhooks/github` remain public.
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Control plane health probe (`{"status":"ok","service":"shipyard-api"}`) |
+| `POST` | `/projects` | Register a project (`name`, `repo_url`, optional `default_branch`) |
+| `GET` | `/projects` | List registered projects ordered by creation timestamp |
+| `GET` | `/projects/{id}` | Retrieve a single project by UUID |
+| `PUT` | `/projects/{id}/env` | Upsert project/environment runtime env vars (returns masked values) |
+| `GET` | `/projects/{id}/env` | List masked runtime env vars (`?environment=production` default) |
+| `DELETE` | `/projects/{id}/env/{key}` | Delete a runtime env var scoped to `?environment=` |
+| `GET` | `/projects/{id}/builds` | List builds for a project |
+| `GET` | `/builds/{id}` | Retrieve a build record and OCI image digest (`sha256:...`) |
+| `GET` | `/builds/{id}/logs` | Retrieve bounded build logs stored in PostgreSQL |
+| `POST` | `/deployments` | Trigger a deployment (`project_id`, `commit_sha`, optional `build_id`, `environment`, `target_type`) |
+| `GET` | `/deployments/{id}` | Retrieve deployment state, live `target_url`, and diagnostic `failure_reason` |
+| `GET` | `/projects/{id}/deployments` | List deployment history for a project |
+| `POST` | `/deployments/{id}/rollback` | Trigger rollback for a `failed` deployment (`Failed -> RollingBack -> RolledBack`) |
+| `POST` | `/webhooks/github` | Verify `X-Hub-Signature-256`, deduplicate via `X-GitHub-Delivery`, and enqueue builds |
+
+### Quick Example
+
+```bash
+# 1. Register a project
+curl -s -X POST http://127.0.0.1:3000/projects \
+  -H "Authorization: Bearer $SHIPYARD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"orders-api","repo_url":"https://github.com/org/orders-api"}'
+
+# 2. Configure masked runtime environment variables for production
+curl -s -X PUT "http://127.0.0.1:3000/projects/<PROJECT_ID>/env" \
+  -H "Authorization: Bearer $SHIPYARD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"environment":"production","variables":{"PORT":"3000","API_SECRET":"s3cr3t"}}'
+
+# 3. Trigger a deployment
+curl -s -X POST http://127.0.0.1:3000/deployments \
+  -H "Authorization: Bearer $SHIPYARD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"project_id":"<PROJECT_ID>","commit_sha":"a1b2c3d4","environment":"production"}'
+```
 
 ---
 
@@ -143,8 +191,8 @@ GitHub Actions executes CI, uploads the Linux release binary to S3, and runs `/o
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
-| **Milestone 1** | Infrastructure & CI/CD Foundation (Rust API, GitHub Actions CI/Release, S3 artifacts, SSM EC2 deploy) | Completed |
+| **Milestone 1** | Infrastructure & CI/CD Foundation (Axum health API, GitHub Actions CI/Release, S3 artifacts, SSM EC2 deploy) | Completed |
 | **Milestone 2** | Control Plane Domain & Build Engine (Projects/Builds/Deployments REST API, GitHub webhooks, `NodeDetector`, `DockerfileGenerator`, `BuildWorker`, auto-rollback) | Completed |
 | **Milestone 3** | PostgreSQL Persistence & Database Migrations (`sqlx::migrate!`, `PgProjectStore` on Neon, restart durability, overlapping-deployment guard) | Completed |
-| **Milestone 4** | AWS App Runner, CodeBuild & SQS Integration (`SqsJobQueue`, `AppRunnerRuntimeAdapter`, CodeBuild -> ECR, Node/Python + custom `Dockerfile`, per-project env vars, Terraform `infra/`) | In Progress |
+| **Milestone 4** | AWS App Runner, CodeBuild & SQS Integration (Terraform `infra/`, `SqsJobQueue`, `SHIPYARD_API_KEY` guard, Python & custom `Dockerfile` detection, scoped env vars API, shared SigV4 client, `CodeBuildContainerRunner` -> ECR; `AppRunnerRuntimeAdapter` remaining) | In Progress |
 | **Milestone 5** | Dashboard, Hybrid Observability & GitHub OAuth (`apps/web/` React + TypeScript + Vite UI, env var editor, CloudWatch runtime logs, GitHub OAuth) | Planned |
