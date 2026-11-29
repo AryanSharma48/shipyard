@@ -213,6 +213,10 @@ fn build_adapter(store: Arc<dyn ProjectStore>, mock_endpoint: &str) -> Arc<dyn R
         ecr_repository_url: "123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/shipyard-apps"
             .to_string(),
         ecr_access_role_arn: "arn:aws:iam::123456789012:role/shipyard-apprunner-ecr".to_string(),
+        auto_scaling_configuration_arn: Some(
+            "arn:aws:apprunner:ap-southeast-2:123456789012:autoscalingconfiguration/shipyard-capped/1/abc"
+                .to_string(),
+        ),
         apprunner_endpoint: format!("{mock_endpoint}/"),
         port: "3000".to_string(),
         health_check_path: "/health".to_string(),
@@ -308,6 +312,12 @@ async fn test_apprunner_first_deploy_creates_service_with_scoped_env_vars_and_pa
 
     let creates = mock_state.create_calls.lock().await;
     assert_eq!(creates.len(), 1);
+    assert_eq!(
+        creates[0]["AutoScalingConfigurationArn"].as_str(),
+        Some(
+            "arn:aws:apprunner:ap-southeast-2:123456789012:autoscalingconfiguration/shipyard-capped/1/abc"
+        )
+    );
     assert!(mock_state.update_calls.lock().await.is_empty());
 
     let image_repo = &creates[0]["SourceConfiguration"]["ImageRepository"];
@@ -383,6 +393,12 @@ async fn test_apprunner_second_deploy_updates_existing_service() {
     assert_eq!(mock_state.create_calls.lock().await.len(), 1);
     let updates = mock_state.update_calls.lock().await;
     assert_eq!(updates.len(), 1);
+    assert_eq!(
+        updates[0]["AutoScalingConfigurationArn"].as_str(),
+        Some(
+            "arn:aws:apprunner:ap-southeast-2:123456789012:autoscalingconfiguration/shipyard-capped/1/abc"
+        )
+    );
     assert_eq!(
         updates[0]["SourceConfiguration"]["ImageRepository"]["ImageIdentifier"].as_str(),
         Some("123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/shipyard-apps@sha256:222222")

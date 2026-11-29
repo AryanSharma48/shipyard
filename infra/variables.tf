@@ -27,3 +27,15 @@ variable "control_plane_iam_role_name" {
   type        = string
   default     = ""
 }
+
+variable "apprunner_max_instances" {
+  description = "Hard maximum number of container instances per App Runner service"
+  type        = number
+  default     = 2
+}
+
+variable "apprunner_max_concurrency" {
+  description = "Concurrent requests per container instance before App Runner scales out"
+  type        = number
+  default     = 100
+}

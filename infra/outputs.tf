@@ -23,6 +23,11 @@ output "apprunner_ecr_access_role_arn" {
   value       = aws_iam_role.apprunner_ecr_access.arn
 }
 
+output "apprunner_auto_scaling_configuration_arn" {
+  description = "App Runner capped auto-scaling configuration ARN"
+  value       = aws_apprunner_auto_scaling_configuration_version.default.arn
+}
+
 output "control_plane_policy_arn" {
   description = "IAM policy ARN to attach to the control plane EC2 role"
   value       = aws_iam_policy.control_plane.arn

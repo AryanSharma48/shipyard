@@ -171,6 +171,13 @@ resource "aws_iam_role_policy_attachment" "apprunner_ecr_access" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess"
 }
 
+resource "aws_apprunner_auto_scaling_configuration_version" "default" {
+  auto_scaling_configuration_name = "${var.project_prefix}-capped"
+  min_size                        = 1
+  max_size                        = var.apprunner_max_instances
+  max_concurrency                 = var.apprunner_max_concurrency
+}
+
 # --- Control Plane IAM Policy (attach to EC2 instance profile) ---
 
 resource "aws_iam_policy" "control_plane" {

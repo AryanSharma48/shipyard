@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub struct AppRunnerConfig {
     pub ecr_repository_url: String,
     pub ecr_access_role_arn: String,
+    pub auto_scaling_configuration_arn: Option<String>,
     pub apprunner_endpoint: String,
     pub port: String,
     pub health_check_path: String,
@@ -31,6 +32,7 @@ impl AppRunnerConfig {
         Self {
             ecr_repository_url: ecr_repository_url.into(),
             ecr_access_role_arn: ecr_access_role_arn.into(),
+            auto_scaling_configuration_arn: None,
             apprunner_endpoint: format!("https://apprunner.{region}.amazonaws.com/"),
             port: "3000".to_string(),
             health_check_path: "/health".to_string(),
@@ -119,6 +121,10 @@ impl AppRunnerRuntimeAdapter {
         } else {
             format!("/{trimmed_path}")
         };
+        config.auto_scaling_configuration_arn = config
+            .auto_scaling_configuration_arn
+            .map(|arn| arn.trim().to_string())
+            .filter(|arn| !arn.is_empty());
 
         Ok(Self {
             aws,
@@ -143,6 +149,8 @@ impl AppRunnerRuntimeAdapter {
         if let Some(path) = non_empty_env("APPRUNNER_HEALTH_CHECK_PATH") {
             config.health_check_path = path;
         }
+        config.auto_scaling_configuration_arn =
+            non_empty_env("APPRUNNER_AUTO_SCALING_CONFIGURATION_ARN");
         Self::new(AwsSigV4Client::new(credentials), store, config)
     }
 
@@ -348,33 +356,31 @@ impl RuntimeAdapter for AppRunnerRuntimeAdapter {
 
             let resp =
                 if let Some(service_arn) = adapter.find_service_by_name(&service_name).await? {
-                    adapter
-                        .apprunner_rpc(
-                            "UpdateService",
-                            &json!({
-                                "ServiceArn": service_arn,
-                                "SourceConfiguration": source_config,
-                            }),
-                        )
-                        .await?
+                    let mut payload = json!({
+                        "ServiceArn": service_arn,
+                        "SourceConfiguration": source_config,
+                    });
+                    if let Some(scaling_arn) = &adapter.config.auto_scaling_configuration_arn {
+                        payload["AutoScalingConfigurationArn"] = Value::String(scaling_arn.clone());
+                    }
+                    adapter.apprunner_rpc("UpdateService", &payload).await?
                 } else {
-                    adapter
-                        .apprunner_rpc(
-                            "CreateService",
-                            &json!({
-                                "ServiceName": service_name,
-                                "SourceConfiguration": source_config,
-                                "InstanceConfiguration": {
-                                    "Cpu": "256",
-                                    "Memory": "512",
-                                },
-                                "HealthCheckConfiguration": {
-                                    "Protocol": "HTTP",
-                                    "Path": adapter.config.health_check_path,
-                                },
-                            }),
-                        )
-                        .await?
+                    let mut payload = json!({
+                        "ServiceName": service_name,
+                        "SourceConfiguration": source_config,
+                        "InstanceConfiguration": {
+                            "Cpu": "256",
+                            "Memory": "512",
+                        },
+                        "HealthCheckConfiguration": {
+                            "Protocol": "HTTP",
+                            "Path": adapter.config.health_check_path,
+                        },
+                    });
+                    if let Some(scaling_arn) = &adapter.config.auto_scaling_configuration_arn {
+                        payload["AutoScalingConfigurationArn"] = Value::String(scaling_arn.clone());
+                    }
+                    adapter.apprunner_rpc("CreateService", &payload).await?
                 };
 
             let service_arn = resp
