@@ -12,7 +12,7 @@ pub mod store;
 use adapter::RuntimeAdapter;
 use axum::{
     Router, middleware,
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, post, put},
 };
 use queue::JobQueue;
 use std::sync::Arc;
@@ -168,6 +168,12 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/webhooks/github",
             post(routes::webhooks::handle_github_webhook),
+        )
+        .route("/apps/{project_ref}", any(routes::proxy::proxy_app_root))
+        .route("/apps/{project_ref}/", any(routes::proxy::proxy_app_root))
+        .route(
+            "/apps/{project_ref}/{*rest}",
+            any(routes::proxy::proxy_app_path),
         )
         .merge(protected)
         .with_state(state)

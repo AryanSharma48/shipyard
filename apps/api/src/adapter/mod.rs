@@ -1,11 +1,12 @@
-pub mod apprunner;
+pub mod ecs;
 pub mod mock;
 
 use crate::error::ApiError;
 use crate::models::Deployment;
 use crate::store::BoxFuture;
+use uuid::Uuid;
 
-pub use apprunner::{AppRunnerConfig, AppRunnerRuntimeAdapter};
+pub use ecs::{EcsConfig, EcsFargateRuntimeAdapter};
 pub use mock::MockRuntimeAdapter;
 
 pub trait RuntimeAdapter: Send + Sync {
@@ -18,5 +19,19 @@ pub trait RuntimeAdapter: Send + Sync {
         _previous_healthy: Option<&Deployment>,
     ) -> BoxFuture<'_, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Resolves the live container URL for `(project_id, environment)`, waking it if scaled to 0.
+    fn resolve_upstream(
+        &self,
+        _project_id: Uuid,
+        _environment: &str,
+    ) -> BoxFuture<'_, Result<Option<String>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Scales down services that exceeded the idle timeout and returns the count put to sleep.
+    fn sleep_idle_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
+        Box::pin(async { Ok(0) })
     }
 }

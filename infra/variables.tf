@@ -28,14 +28,8 @@ variable "control_plane_iam_role_name" {
   default     = ""
 }
 
-variable "apprunner_max_instances" {
-  description = "Hard maximum number of container instances per App Runner service"
+variable "ecs_container_port" {
+  description = "Default TCP port exposed by managed ECS Fargate containers"
   type        = number
-  default     = 2
-}
-
-variable "apprunner_max_concurrency" {
-  description = "Concurrent requests per container instance before App Runner scales out"
-  type        = number
-  default     = 100
+  default     = 3000
 }

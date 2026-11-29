@@ -147,10 +147,37 @@ resource "aws_codebuild_project" "builder" {
   }
 }
 
-# --- AWS App Runner ECR Access Role ---
+# --- Default VPC & Subnets (for Fargate Spot public tasks, no ALB cost) ---
 
-resource "aws_iam_role" "apprunner_ecr_access" {
-  name = "${var.project_prefix}-apprunner-ecr-access-role"
+data "aws_vpc" "default" {
+  default = true
+}
+
+data "aws_subnets" "default" {
+  filter {
+    name   = "vpc-id"
+    values = [data.aws_vpc.default.id]
+  }
+}
+
+# --- Amazon ECS Fargate Spot Runtime (PRD.md § 2.2, § 6 Milestone 4) ---
+
+resource "aws_ecs_cluster" "apps" {
+  name = "${var.project_prefix}-cluster"
+}
+
+resource "aws_ecs_cluster_capacity_providers" "apps" {
+  cluster_name       = aws_ecs_cluster.apps.name
+  capacity_providers = ["FARGATE_SPOT", "FARGATE"]
+
+  default_capacity_provider_strategy {
+    capacity_provider = "FARGATE_SPOT"
+    weight            = 1
+  }
+}
+
+resource "aws_iam_role" "ecs_task_execution" {
+  name = "${var.project_prefix}-ecs-task-execution-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -158,7 +185,7 @@ resource "aws_iam_role" "apprunner_ecr_access" {
       {
         Effect = "Allow"
         Principal = {
-          Service = "build.apprunner.amazonaws.com"
+          Service = "ecs-tasks.amazonaws.com"
         }
         Action = "sts:AssumeRole"
       }
@@ -166,16 +193,34 @@ resource "aws_iam_role" "apprunner_ecr_access" {
   })
 }
 
-resource "aws_iam_role_policy_attachment" "apprunner_ecr_access" {
-  role       = aws_iam_role.apprunner_ecr_access.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess"
+resource "aws_iam_role_policy_attachment" "ecs_task_execution" {
+  role       = aws_iam_role.ecs_task_execution.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-resource "aws_apprunner_auto_scaling_configuration_version" "default" {
-  auto_scaling_configuration_name = "${var.project_prefix}-capped"
-  min_size                        = 1
-  max_size                        = var.apprunner_max_instances
-  max_concurrency                 = var.apprunner_max_concurrency
+resource "aws_cloudwatch_log_group" "apps" {
+  name              = "/ecs/${var.project_prefix}-apps"
+  retention_in_days = 7
+}
+
+resource "aws_security_group" "apps" {
+  name        = "${var.project_prefix}-ecs-apps-sg"
+  description = "Allow inbound app traffic on ECS container port"
+  vpc_id      = data.aws_vpc.default.id
+
+  ingress {
+    from_port   = var.ecs_container_port
+    to_port     = var.ecs_container_port
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
 }
 
 # --- Control Plane IAM Policy (attach to EC2 instance profile) ---
@@ -217,14 +262,17 @@ resource "aws_iam_policy" "control_plane" {
         Resource = aws_ecr_repository.apps.arn
       },
       {
-        Effect   = "Allow"
-        Action   = ["apprunner:*"]
+        Effect = "Allow"
+        Action = [
+          "ecs:*",
+          "ec2:DescribeNetworkInterfaces"
+        ]
         Resource = "*"
       },
       {
         Effect   = "Allow"
         Action   = ["iam:PassRole"]
-        Resource = aws_iam_role.apprunner_ecr_access.arn
+        Resource = aws_iam_role.ecs_task_execution.arn
       },
       {
         Effect = "Allow"

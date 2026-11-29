@@ -7,18 +7,21 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 pub enum TargetType {
     #[default]
+    AwsEcsFargate,
     AwsAppRunner,
 }
 
 impl TargetType {
     pub fn as_str(&self) -> &'static str {
         match self {
+            TargetType::AwsEcsFargate => "aws_ecs_fargate",
             TargetType::AwsAppRunner => "aws_app_runner",
         }
     }
 
     pub fn parse(value: &str) -> Result<Self, ApiError> {
         match value {
+            "aws_ecs_fargate" => Ok(TargetType::AwsEcsFargate),
             "aws_app_runner" => Ok(TargetType::AwsAppRunner),
             other => Err(ApiError::Internal(format!(
                 "Invalid deployment target_type in persistence layer: '{other}'"

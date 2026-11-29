@@ -1,4 +1,4 @@
-use shipyard_api::adapter::AppRunnerRuntimeAdapter;
+use shipyard_api::adapter::{EcsFargateRuntimeAdapter, RuntimeAdapter};
 use shipyard_api::builder::{BuildWorker, CodeBuildContainerRunner};
 use shipyard_api::queue::SqsJobQueue;
 use shipyard_api::store::PgProjectStore;
@@ -46,21 +46,40 @@ async fn main() {
         );
     }
 
-    if let (Ok(ecr_url), Ok(role_arn)) = (
-        std::env::var("ECR_REPOSITORY_URL"),
-        std::env::var("APPRUNNER_ECR_ACCESS_ROLE_ARN"),
-    ) && !ecr_url.trim().is_empty()
-        && !role_arn.trim().is_empty()
-    {
-        let adapter =
-            AppRunnerRuntimeAdapter::from_env(state.store.clone(), ecr_url.trim(), role_arn.trim())
-                .expect("Failed to configure AppRunnerRuntimeAdapter");
-        state = state.with_adapter(Arc::new(adapter));
-        println!("Configured AWS App Runner runtime adapter");
-    } else {
-        println!(
-            "APPRUNNER_ECR_ACCESS_ROLE_ARN or ECR_REPOSITORY_URL not set; using MockRuntimeAdapter"
+    let ecs_configured = [
+        "ECR_REPOSITORY_URL",
+        "ECS_CLUSTER_NAME",
+        "ECS_TASK_EXECUTION_ROLE_ARN",
+        "ECS_SUBNET_IDS",
+        "ECS_SECURITY_GROUP_ID",
+    ]
+    .iter()
+    .all(|key| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()));
+
+    if ecs_configured {
+        let ecs_adapter: Arc<dyn RuntimeAdapter> = Arc::new(
+            EcsFargateRuntimeAdapter::from_env(state.store.clone())
+                .expect("Failed to configure EcsFargateRuntimeAdapter"),
         );
+        state = state.with_adapter(ecs_adapter.clone());
+        println!("Configured AWS ECS Fargate Spot runtime adapter with 15-min idle scale-to-zero");
+
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                match ecs_adapter.sleep_idle_services().await {
+                    Ok(count) if count > 0 => {
+                        println!("Scaled {count} idle ECS service(s) to 0");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("Idle ECS reaper error: {err}");
+                    }
+                }
+            }
+        });
+    } else {
+        println!("ECS runtime env vars not fully set; using MockRuntimeAdapter");
     }
 
     let worker = if let Ok(ecr_url) = std::env::var("ECR_REPOSITORY_URL")
