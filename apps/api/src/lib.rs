@@ -55,6 +55,11 @@ impl AppState {
         self
     }
 
+    pub fn with_adapter(mut self, adapter: Arc<dyn RuntimeAdapter>) -> Self {
+        self.adapter = adapter;
+        self
+    }
+
     pub fn in_memory() -> Self {
         let secret = std::env::var("GITHUB_WEBHOOK_SECRET")
             .unwrap_or_else(|_| "shipyard-test-secret".to_string());

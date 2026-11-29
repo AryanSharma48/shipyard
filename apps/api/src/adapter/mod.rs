@@ -1,9 +1,11 @@
+pub mod apprunner;
 pub mod mock;
 
 use crate::error::ApiError;
 use crate::models::Deployment;
 use crate::store::BoxFuture;
 
+pub use apprunner::{AppRunnerConfig, AppRunnerRuntimeAdapter};
 pub use mock::MockRuntimeAdapter;
 
 pub trait RuntimeAdapter: Send + Sync {

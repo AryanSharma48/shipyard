@@ -1,3 +1,4 @@
+use shipyard_api::adapter::AppRunnerRuntimeAdapter;
 use shipyard_api::builder::{BuildWorker, CodeBuildContainerRunner};
 use shipyard_api::queue::SqsJobQueue;
 use shipyard_api::store::PgProjectStore;
@@ -42,6 +43,23 @@ async fn main() {
     if state.api_key.is_none() {
         eprintln!(
             "Warning: SHIPYARD_API_KEY is not set; control-plane endpoints are unauthenticated"
+        );
+    }
+
+    if let (Ok(ecr_url), Ok(role_arn)) = (
+        std::env::var("ECR_REPOSITORY_URL"),
+        std::env::var("APPRUNNER_ECR_ACCESS_ROLE_ARN"),
+    ) && !ecr_url.trim().is_empty()
+        && !role_arn.trim().is_empty()
+    {
+        let adapter =
+            AppRunnerRuntimeAdapter::from_env(state.store.clone(), ecr_url.trim(), role_arn.trim())
+                .expect("Failed to configure AppRunnerRuntimeAdapter");
+        state = state.with_adapter(Arc::new(adapter));
+        println!("Configured AWS App Runner runtime adapter");
+    } else {
+        println!(
+            "APPRUNNER_ECR_ACCESS_ROLE_ARN or ECR_REPOSITORY_URL not set; using MockRuntimeAdapter"
         );
     }
 
