@@ -352,3 +352,103 @@ async fn test_pg_control_plane_restart_durability() {
     cleanup_project(&store_instance_2, project_id).await;
     cleanup_delivery(&store_instance_2, &delivery_id).await;
 }
+
+#[tokio::test]
+async fn test_pg_project_env_vars_crud_and_isolation() {
+    let Some(store) = get_pg_store().await else {
+        return;
+    };
+
+    let project_id = Uuid::new_v4();
+    let now = Utc::now();
+    store
+        .create_project(Project {
+            id: project_id,
+            name: format!("pg-env-{}", project_id.simple()),
+            repo_url: format!(
+                "https://github.com/shipyard-test/env-{}",
+                project_id.simple()
+            ),
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let mut prod_vars = std::collections::BTreeMap::new();
+    prod_vars.insert("DATABASE_URL".to_string(), "postgres://prod".to_string());
+    prod_vars.insert("PORT".to_string(), "3000".to_string());
+
+    let saved_prod = store
+        .upsert_env_vars(project_id, "production", &prod_vars)
+        .await
+        .unwrap();
+    assert_eq!(saved_prod.len(), 2);
+    assert_eq!(saved_prod[0].key, "DATABASE_URL");
+    assert_eq!(saved_prod[1].key, "PORT");
+
+    // Overwrite existing key and verify update
+    let mut updated_prod = std::collections::BTreeMap::new();
+    updated_prod.insert("PORT".to_string(), "8080".to_string());
+    store
+        .upsert_env_vars(project_id, "production", &updated_prod)
+        .await
+        .unwrap();
+
+    // Staging environment isolation
+    let mut staging_vars = std::collections::BTreeMap::new();
+    staging_vars.insert("PORT".to_string(), "3001".to_string());
+    store
+        .upsert_env_vars(project_id, "staging", &staging_vars)
+        .await
+        .unwrap();
+
+    let fetched_prod = store.list_env_vars(project_id, "production").await.unwrap();
+    assert_eq!(fetched_prod.len(), 2);
+    assert_eq!(fetched_prod[1].value, "8080");
+
+    let fetched_staging = store.list_env_vars(project_id, "staging").await.unwrap();
+    assert_eq!(fetched_staging.len(), 1);
+    assert_eq!(fetched_staging[0].value, "3001");
+
+    // Delete in production does not affect staging
+    assert!(
+        store
+            .delete_env_var(project_id, "production", "PORT")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .delete_env_var(project_id, "production", "PORT")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .list_env_vars(project_id, "production")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_env_vars(project_id, "staging")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Cascade delete when project is deleted
+    cleanup_project(&store, project_id).await;
+    assert!(
+        store
+            .list_env_vars(project_id, "staging")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

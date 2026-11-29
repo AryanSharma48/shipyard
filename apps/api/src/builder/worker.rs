@@ -1,7 +1,5 @@
 use crate::adapter::RuntimeAdapter;
-use crate::builder::detector::{NodeProjectConfig, PackageManager};
-use crate::builder::docker::{ContainerRunner, MockContainerRunner};
-use crate::builder::docker_template::DockerfileGenerator;
+use crate::builder::docker::{BuildFailure, ContainerRunner, MockContainerRunner};
 use crate::error::ApiError;
 use crate::models::{Build, BuildStatus, Deployment};
 use crate::queue::{BuildJob, JobQueue};
@@ -97,15 +95,20 @@ impl BuildWorker {
 
                 Some((build, deployment))
             }
-            Err(err) => {
-                let reason = err.to_string();
+            Err(BuildFailure { reason, logs }) => {
+                let reason_text = reason.to_string();
+                let persisted_logs = if logs.is_empty() {
+                    vec![format!("Build failed: {reason_text}")]
+                } else {
+                    logs
+                };
                 let _ = self
                     .store
-                    .save_build_logs(job.build_id, &[format!("Build failed: {reason}")])
+                    .save_build_logs(job.build_id, &persisted_logs)
                     .await;
                 let failed_build = self
                     .store
-                    .update_build_status(job.build_id, BuildStatus::Failed, None, Some(reason))
+                    .update_build_status(job.build_id, BuildStatus::Failed, None, Some(reason_text))
                     .await?;
                 Some((failed_build, None))
             }
@@ -117,32 +120,28 @@ impl BuildWorker {
         Ok(outcome)
     }
 
-    async fn execute_build(&self, job: &BuildJob) -> Result<Build, ApiError> {
+    async fn execute_build(&self, job: &BuildJob) -> Result<Build, BuildFailure> {
         // Transition: Queued -> Building
         self.store
             .update_build_status(job.build_id, BuildStatus::Building, None, None)
-            .await?;
+            .await
+            .map_err(|reason| BuildFailure {
+                logs: vec![format!("Build failed: {reason}")],
+                reason,
+            })?;
 
-        // 1. Synthesize multi-stage Dockerfile
-        let config = NodeProjectConfig {
-            package_manager: PackageManager::Npm,
-            install_command: "npm ci".to_string(),
-            build_command: Some("npm run build".to_string()),
-            start_command: "node server.js".to_string(),
-        };
-        let dockerfile = DockerfileGenerator::generate(&config, Some("20-alpine"));
-
-        // 2. Build container image via ContainerRunner
-        let result = self
-            .runner
-            .build_image(job.project_id, &job.commit_sha, &dockerfile)
-            .await?;
+        // Build container image via ContainerRunner
+        let result = self.runner.build_job(job).await?;
 
         self.store
             .save_build_logs(job.build_id, &result.logs)
-            .await?;
+            .await
+            .map_err(|reason| BuildFailure {
+                logs: result.logs.clone(),
+                reason,
+            })?;
 
-        // 3. Transition: Building -> Succeeded with real container image digest
+        // Transition: Building -> Succeeded with real container image digest
         let finished = self
             .store
             .update_build_status(
@@ -151,7 +150,11 @@ impl BuildWorker {
                 Some(result.image_digest),
                 None,
             )
-            .await?;
+            .await
+            .map_err(|reason| BuildFailure {
+                logs: result.logs,
+                reason,
+            })?;
 
         Ok(finished)
     }

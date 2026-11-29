@@ -1,4 +1,4 @@
-use shipyard_api::builder::BuildWorker;
+use shipyard_api::builder::{BuildWorker, CodeBuildContainerRunner};
 use shipyard_api::queue::SqsJobQueue;
 use shipyard_api::store::PgProjectStore;
 use shipyard_api::{AppState, create_app};
@@ -45,11 +45,26 @@ async fn main() {
         );
     }
 
-    let worker = BuildWorker::with_adapter(
-        state.store.clone(),
-        state.queue.clone(),
-        state.adapter.clone(),
-    );
+    let worker = if let Ok(ecr_url) = std::env::var("ECR_REPOSITORY_URL")
+        && !ecr_url.trim().is_empty()
+    {
+        let runner = CodeBuildContainerRunner::from_env(ecr_url.trim())
+            .expect("Failed to configure CodeBuildContainerRunner");
+        println!("Configured AWS CodeBuild -> ECR container runner");
+        BuildWorker::with_runner(
+            state.store.clone(),
+            state.queue.clone(),
+            Some(state.adapter.clone()),
+            Arc::new(runner),
+        )
+    } else {
+        println!("ECR_REPOSITORY_URL not set; using MockContainerRunner");
+        BuildWorker::with_adapter(
+            state.store.clone(),
+            state.queue.clone(),
+            state.adapter.clone(),
+        )
+    };
     tokio::spawn(async move {
         loop {
             match worker.process_one_job_with_deployment().await {

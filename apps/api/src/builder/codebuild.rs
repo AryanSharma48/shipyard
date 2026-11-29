@@ -1,0 +1,394 @@
+use crate::aws::{AwsCredentials, AwsSigV4Client, non_empty_env};
+use crate::builder::detector::{DetectedRuntime, detect_runtime_from_github};
+use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
+use crate::error::ApiError;
+use crate::queue::BuildJob;
+use crate::store::BoxFuture;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub use crate::builder::detector::{parse_github_owner_repo, validate_commit_sha};
+
+#[derive(Debug, Clone)]
+pub struct CodeBuildConfig {
+    pub project_name: String,
+    pub ecr_repository_url: String,
+    pub codebuild_endpoint: String,
+    pub ecr_endpoint: String,
+    pub logs_endpoint: String,
+    pub github_api_base: String,
+    pub github_token: Option<String>,
+    pub poll_interval: Duration,
+    pub build_timeout: Duration,
+}
+
+impl CodeBuildConfig {
+    pub fn for_region(
+        region: &str,
+        project_name: impl Into<String>,
+        ecr_repository_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_name: project_name.into(),
+            ecr_repository_url: ecr_repository_url.into(),
+            codebuild_endpoint: format!("https://codebuild.{region}.amazonaws.com/"),
+            ecr_endpoint: format!("https://api.ecr.{region}.amazonaws.com/"),
+            logs_endpoint: format!("https://logs.{region}.amazonaws.com/"),
+            github_api_base: "https://api.github.com".to_string(),
+            github_token: None,
+            poll_interval: Duration::from_secs(5),
+            build_timeout: Duration::from_secs(960),
+        }
+    }
+}
+
+/// Isolated AWS CodeBuild -> Amazon ECR container runner (`PRD.md § 2.2`, `PRD.md § 6 Milestone 4`).
+#[derive(Clone)]
+pub struct CodeBuildContainerRunner {
+    aws: AwsSigV4Client,
+    http: reqwest::Client,
+    config: CodeBuildConfig,
+    ecr_registry: String,
+    ecr_repository_name: String,
+}
+
+impl CodeBuildContainerRunner {
+    pub fn new(aws: AwsSigV4Client, mut config: CodeBuildConfig) -> Result<Self, ApiError> {
+        config.project_name = config.project_name.trim().to_string();
+        if config.project_name.is_empty() {
+            return Err(ApiError::Internal(
+                "CodeBuild project name cannot be empty".to_string(),
+            ));
+        }
+        config.ecr_repository_url = config
+            .ecr_repository_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let (ecr_registry, ecr_repository_name) =
+            parse_ecr_repository_url(&config.ecr_repository_url)?;
+        config.github_api_base = config.github_api_base.trim_end_matches('/').to_string();
+        config.github_token = config
+            .github_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
+        Ok(Self {
+            aws,
+            http: reqwest::Client::new(),
+            config,
+            ecr_registry,
+            ecr_repository_name,
+        })
+    }
+
+    pub fn from_env(ecr_repository_url: impl Into<String>) -> Result<Self, ApiError> {
+        let ecr_url = ecr_repository_url.into();
+        let credentials = AwsCredentials::from_env(parse_region_from_ecr_url(&ecr_url).as_deref());
+        let project_name = non_empty_env("CODEBUILD_PROJECT_NAME")
+            .unwrap_or_else(|| "shipyard-builder".to_string());
+        let mut config = CodeBuildConfig::for_region(&credentials.region, project_name, ecr_url);
+        config.github_token = non_empty_env("GITHUB_TOKEN");
+        Self::new(AwsSigV4Client::new(credentials), config)
+    }
+
+    async fn execute_job(
+        &self,
+        job: &BuildJob,
+        logs: &mut Vec<String>,
+    ) -> Result<BuildResult, ApiError> {
+        validate_commit_sha(&job.commit_sha)?;
+        let (owner, repo) = parse_github_owner_repo(&job.repo_url)?;
+        let clone_url = format!("https://github.com/{owner}/{repo}.git");
+
+        let (runtime, generated_dockerfile) = detect_runtime_from_github(
+            &self.http,
+            &self.config.github_api_base,
+            self.config.github_token.as_deref(),
+            &owner,
+            &repo,
+            &job.commit_sha,
+        )
+        .await?;
+        let label = match runtime {
+            DetectedRuntime::CustomDockerfile(_) => "custom Dockerfile passthrough",
+            DetectedRuntime::Node(_) => "auto-detected Node.js",
+            DetectedRuntime::Python(_) => "auto-detected Python",
+        };
+        logs.push(format!(
+            "[shipyard] Detected {label} for {owner}/{repo}@{}",
+            job.commit_sha
+        ));
+
+        let build_short: String = job.build_id.simple().to_string().chars().take(8).collect();
+        let image_tag_name = format!("{}-{build_short}", job.project_id.simple());
+        let full_image_tag = format!("{}:{image_tag_name}", self.config.ecr_repository_url);
+
+        let codebuild_id = self
+            .start_build(
+                job,
+                &clone_url,
+                &image_tag_name,
+                generated_dockerfile.as_deref(),
+            )
+            .await?;
+        logs.push(format!(
+            "[shipyard] Started AWS CodeBuild execution '{codebuild_id}'"
+        ));
+
+        let (status, log_group, log_stream) = self.wait_for_build(&codebuild_id).await?;
+        match self
+            .aws
+            .fetch_cloudwatch_logs(
+                &self.config.logs_endpoint,
+                log_group.as_deref(),
+                log_stream.as_deref(),
+            )
+            .await
+        {
+            Ok(cw_lines) => logs.extend(cw_lines),
+            Err(err) => logs.push(format!(
+                "[shipyard] Warning: failed to fetch CloudWatch build logs: {err}"
+            )),
+        }
+
+        if status != "SUCCEEDED" {
+            return Err(ApiError::Internal(format!(
+                "CodeBuild build '{codebuild_id}' ended with status '{status}'"
+            )));
+        }
+
+        let image_digest = self.fetch_ecr_image_digest(&image_tag_name).await?;
+        logs.push(format!(
+            "[shipyard] Published ECR image {full_image_tag} ({image_digest})"
+        ));
+
+        Ok(BuildResult {
+            image_tag: full_image_tag,
+            image_digest,
+            logs: logs.clone(),
+        })
+    }
+
+    async fn start_build(
+        &self,
+        job: &BuildJob,
+        clone_url: &str,
+        image_tag_name: &str,
+        generated_dockerfile: Option<&str>,
+    ) -> Result<String, ApiError> {
+        let mut env_vars = vec![
+            env_var_json("REPO_URL", clone_url),
+            env_var_json("COMMIT_SHA", &job.commit_sha),
+            env_var_json("BRANCH", &job.branch),
+            env_var_json("ECR_REGISTRY", &self.ecr_registry),
+            env_var_json("ECR_REPOSITORY_URL", &self.config.ecr_repository_url),
+            env_var_json("IMAGE_TAG", image_tag_name),
+            env_var_json("AWS_DEFAULT_REGION", self.aws.region()),
+        ];
+        if let Some(df) = generated_dockerfile {
+            env_vars.push(env_var_json(
+                "SHIPYARD_DOCKERFILE_HEX",
+                &hex::encode(df.as_bytes()),
+            ));
+        }
+        if let Some(token) = &self.config.github_token {
+            env_vars.push(env_var_json("GITHUB_TOKEN", token));
+        }
+
+        let payload = serde_json::json!({
+            "projectName": self.config.project_name,
+            "buildspecOverride": render_buildspec(),
+            "environmentVariablesOverride": env_vars,
+        });
+        let resp = self
+            .aws
+            .post_json_rpc(
+                &self.config.codebuild_endpoint,
+                "codebuild",
+                "application/x-amz-json-1.1",
+                "CodeBuild_20161006.StartBuild",
+                &payload,
+            )
+            .await?;
+
+        resp.pointer("/build/id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ApiError::Internal("CodeBuild StartBuild response missing build.id".to_string())
+            })
+    }
+
+    async fn wait_for_build(
+        &self,
+        codebuild_id: &str,
+    ) -> Result<(String, Option<String>, Option<String>), ApiError> {
+        let deadline = Instant::now() + self.config.build_timeout;
+        loop {
+            let resp = self
+                .aws
+                .post_json_rpc(
+                    &self.config.codebuild_endpoint,
+                    "codebuild",
+                    "application/x-amz-json-1.1",
+                    "CodeBuild_20161006.BatchGetBuilds",
+                    &serde_json::json!({ "ids": [codebuild_id] }),
+                )
+                .await?;
+            let build = resp.pointer("/builds/0").ok_or_else(|| {
+                ApiError::Internal(format!(
+                    "CodeBuild BatchGetBuilds did not return build '{codebuild_id}'"
+                ))
+            })?;
+
+            let status = build
+                .pointer("/buildStatus")
+                .and_then(|v| v.as_str())
+                .unwrap_or("IN_PROGRESS")
+                .to_string();
+            if matches!(
+                status.as_str(),
+                "SUCCEEDED" | "FAILED" | "FAULT" | "TIMED_OUT" | "STOPPED"
+            ) {
+                let group = build
+                    .pointer("/logs/groupName")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let stream = build
+                    .pointer("/logs/streamName")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok((status, group, stream));
+            }
+            if Instant::now() >= deadline {
+                return Err(ApiError::Internal(format!(
+                    "Timed out waiting for CodeBuild build '{codebuild_id}'"
+                )));
+            }
+            tokio::time::sleep(self.config.poll_interval).await;
+        }
+    }
+
+    async fn fetch_ecr_image_digest(&self, image_tag: &str) -> Result<String, ApiError> {
+        let payload = serde_json::json!({
+            "repositoryName": self.ecr_repository_name,
+            "imageIds": [{ "imageTag": image_tag }],
+        });
+        let resp = self
+            .aws
+            .post_json_rpc(
+                &self.config.ecr_endpoint,
+                "ecr",
+                "application/x-amz-json-1.1",
+                "AmazonEC2ContainerRegistry_V20150921.DescribeImages",
+                &payload,
+            )
+            .await?;
+
+        let digest = resp
+            .pointer("/imageDetails/0/imageDigest")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ApiError::Internal(format!(
+                    "ECR DescribeImages returned no imageDigest for '{}:{image_tag}'",
+                    self.ecr_repository_name
+                ))
+            })?;
+        if !digest.starts_with("sha256:") {
+            return Err(ApiError::Internal(format!(
+                "Unexpected ECR image digest format: '{digest}'"
+            )));
+        }
+        Ok(digest.to_string())
+    }
+}
+
+impl ContainerRunner for CodeBuildContainerRunner {
+    fn build_image(
+        &self,
+        _project_id: Uuid,
+        _commit_sha: &str,
+        _dockerfile: &str,
+    ) -> BoxFuture<'_, Result<BuildResult, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::Internal(
+                "CodeBuildContainerRunner requires full BuildJob metadata; call build_job instead"
+                    .to_string(),
+            ))
+        })
+    }
+
+    fn build_job(&self, job: &BuildJob) -> BoxFuture<'_, Result<BuildResult, BuildFailure>> {
+        let runner = self.clone();
+        let job = job.clone();
+        Box::pin(async move {
+            let mut logs = Vec::new();
+            runner.execute_job(&job, &mut logs).await.map_err(|reason| {
+                logs.push(format!("[shipyard] {reason}"));
+                BuildFailure { reason, logs }
+            })
+        })
+    }
+}
+
+fn env_var_json(name: &str, value: &str) -> serde_json::Value {
+    serde_json::json!({ "name": name, "value": value, "type": "PLAINTEXT" })
+}
+
+pub fn render_buildspec() -> &'static str {
+    r#"version: 0.2
+phases:
+  pre_build:
+    commands:
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+      - mkdir -p src && cd src
+      - git init
+      - git remote add origin "$REPO_URL"
+      - |
+        if [ -n "${GITHUB_TOKEN:-}" ]; then
+          GIT_ASKPASS_SCRIPT=$(mktemp)
+          printf '#!/bin/sh\necho "%s"\n' "$GITHUB_TOKEN" > "$GIT_ASKPASS_SCRIPT"
+          chmod +x "$GIT_ASKPASS_SCRIPT"
+          export GIT_TERMINAL_PROMPT=0
+          GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 1 origin "$COMMIT_SHA" || GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 50 origin "$BRANCH"
+          rm -f "$GIT_ASKPASS_SCRIPT"
+        else
+          git fetch --depth 1 origin "$COMMIT_SHA" || git fetch --depth 50 origin "$BRANCH"
+        fi
+      - git checkout "$COMMIT_SHA"
+  build:
+    commands:
+      - cd src
+      - |
+        if [ -n "${SHIPYARD_DOCKERFILE_HEX:-}" ]; then
+          python3 -c 'import os; open(".shipyard.Dockerfile", "wb").write(bytes.fromhex(os.environ["SHIPYARD_DOCKERFILE_HEX"]))'
+          docker build -f .shipyard.Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
+        else
+          docker build -f Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
+        fi
+  post_build:
+    commands:
+      - docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
+"#
+}
+
+fn parse_ecr_repository_url(url: &str) -> Result<(String, String), ApiError> {
+    let (registry, repo_name) = url.split_once('/').ok_or_else(|| {
+        ApiError::Internal(format!(
+            "ECR_REPOSITORY_URL '{url}' must be formatted as '<registry>/<repository-name>'"
+        ))
+    })?;
+    if registry.trim().is_empty() || repo_name.trim().is_empty() {
+        return Err(ApiError::Internal(format!(
+            "ECR_REPOSITORY_URL '{url}' has empty registry or repository name"
+        )));
+    }
+    Ok((registry.trim().to_string(), repo_name.trim().to_string()))
+}
+
+fn parse_region_from_ecr_url(url: &str) -> Option<String> {
+    let parts: Vec<&str> = url.trim().split('/').next()?.split('.').collect();
+    // <account>.dkr.ecr.<region>.amazonaws.com
+    (parts.len() >= 5 && parts[1] == "dkr" && parts[2] == "ecr").then(|| parts[3].to_string())
+}

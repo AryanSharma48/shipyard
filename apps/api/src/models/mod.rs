@@ -1,5 +1,6 @@
 pub mod build;
 pub mod deployment;
+pub mod env_var;
 pub mod environment;
 pub mod project;
 
@@ -8,5 +9,9 @@ pub use build::{
     format_bounded_logs,
 };
 pub use deployment::{CreateDeploymentRequest, Deployment, DeploymentStatus, TargetType};
+pub use env_var::{
+    EnvScopeQuery, MASKED_ENV_VALUE, MaskedEnvVar, ProjectEnvVar, ProjectEnvVarsResponse,
+    UpsertEnvVarsRequest, mask_env_value, normalize_environment, validate_env_key,
+};
 pub use environment::Environment;
 pub use project::{CreateProjectRequest, Project};

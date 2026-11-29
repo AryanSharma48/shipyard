@@ -1,12 +1,13 @@
 use crate::error::ApiError;
 use crate::models::{
     Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
-    TargetType, format_bounded_logs,
+    ProjectEnvVar, TargetType, format_bounded_logs,
 };
 use crate::store::{BoxFuture, MemoryProjectStore, ProjectStore};
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{FromRow, PgPool};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 use uuid::Uuid;
@@ -122,6 +123,29 @@ impl BuildRow {
             finished_at: self.finished_at,
             failure_reason: self.failure_reason,
         })
+    }
+}
+
+#[derive(FromRow)]
+struct ProjectEnvVarRow {
+    project_id: Uuid,
+    environment: String,
+    key: String,
+    value: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<ProjectEnvVarRow> for ProjectEnvVar {
+    fn from(row: ProjectEnvVarRow) -> Self {
+        Self {
+            project_id: row.project_id,
+            environment: row.environment,
+            key: row.key,
+            value: row.value,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
     }
 }
 
@@ -803,6 +827,108 @@ impl ProjectStore for PgProjectStore {
             .map_err(map_sqlx_error)?;
 
             Ok(())
+        })
+    }
+
+    fn upsert_env_vars(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        vars: &BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
+        let env_name = environment.to_string();
+        let entries: Vec<(String, String)> =
+            vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+            for (key, value) in entries {
+                sqlx::query(
+                    r#"
+                    INSERT INTO project_env_vars (project_id, environment, key, value, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, NOW(), NOW())
+                    ON CONFLICT (project_id, environment, key) DO UPDATE
+                    SET value = EXCLUDED.value,
+                        updated_at = NOW()
+                    "#,
+                )
+                .bind(project_id)
+                .bind(&env_name)
+                .bind(&key)
+                .bind(&value)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+            }
+
+            let rows = sqlx::query_as::<_, ProjectEnvVarRow>(
+                r#"
+                SELECT project_id, environment, key, value, created_at, updated_at
+                FROM project_env_vars
+                WHERE project_id = $1 AND environment = $2
+                ORDER BY key ASC
+                "#,
+            )
+            .bind(project_id)
+            .bind(&env_name)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            tx.commit().await.map_err(map_sqlx_error)?;
+
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    fn list_env_vars(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
+        let env_name = environment.to_string();
+        Box::pin(async move {
+            let rows = sqlx::query_as::<_, ProjectEnvVarRow>(
+                r#"
+                SELECT project_id, environment, key, value, created_at, updated_at
+                FROM project_env_vars
+                WHERE project_id = $1 AND environment = $2
+                ORDER BY key ASC
+                "#,
+            )
+            .bind(project_id)
+            .bind(&env_name)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    fn delete_env_var(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        key: &str,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let env_name = environment.to_string();
+        let var_key = key.to_string();
+        Box::pin(async move {
+            let result = sqlx::query(
+                r#"
+                DELETE FROM project_env_vars
+                WHERE project_id = $1 AND environment = $2 AND key = $3
+                "#,
+            )
+            .bind(project_id)
+            .bind(&env_name)
+            .bind(&var_key)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(result.rows_affected() > 0)
         })
     }
 }

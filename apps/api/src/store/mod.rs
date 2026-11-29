@@ -3,10 +3,10 @@ pub mod postgres;
 use crate::error::ApiError;
 use crate::models::{
     Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
-    format_bounded_logs,
+    ProjectEnvVar, format_bounded_logs,
 };
 use chrono::Utc;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub use postgres::PgProjectStore;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type EnvVarScopeMap = HashMap<(Uuid, String), BTreeMap<String, ProjectEnvVar>>;
 
 pub trait ProjectStore: Send + Sync {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>>;
@@ -69,6 +70,24 @@ pub trait ProjectStore: Send + Sync {
 
     fn is_delivery_processed(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>>;
     fn record_delivery(&self, delivery_id: String) -> BoxFuture<'_, Result<(), ApiError>>;
+
+    fn upsert_env_vars(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        vars: &BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>>;
+    fn list_env_vars(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>>;
+    fn delete_env_var(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        key: &str,
+    ) -> BoxFuture<'_, Result<bool, ApiError>>;
 }
 
 #[derive(Clone, Default)]
@@ -78,6 +97,7 @@ pub struct MemoryProjectStore {
     builds: Arc<RwLock<HashMap<Uuid, Build>>>,
     build_logs: Arc<RwLock<HashMap<Uuid, BuildLog>>>,
     processed_deliveries: Arc<RwLock<HashSet<String>>>,
+    env_vars: Arc<RwLock<EnvVarScopeMap>>,
 }
 
 impl MemoryProjectStore {
@@ -88,6 +108,7 @@ impl MemoryProjectStore {
             builds: Arc::new(RwLock::new(HashMap::new())),
             build_logs: Arc::new(RwLock::new(HashMap::new())),
             processed_deliveries: Arc::new(RwLock::new(HashSet::new())),
+            env_vars: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -371,6 +392,76 @@ impl ProjectStore for MemoryProjectStore {
             let mut lock = self.processed_deliveries.write().await;
             lock.insert(delivery_id);
             Ok(())
+        })
+    }
+
+    fn upsert_env_vars(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        vars: &BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
+        let env_name = environment.to_string();
+        let entries: Vec<(String, String)> =
+            vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        Box::pin(async move {
+            let mut lock = self.env_vars.write().await;
+            let scope = lock.entry((project_id, env_name.clone())).or_default();
+            let now = Utc::now();
+
+            for (key, value) in entries {
+                if let Some(existing) = scope.get_mut(&key) {
+                    existing.value = value;
+                    existing.updated_at = now;
+                } else {
+                    scope.insert(
+                        key.clone(),
+                        ProjectEnvVar {
+                            project_id,
+                            environment: env_name.clone(),
+                            key,
+                            value,
+                            created_at: now,
+                            updated_at: now,
+                        },
+                    );
+                }
+            }
+
+            Ok(scope.values().cloned().collect())
+        })
+    }
+
+    fn list_env_vars(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
+        let key = (project_id, environment.to_string());
+        Box::pin(async move {
+            let lock = self.env_vars.read().await;
+            Ok(lock
+                .get(&key)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default())
+        })
+    }
+
+    fn delete_env_var(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        key: &str,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let scope_key = (project_id, environment.to_string());
+        let var_key = key.to_string();
+        Box::pin(async move {
+            let mut lock = self.env_vars.write().await;
+            let removed = lock
+                .get_mut(&scope_key)
+                .and_then(|m| m.remove(&var_key))
+                .is_some();
+            Ok(removed)
         })
     }
 }

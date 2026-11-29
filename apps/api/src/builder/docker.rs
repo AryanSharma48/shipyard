@@ -1,4 +1,7 @@
+use crate::builder::detector::{NodeProjectConfig, PackageManager};
+use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
+use crate::queue::BuildJob;
 use crate::store::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,6 +15,12 @@ pub struct BuildResult {
     pub logs: Vec<String>,
 }
 
+#[derive(Debug)]
+pub struct BuildFailure {
+    pub reason: ApiError,
+    pub logs: Vec<String>,
+}
+
 pub trait ContainerRunner: Send + Sync {
     fn build_image(
         &self,
@@ -19,6 +28,26 @@ pub trait ContainerRunner: Send + Sync {
         commit_sha: &str,
         dockerfile: &str,
     ) -> BoxFuture<'_, Result<BuildResult, ApiError>>;
+
+    fn build_job(&self, job: &BuildJob) -> BoxFuture<'_, Result<BuildResult, BuildFailure>> {
+        let project_id = job.project_id;
+        let commit_sha = job.commit_sha.clone();
+        Box::pin(async move {
+            let config = NodeProjectConfig {
+                package_manager: PackageManager::Npm,
+                install_command: "npm ci".to_string(),
+                build_command: Some("npm run build".to_string()),
+                start_command: "node server.js".to_string(),
+            };
+            let dockerfile = DockerfileGenerator::generate(&config, Some("20-alpine"));
+            self.build_image(project_id, &commit_sha, &dockerfile)
+                .await
+                .map_err(|reason| BuildFailure {
+                    logs: vec![format!("Build failed: {reason}")],
+                    reason,
+                })
+        })
+    }
 }
 
 /// In-memory mock container runner for testing and headless CI.

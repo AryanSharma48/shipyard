@@ -61,6 +61,9 @@ flowchart TD
 | `POST` | `/projects` | Register a project (`name`, `repo_url`, optional `default_branch`) |
 | `GET` | `/projects` | List registered projects ordered by creation timestamp |
 | `GET` | `/projects/{id}` | Retrieve a single project by UUID |
+| `PUT` | `/projects/{id}/env` | Upsert project/environment runtime environment variables (returns masked values) |
+| `GET` | `/projects/{id}/env` | List masked runtime environment variables for a project/environment |
+| `DELETE` | `/projects/{id}/env/{key}` | Delete a runtime environment variable from a project/environment |
 | `GET` | `/projects/{id}/builds` | List builds for a project |
 | `GET` | `/builds/{id}` | Retrieve a build record and image digest (`sha256:...`) |
 | `GET` | `/builds/{id}/logs` | Retrieve bounded build logs stored in PostgreSQL |
@@ -89,6 +92,12 @@ DATABASE_URL=postgresql://<user>:<password>@<host>/<db>?sslmode=require
 GITHUB_WEBHOOK_SECRET=<your-webhook-secret>
 SHIPYARD_API_KEY=<operator-bearer-token>
 SQS_QUEUE_URL=https://sqs.<region>.amazonaws.com/<account-id>/shipyard-build-queue
+AWS_REGION=ap-southeast-2
+AWS_ACCESS_KEY_ID=<aws-access-key-id>
+AWS_SECRET_ACCESS_KEY=<aws-secret-access-key>
+CODEBUILD_PROJECT_NAME=shipyard-builder
+ECR_REPOSITORY_URL=<account-id>.dkr.ecr.<region>.amazonaws.com/shipyard-apps
+GITHUB_TOKEN=<optional-github-token-for-private-repos>
 ```
 
 When `DATABASE_URL` is set, `shipyard-api` automatically runs embedded migrations from `apps/api/migrations/` on startup and persists all projects, builds, deployments, and processed webhook delivery IDs in PostgreSQL.

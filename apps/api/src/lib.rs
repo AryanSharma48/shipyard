@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod auth;
+pub mod aws;
 pub mod builder;
 pub mod error;
 pub mod models;
@@ -11,7 +12,7 @@ pub mod store;
 use adapter::RuntimeAdapter;
 use axum::{
     Router, middleware,
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use queue::JobQueue;
 use std::sync::Arc;
@@ -124,6 +125,15 @@ pub fn create_app(state: AppState) -> Router {
             post(routes::projects::create_project).get(routes::projects::list_projects),
         )
         .route("/projects/{id}", get(routes::projects::get_project))
+        .route(
+            "/projects/{id}/env",
+            put(routes::env_vars::upsert_project_env_vars)
+                .get(routes::env_vars::list_project_env_vars),
+        )
+        .route(
+            "/projects/{id}/env/{key}",
+            delete(routes::env_vars::delete_project_env_var),
+        )
         .route(
             "/projects/{id}/deployments",
             get(routes::deployments::list_project_deployments),

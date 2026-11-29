@@ -982,3 +982,512 @@ fn test_detect_from_dir_custom_dockerfile_passthrough_node_python_and_unsupporte
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_shared_aws_sigv4_signer_headers_and_services() {
+    use chrono::TimeZone;
+    use shipyard_api::aws::{AwsCredentials, AwsSigV4Client, SigV4Request};
+
+    let fixed_now = chrono::Utc
+        .with_ymd_and_hms(2026, 11, 29, 12, 0, 0)
+        .unwrap();
+
+    // Missing credentials returns explicit error
+    let unconfigured = AwsSigV4Client::new(AwsCredentials::new("ap-southeast-2", "", "", None));
+    let err = unconfigured
+        .sign_headers(
+            &SigV4Request {
+                method: "POST",
+                url: "https://codebuild.ap-southeast-2.amazonaws.com/",
+                service: "codebuild",
+                content_type: "application/x-amz-json-1.1",
+                target: Some("CodeBuild_20161006.StartBuild"),
+                body: b"{}",
+            },
+            fixed_now,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("AWS credentials"));
+
+    // Signing across services without and with session token
+    for (service, url, target, token) in [
+        (
+            "sqs",
+            "https://sqs.ap-southeast-2.amazonaws.com/123456789012/shipyard-build-queue",
+            "AmazonSQS.SendMessage",
+            None,
+        ),
+        (
+            "codebuild",
+            "https://codebuild.ap-southeast-2.amazonaws.com/",
+            "CodeBuild_20161006.StartBuild",
+            Some("sess-token-xyz".to_string()),
+        ),
+        (
+            "ecr",
+            "https://api.ecr.ap-southeast-2.amazonaws.com/",
+            "AmazonEC2ContainerRegistry_V20150921.DescribeImages",
+            None,
+        ),
+        (
+            "logs",
+            "https://logs.ap-southeast-2.amazonaws.com/",
+            "Logs_20140328.GetLogEvents",
+            None,
+        ),
+        (
+            "apprunner",
+            "https://apprunner.ap-southeast-2.amazonaws.com/",
+            "AppRunner.UpdateService",
+            None,
+        ),
+    ] {
+        let client = AwsSigV4Client::new(AwsCredentials::new(
+            "ap-southeast-2",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            token.clone(),
+        ));
+        let headers = client
+            .sign_headers(
+                &SigV4Request {
+                    method: "POST",
+                    url,
+                    service,
+                    content_type: "application/x-amz-json-1.1",
+                    target: Some(target),
+                    body: b"{\"ok\":true}",
+                },
+                fixed_now,
+            )
+            .unwrap();
+
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(auth.starts_with(&format!(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261129/ap-southeast-2/{service}/aws4_request, "
+        )));
+        if token.is_some() {
+            assert!(auth.contains(
+                "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+            ));
+            assert_eq!(
+                headers
+                    .get("x-amz-security-token")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "sess-token-xyz"
+            );
+        } else {
+            assert!(auth.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-target"));
+            assert!(headers.get("x-amz-security-token").is_none());
+        }
+    }
+}
+
+#[test]
+fn test_parse_github_owner_repo_variants() {
+    use shipyard_api::builder::codebuild::parse_github_owner_repo;
+
+    assert_eq!(
+        parse_github_owner_repo("https://github.com/acme/web-app").unwrap(),
+        ("acme".to_string(), "web-app".to_string())
+    );
+    assert_eq!(
+        parse_github_owner_repo("https://github.com/acme/web-app.git/").unwrap(),
+        ("acme".to_string(), "web-app".to_string())
+    );
+    assert_eq!(
+        parse_github_owner_repo("git@github.com:acme/web-app.git").unwrap(),
+        ("acme".to_string(), "web-app".to_string())
+    );
+    assert_eq!(
+        parse_github_owner_repo("acme/web-app").unwrap(),
+        ("acme".to_string(), "web-app".to_string())
+    );
+    assert!(parse_github_owner_repo("https://gitlab.com/acme/web-app").is_err());
+    assert!(parse_github_owner_repo("acme/..").is_err());
+}
+
+#[tokio::test]
+async fn test_codebuild_ecr_runner_custom_node_python_and_failure_logs() {
+    use axum::{
+        Json, Router,
+        extract::{Path as AxumPath, State},
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use shipyard_api::aws::{AwsCredentials, AwsSigV4Client};
+    use shipyard_api::builder::{CodeBuildConfig, CodeBuildContainerRunner};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    type MockRepoTree = (Vec<&'static str>, HashMap<&'static str, &'static str>);
+
+    #[derive(Clone)]
+    struct MockAwsAndGithubState {
+        repos: Arc<HashMap<String, MockRepoTree>>,
+        start_build_envs: Arc<Mutex<Vec<HashMap<String, String>>>>,
+        poll_counts: Arc<Mutex<HashMap<String, usize>>>,
+        fail_build: Arc<AtomicBoolWrapper>,
+    }
+
+    #[derive(Default)]
+    struct AtomicBoolWrapper(std::sync::atomic::AtomicBool);
+
+    async fn github_tree(
+        State(state): State<MockAwsAndGithubState>,
+        AxumPath((owner, repo, _sha)): AxumPath<(String, String, String)>,
+        headers: HeaderMap,
+    ) -> Json<serde_json::Value> {
+        assert!(headers.get(header::USER_AGENT).is_some());
+        let key = format!("{owner}/{repo}");
+        let (files, _) = state.repos.get(&key).expect("unknown mock repo");
+        let tree: Vec<serde_json::Value> = files
+            .iter()
+            .map(|p| serde_json::json!({ "path": p, "type": "blob" }))
+            .collect();
+        Json(serde_json::json!({ "tree": tree }))
+    }
+
+    async fn github_contents(
+        State(state): State<MockAwsAndGithubState>,
+        AxumPath((owner, repo, file_path)): AxumPath<(String, String, String)>,
+    ) -> (StatusCode, String) {
+        let key = format!("{owner}/{repo}");
+        let (_, contents) = state.repos.get(&key).expect("unknown mock repo");
+        match contents.get(file_path.as_str()) {
+            Some(text) => (StatusCode::OK, (*text).to_string()),
+            None => (StatusCode::NOT_FOUND, "not found".to_string()),
+        }
+    }
+
+    async fn aws_rpc_handler(
+        State(state): State<MockAwsAndGithubState>,
+        headers: HeaderMap,
+        raw_body: axum::body::Bytes,
+    ) -> Json<serde_json::Value> {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=test-ak/"));
+
+        let target = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body: serde_json::Value = serde_json::from_slice(&raw_body).unwrap();
+
+        match target {
+            "CodeBuild_20161006.StartBuild" => {
+                assert_eq!(body["projectName"], "shipyard-builder");
+                let mut env_map = HashMap::new();
+                for item in body["environmentVariablesOverride"].as_array().unwrap() {
+                    env_map.insert(
+                        item["name"].as_str().unwrap().to_string(),
+                        item["value"].as_str().unwrap().to_string(),
+                    );
+                }
+                let idx = {
+                    let mut guard = state.start_build_envs.lock().await;
+                    guard.push(env_map);
+                    guard.len()
+                };
+                Json(serde_json::json!({
+                    "build": { "id": format!("shipyard-builder:cb-{idx}") }
+                }))
+            }
+            "CodeBuild_20161006.BatchGetBuilds" => {
+                let id = body["ids"][0].as_str().unwrap().to_string();
+                let mut counts = state.poll_counts.lock().await;
+                let count = counts.entry(id.clone()).or_insert(0);
+                *count += 1;
+                let status = if *count == 1 {
+                    "IN_PROGRESS"
+                } else if state.fail_build.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    "FAILED"
+                } else {
+                    "SUCCEEDED"
+                };
+                Json(serde_json::json!({
+                    "builds": [{
+                        "id": id,
+                        "buildStatus": status,
+                        "logs": {
+                            "groupName": "/aws/codebuild/shipyard-builder",
+                            "streamName": "cb-stream-1"
+                        }
+                    }]
+                }))
+            }
+            "Logs_20140328.GetLogEvents" => {
+                if body.get("nextToken").is_none() {
+                    Json(serde_json::json!({
+                        "events": [
+                            { "message": "[Container] Running docker build\n" }
+                        ],
+                        "nextForwardToken": "f/page-2"
+                    }))
+                } else if body["nextToken"] == "f/page-2" {
+                    Json(serde_json::json!({
+                        "events": [
+                            { "message": "[Container] Build phase complete\n" }
+                        ],
+                        "nextForwardToken": "f/page-2"
+                    }))
+                } else {
+                    Json(serde_json::json!({ "events": [] }))
+                }
+            }
+            "AmazonEC2ContainerRegistry_V20150921.DescribeImages" => {
+                assert_eq!(body["repositoryName"], "shipyard-apps");
+                let tag = body["imageIds"][0]["imageTag"].as_str().unwrap();
+                assert!(!tag.is_empty());
+                Json(serde_json::json!({
+                    "imageDetails": [{
+                        "imageDigest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                    }]
+                }))
+            }
+            other => panic!("Unexpected AWS RPC target: {other}"),
+        }
+    }
+
+    let mut repos = HashMap::new();
+    repos.insert(
+        "acme/custom-go".to_string(),
+        (
+            vec!["Dockerfile", "main.go"],
+            HashMap::from([("Dockerfile", "FROM golang:1.23-alpine\nCMD [\"./app\"]\n")]),
+        ),
+    );
+    repos.insert(
+        "acme/node-pnpm".to_string(),
+        (
+            vec!["package.json", "pnpm-lock.yaml"],
+            HashMap::from([(
+                "package.json",
+                r#"{"name":"api","scripts":{"build":"tsc","start":"node dist/index.js"}}"#,
+            )]),
+        ),
+    );
+    repos.insert(
+        "acme/py-fastapi".to_string(),
+        (
+            vec!["requirements.txt", "app/main.py"],
+            HashMap::from([
+                ("requirements.txt", "fastapi==0.115.0\nuvicorn\n"),
+                ("app/main.py", "app = object()\n"),
+            ]),
+        ),
+    );
+
+    let mock_state = MockAwsAndGithubState {
+        repos: Arc::new(repos),
+        start_build_envs: Arc::new(Mutex::new(Vec::new())),
+        poll_counts: Arc::new(Mutex::new(HashMap::new())),
+        fail_build: Arc::new(AtomicBoolWrapper::default()),
+    };
+
+    let router = Router::new()
+        .route("/repos/{owner}/{repo}/git/trees/{sha}", get(github_tree))
+        .route(
+            "/repos/{owner}/{repo}/contents/{*path}",
+            get(github_contents),
+        )
+        .route("/", post(aws_rpc_handler))
+        .with_state(mock_state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    let aws = AwsSigV4Client::new(AwsCredentials::new(
+        "ap-southeast-2",
+        "test-ak",
+        "test-sk",
+        None,
+    ));
+    let config = CodeBuildConfig {
+        project_name: "shipyard-builder".to_string(),
+        ecr_repository_url: "123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/shipyard-apps"
+            .to_string(),
+        codebuild_endpoint: format!("{base_url}/"),
+        ecr_endpoint: format!("{base_url}/"),
+        logs_endpoint: format!("{base_url}/"),
+        github_api_base: base_url,
+        github_token: None,
+        poll_interval: Duration::from_millis(10),
+        build_timeout: Duration::from_secs(5),
+    };
+    let runner = Arc::new(CodeBuildContainerRunner::new(aws, config).unwrap());
+
+    let store = Arc::new(MemoryProjectStore::new());
+    let queue = Arc::new(MemoryJobQueue::new());
+    let worker = BuildWorker::with_runner(store.clone(), queue.clone(), None, runner);
+
+    // Helper to enqueue and run one build job
+    async fn run_case(
+        store: &Arc<MemoryProjectStore>,
+        queue: &Arc<MemoryJobQueue>,
+        worker: &BuildWorker,
+        repo_url: &str,
+        commit_sha: &str,
+    ) -> Build {
+        let project_id = Uuid::new_v4();
+        let build_id = Uuid::new_v4();
+        store
+            .create_build(Build {
+                id: build_id,
+                project_id,
+                commit_sha: commit_sha.to_string(),
+                branch: "main".to_string(),
+                status: BuildStatus::Queued,
+                image_digest: None,
+                created_at: chrono::Utc::now(),
+                started_at: None,
+                finished_at: None,
+                failure_reason: None,
+            })
+            .await
+            .unwrap();
+        queue
+            .enqueue(BuildJob::new(
+                build_id,
+                project_id,
+                commit_sha.to_string(),
+                "main".to_string(),
+                repo_url.to_string(),
+            ))
+            .await
+            .unwrap();
+        worker.process_one_job().await.unwrap().unwrap()
+    }
+
+    // 1. Custom Dockerfile passthrough
+    let custom_build = run_case(
+        &store,
+        &queue,
+        &worker,
+        "https://github.com/acme/custom-go",
+        "1111111111111111111111111111111111111111",
+    )
+    .await;
+    assert_eq!(custom_build.status, BuildStatus::Succeeded);
+    assert_eq!(
+        custom_build.image_digest.as_deref(),
+        Some("sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+    );
+    let custom_logs = store
+        .get_build_logs(custom_build.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        custom_logs
+            .content
+            .contains("custom Dockerfile passthrough")
+    );
+    assert!(
+        custom_logs
+            .content
+            .contains("[Container] Running docker build")
+    );
+    assert!(
+        custom_logs
+            .content
+            .contains("[Container] Build phase complete")
+    );
+    assert!(custom_logs.content.contains("Published ECR image"));
+
+    // 2. Auto-detected Node.js (pnpm)
+    let node_build = run_case(
+        &store,
+        &queue,
+        &worker,
+        "https://github.com/acme/node-pnpm",
+        "2222222222222222222222222222222222222222",
+    )
+    .await;
+    assert_eq!(node_build.status, BuildStatus::Succeeded);
+
+    // 3. Auto-detected Python (FastAPI)
+    let py_build = run_case(
+        &store,
+        &queue,
+        &worker,
+        "https://github.com/acme/py-fastapi",
+        "3333333333333333333333333333333333333333",
+    )
+    .await;
+    assert_eq!(py_build.status, BuildStatus::Succeeded);
+
+    // Verify StartBuild env vars for all 3 cases
+    let recorded_envs = mock_state.start_build_envs.lock().await;
+    assert!(!recorded_envs[0].contains_key("SHIPYARD_DOCKERFILE_HEX"));
+    let node_df = String::from_utf8(
+        hex::decode(recorded_envs[1].get("SHIPYARD_DOCKERFILE_HEX").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(node_df.contains("FROM node:20-alpine AS deps"));
+    assert!(node_df.contains("pnpm install --frozen-lockfile"));
+    assert!(node_df.contains("USER node"));
+
+    let py_df = String::from_utf8(
+        hex::decode(recorded_envs[2].get("SHIPYARD_DOCKERFILE_HEX").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(py_df.contains("FROM python:3.12-slim AS builder"));
+    assert!(py_df.contains(
+        "CMD [\"uvicorn\", \"app.main:app\", \"--host\", \"0.0.0.0\", \"--port\", \"3000\"]"
+    ));
+    assert!(py_df.contains("USER appuser"));
+    drop(recorded_envs);
+
+    // 4. Failed CodeBuild preserves CloudWatch logs in Postgres/store
+    mock_state
+        .fail_build
+        .0
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed_build = run_case(
+        &store,
+        &queue,
+        &worker,
+        "https://github.com/acme/node-pnpm",
+        "4444444444444444444444444444444444444444",
+    )
+    .await;
+    assert_eq!(failed_build.status, BuildStatus::Failed);
+    assert!(
+        failed_build
+            .failure_reason
+            .as_deref()
+            .unwrap()
+            .contains("FAILED")
+    );
+    let failed_logs = store
+        .get_build_logs(failed_build.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        failed_logs
+            .content
+            .contains("[Container] Running docker build")
+    );
+    assert!(
+        failed_logs
+            .content
+            .contains("[Container] Build phase complete")
+    );
+}
