@@ -223,11 +223,7 @@ impl PythonDetector {
             } else {
                 "app:app"
             };
-            if deps.contains("eventlet") {
-                format!("gunicorn --worker-class eventlet -w 1 {target} --bind 0.0.0.0:3000")
-            } else {
-                format!("gunicorn {target} --bind 0.0.0.0:3000")
-            }
+            format!("gunicorn {target} --bind 0.0.0.0:3000")
         } else if deps.contains("flask") {
             "flask run --host=0.0.0.0 --port=3000".to_string()
         } else if has_file("app.py") {

@@ -651,14 +651,37 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
 
     fn rollback(
         &self,
-        _failed_deployment: &Deployment,
+        failed_deployment: &Deployment,
         previous_healthy: Option<&Deployment>,
     ) -> BoxFuture<'_, Result<(), ApiError>> {
         let adapter = self.clone();
+        let failed = failed_deployment.clone();
         let previous = previous_healthy.cloned();
 
         Box::pin(async move {
             let Some(prev) = previous else {
+                let service_name = ecs_service_name(failed.project_id, &failed.environment);
+                if adapter
+                    .describe_active_service(&service_name)
+                    .await?
+                    .is_some()
+                {
+                    adapter
+                        .ecs_rpc(
+                            "UpdateService",
+                            &json!({
+                                "cluster": adapter.config.cluster_name,
+                                "service": service_name,
+                                "desiredCount": 0,
+                            }),
+                        )
+                        .await?;
+                }
+                adapter
+                    .routes
+                    .write()
+                    .await
+                    .remove(&(failed.project_id, failed.environment));
                 return Ok(());
             };
             adapter.deploy_revision(&prev, false).await?;

@@ -171,6 +171,8 @@ async fn handle_failure_and_auto_rollback(
     if previous_healthy.is_some() {
         rollback_deployment_internal(store, adapter, failed.id, previous_healthy).await
     } else {
+        // Allow the runtime adapter to scale down or clean up the unhealthy initial release.
+        let _ = adapter.rollback(&failed, None).await;
         Ok(failed)
     }
 }

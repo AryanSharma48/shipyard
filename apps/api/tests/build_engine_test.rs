@@ -1618,14 +1618,11 @@ fn test_detect_from_dir_with_root_and_monorepo_errors() {
         .to_string();
     assert!(missing_err.contains("does not exist"));
 
-    // Selecting backend -> Python + eventlet gunicorn command
+    // Selecting backend -> Python + built-in gunicorn worker command
     let detected = detect_from_dir_with_root(&base, Some("backend")).unwrap();
     match detected {
         DetectedRuntime::Python(cfg) => {
-            assert_eq!(
-                cfg.start_command,
-                "gunicorn --worker-class eventlet -w 1 app:app --bind 0.0.0.0:3000"
-            );
+            assert_eq!(cfg.start_command, "gunicorn app:app --bind 0.0.0.0:3000");
         }
         other => panic!("Expected Python runtime, got {other:?}"),
     }
@@ -1634,17 +1631,14 @@ fn test_detect_from_dir_with_root_and_monorepo_errors() {
 }
 
 #[test]
-fn test_python_detector_gunicorn_eventlet() {
+fn test_python_detector_gunicorn_uses_builtin_worker() {
     let cfg = PythonDetector::detect(
         Some("flask\nflask-socketio\neventlet\ngunicorn\n"),
         None,
         &["app.py"],
     )
     .unwrap();
-    assert_eq!(
-        cfg.start_command,
-        "gunicorn --worker-class eventlet -w 1 app:app --bind 0.0.0.0:3000"
-    );
+    assert_eq!(cfg.start_command, "gunicorn app:app --bind 0.0.0.0:3000");
 
     let plain = PythonDetector::detect(Some("flask\ngunicorn\n"), None, &["app.py"]).unwrap();
     assert_eq!(plain.start_command, "gunicorn app:app --bind 0.0.0.0:3000");
@@ -1858,9 +1852,7 @@ async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
     let generated_df =
         String::from_utf8(hex::decode(envs[0].get("SHIPYARD_DOCKERFILE_HEX").unwrap()).unwrap())
             .unwrap();
-    assert!(generated_df.contains(
-        "CMD [\"gunicorn\", \"--worker-class\", \"eventlet\", \"-w\", \"1\", \"app:app\", \"--bind\", \"0.0.0.0:3000\"]"
-    ));
+    assert!(generated_df.contains("CMD [\"gunicorn\", \"app:app\", \"--bind\", \"0.0.0.0:3000\"]"));
 
     let logs = store.get_build_logs(b_ok_id).await.unwrap().unwrap();
     assert!(logs.content.contains("(root_dir: backend)"));

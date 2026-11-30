@@ -749,3 +749,42 @@ async fn test_ecs_graceful_shutdown_sleeps_all_running_services_and_wakes_on_nex
     assert_eq!(one_svc.desired_count, 1);
     assert_eq!(two_svc.desired_count, 0);
 }
+
+#[tokio::test]
+async fn test_ecs_unhealthy_initial_deploy_scales_service_to_zero() {
+    let (port, mock_url, mock_state) = start_mock_ecs_server().await;
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+
+    let (project, build) = seed_project_and_build(
+        &store,
+        "broken-init",
+        "sha-init-bad",
+        Some("sha256:badinit"),
+    )
+    .await;
+
+    mock_state.health_ok.store(false, Ordering::SeqCst);
+
+    let dep = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project.id,
+        "sha-init-bad",
+        None,
+        Some(build.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dep.status, DeploymentStatus::Failed);
+
+    let updates = mock_state.update_calls.lock().await;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["desiredCount"].as_u64(), Some(0));
+
+    let services = mock_state.services.lock().await;
+    let svc = services.values().next().unwrap();
+    assert_eq!(svc.desired_count, 0);
+}
