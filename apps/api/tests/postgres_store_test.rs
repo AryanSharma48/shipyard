@@ -11,7 +11,7 @@ fn load_database_url() -> Option<String> {
     let _ = dotenvy::dotenv();
     let _ = dotenvy::from_filename("../../.env");
 
-    std::env::var("DATABASE_URL")
+    std::env::var("TEST_DATABASE_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -21,7 +21,7 @@ async fn get_pg_store() -> Option<PgProjectStore> {
     let db_url = match load_database_url() {
         Some(url) => url,
         None => {
-            println!("Skipping PostgreSQL integration test: DATABASE_URL is not configured");
+            println!("Skipping PostgreSQL integration test: TEST_DATABASE_URL is not configured");
             return None;
         }
     };

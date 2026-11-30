@@ -208,7 +208,9 @@ impl PgProjectStore {
 
     /// Applies embedded SQL migrations from `apps/api/migrations/`.
     pub async fn run_migrations(&self) -> Result<(), ApiError> {
-        sqlx::migrate!("./migrations")
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.set_ignore_missing(true);
+        migrator
             .run(&self.pool)
             .await
             .map_err(|err| ApiError::Internal(format!("Database migration failed: {err}")))

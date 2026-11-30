@@ -1666,7 +1666,11 @@ async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
 
-    assert!(render_buildspec().contains("ROOT_DIR"));
+    let buildspec = render_buildspec();
+    assert!(buildspec.contains("ROOT_DIR"));
+    assert!(buildspec.contains("CODEBUILD_SRC_DIR/src"));
+    assert!(buildspec.contains("CODEBUILD_BUILD_SUCCEEDING"));
+    assert!(!buildspec.contains("- cd src"));
 
     #[derive(Clone, Default)]
     struct MockState {

@@ -357,7 +357,8 @@ phases:
   pre_build:
     commands:
       - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
-      - mkdir -p src && cd src
+      - SRC_ROOT="${CODEBUILD_SRC_DIR:-$(pwd)}/src"
+      - mkdir -p "$SRC_ROOT" && cd "$SRC_ROOT"
       - git init
       - git remote add origin "$REPO_URL"
       - |
@@ -374,9 +375,13 @@ phases:
       - git checkout "$COMMIT_SHA"
   build:
     commands:
-      - cd src
       - |
         set -eu
+        if [ -n "${CODEBUILD_SRC_DIR:-}" ] && [ -d "$CODEBUILD_SRC_DIR/src" ]; then
+          cd "$CODEBUILD_SRC_DIR/src"
+        elif [ -d src ]; then
+          cd src
+        fi
         if [ -n "${ROOT_DIR:-}" ]; then
           if [ ! -d "$ROOT_DIR" ]; then
             echo "[shipyard] Configured ROOT_DIR '$ROOT_DIR' not found in checked out commit" >&2
@@ -395,7 +400,12 @@ phases:
         fi
   post_build:
     commands:
-      - docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
+      - |
+        if [ "${CODEBUILD_BUILD_SUCCEEDING:-1}" != "1" ]; then
+          echo "[shipyard] Skipping ECR push because build phase failed" >&2
+          exit 1
+        fi
+        docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
 "#
 }
 
