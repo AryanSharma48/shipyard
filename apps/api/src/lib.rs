@@ -25,6 +25,8 @@ pub struct AppState {
     pub queue: Arc<dyn JobQueue>,
     pub webhook_secret: String,
     pub api_key: Option<String>,
+    pub github_api_base: String,
+    pub github_token: Option<String>,
 }
 
 impl AppState {
@@ -40,6 +42,8 @@ impl AppState {
             queue,
             webhook_secret,
             api_key: None,
+            github_api_base: "https://api.github.com".to_string(),
+            github_token: None,
         }
     }
 
@@ -47,6 +51,21 @@ impl AppState {
         self.api_key = api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+        self
+    }
+
+    pub fn with_github_config(
+        mut self,
+        api_base: impl Into<String>,
+        token: Option<String>,
+    ) -> Self {
+        let base = api_base.into().trim().trim_end_matches('/').to_string();
+        if !base.is_empty() {
+            self.github_api_base = base;
+        }
+        self.github_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         self
     }
 
@@ -69,6 +88,8 @@ impl AppState {
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret: secret,
             api_key: None,
+            github_api_base: "https://api.github.com".to_string(),
+            github_token: None,
         }
     }
 
@@ -81,6 +102,8 @@ impl AppState {
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret: secret,
             api_key: None,
+            github_api_base: "https://api.github.com".to_string(),
+            github_token: None,
         }
     }
 
@@ -91,6 +114,8 @@ impl AppState {
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret,
             api_key: None,
+            github_api_base: "https://api.github.com".to_string(),
+            github_token: None,
         }
     }
 
@@ -103,6 +128,8 @@ impl AppState {
             queue: Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret: secret,
             api_key: None,
+            github_api_base: "https://api.github.com".to_string(),
+            github_token: None,
         }
     }
 
@@ -115,6 +142,8 @@ impl AppState {
             queue,
             webhook_secret: secret,
             api_key: None,
+            github_api_base: "https://api.github.com".to_string(),
+            github_token: None,
         }
     }
 
@@ -129,7 +158,14 @@ pub fn create_app(state: AppState) -> Router {
             "/projects",
             post(routes::projects::create_project).get(routes::projects::list_projects),
         )
-        .route("/projects/{id}", get(routes::projects::get_project))
+        .route(
+            "/projects/inspect",
+            post(routes::projects::inspect_project_repo),
+        )
+        .route(
+            "/projects/{id}",
+            get(routes::projects::get_project).patch(routes::projects::update_project),
+        )
         .route(
             "/projects/{id}/env",
             put(routes::env_vars::upsert_project_env_vars)

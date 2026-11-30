@@ -339,6 +339,7 @@ async fn seed_project_and_build(
         name: name.to_string(),
         repo_url: format!("https://github.com/acme/{name}"),
         default_branch: "main".to_string(),
+        root_dir: None,
         created_at: now,
         updated_at: now,
     };

@@ -266,6 +266,7 @@ async fn test_build_worker_automated_deployment_success() {
         name: "auto-deploy-app".to_string(),
         repo_url: "https://github.com/org/auto-deploy-app".to_string(),
         default_branch: "main".to_string(),
+        root_dir: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -338,6 +339,7 @@ async fn test_build_worker_automated_deployment_adapter_failure() {
         name: "failing-deploy-app".to_string(),
         repo_url: "https://github.com/org/failing-deploy-app".to_string(),
         default_branch: "main".to_string(),
+        root_dir: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -1490,4 +1492,372 @@ async fn test_codebuild_ecr_runner_custom_node_python_and_failure_logs() {
             .content
             .contains("[Container] Build phase complete")
     );
+}
+
+#[test]
+fn test_normalize_root_dir_and_validation() {
+    use shipyard_api::models::normalize_root_dir;
+
+    assert_eq!(normalize_root_dir(None).unwrap(), None);
+    assert_eq!(normalize_root_dir(Some("")).unwrap(), None);
+    assert_eq!(normalize_root_dir(Some("  .  ")).unwrap(), None);
+    assert_eq!(normalize_root_dir(Some("./")).unwrap(), None);
+    assert_eq!(normalize_root_dir(Some("/")).unwrap(), None);
+    assert_eq!(
+        normalize_root_dir(Some("./backend/")).unwrap(),
+        Some("backend".to_string())
+    );
+    assert_eq!(
+        normalize_root_dir(Some("apps\\api\\")).unwrap(),
+        Some("apps/api".to_string())
+    );
+
+    assert!(normalize_root_dir(Some("../outside")).is_err());
+    assert!(normalize_root_dir(Some("backend/../etc")).is_err());
+    assert!(normalize_root_dir(Some("backend//api")).is_err());
+    assert!(normalize_root_dir(Some("bad dir")).is_err());
+}
+
+#[test]
+fn test_inspect_repo_paths_and_local_dir() {
+    use shipyard_api::builder::{inspect_local_dir, inspect_repo_paths};
+
+    // 1. Monorepo (Online-Buzzer style): backend (python) + frontend (node), no root manifest
+    let monorepo = inspect_repo_paths(
+        "https://github.com/AryanSharma48/Online-Buzzer",
+        "main",
+        &[
+            "README.md".to_string(),
+            ".gitignore".to_string(),
+            "backend/app.py".to_string(),
+            "backend/requirements.txt".to_string(),
+            "frontend/package.json".to_string(),
+            "frontend/src/App.jsx".to_string(),
+        ],
+    );
+    assert!(!monorepo.root_has_dockerfile);
+    assert!(monorepo.root_lockfiles.is_empty());
+    assert!(!monorepo.root_deployable);
+    assert!(monorepo.needs_root_dir_selection);
+    assert_eq!(monorepo.suggested_root_dir, None);
+    assert_eq!(monorepo.directories.len(), 2);
+    assert_eq!(monorepo.directories[0].path, "backend");
+    assert_eq!(monorepo.directories[0].runtime.as_deref(), Some("python"));
+    assert!(monorepo.directories[0].deployable);
+    assert_eq!(monorepo.directories[1].path, "frontend");
+    assert_eq!(monorepo.directories[1].runtime.as_deref(), Some("node"));
+    assert!(monorepo.directories[1].deployable);
+
+    // 2. Root Dockerfile + lockfile + non-deployable subdir -> no selection needed
+    let root_app = inspect_repo_paths(
+        "https://github.com/acme/root-app",
+        "main",
+        &[
+            "Dockerfile".to_string(),
+            "package.json".to_string(),
+            "package-lock.json".to_string(),
+            "docs/guide.md".to_string(),
+        ],
+    );
+    assert!(root_app.root_has_dockerfile);
+    assert_eq!(root_app.root_lockfiles, vec!["package-lock.json"]);
+    assert!(root_app.root_deployable);
+    assert!(!root_app.needs_root_dir_selection);
+    assert_eq!(root_app.suggested_root_dir.as_deref(), Some("."));
+    assert_eq!(root_app.directories.len(), 1);
+    assert!(!root_app.directories[0].deployable);
+
+    // 3. Single deployable subdir with empty root -> suggests that subdir
+    let base = std::env::temp_dir().join(format!("shipyard-inspect-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(base.join("service")).unwrap();
+    std::fs::write(base.join("README.md"), "# mono\n").unwrap();
+    std::fs::write(base.join("service/Dockerfile"), "FROM alpine:3.20\n").unwrap();
+    std::fs::write(base.join("service/yarn.lock"), "# yarn\n").unwrap();
+
+    let local = inspect_local_dir(&base).unwrap();
+    assert!(!local.root_deployable);
+    assert!(local.needs_root_dir_selection);
+    assert_eq!(local.suggested_root_dir.as_deref(), Some("service"));
+    assert_eq!(local.directories.len(), 1);
+    assert!(local.directories[0].has_dockerfile);
+    assert_eq!(local.directories[0].lockfiles, vec!["yarn.lock"]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_detect_from_dir_with_root_and_monorepo_errors() {
+    use shipyard_api::builder::detect_from_dir_with_root;
+
+    let base = std::env::temp_dir().join(format!("shipyard-root-detect-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(base.join("backend")).unwrap();
+    std::fs::create_dir_all(base.join("frontend")).unwrap();
+    std::fs::write(
+        base.join("backend/requirements.txt"),
+        "flask\neventlet\ngunicorn\n",
+    )
+    .unwrap();
+    std::fs::write(base.join("backend/app.py"), "app = object()\n").unwrap();
+    std::fs::write(
+        base.join("frontend/package.json"),
+        r#"{"name":"web","scripts":{"build":"vite build"}}"#,
+    )
+    .unwrap();
+
+    // Without root_dir -> BadRequest surfacing deployable directories
+    let err = detect_from_dir_with_root(&base, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Unsupported repository"));
+    assert!(err.contains("backend (python)"));
+    assert!(err.contains("frontend (node)"));
+
+    // Nonexistent root_dir -> explicit BadRequest
+    let missing_err = detect_from_dir_with_root(&base, Some("worker"))
+        .unwrap_err()
+        .to_string();
+    assert!(missing_err.contains("does not exist"));
+
+    // Selecting backend -> Python + eventlet gunicorn command
+    let detected = detect_from_dir_with_root(&base, Some("backend")).unwrap();
+    match detected {
+        DetectedRuntime::Python(cfg) => {
+            assert_eq!(
+                cfg.start_command,
+                "gunicorn --worker-class eventlet -w 1 app:app --bind 0.0.0.0:3000"
+            );
+        }
+        other => panic!("Expected Python runtime, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_python_detector_gunicorn_eventlet() {
+    let cfg = PythonDetector::detect(
+        Some("flask\nflask-socketio\neventlet\ngunicorn\n"),
+        None,
+        &["app.py"],
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.start_command,
+        "gunicorn --worker-class eventlet -w 1 app:app --bind 0.0.0.0:3000"
+    );
+
+    let plain = PythonDetector::detect(Some("flask\ngunicorn\n"), None, &["app.py"]).unwrap();
+    assert_eq!(plain.start_command, "gunicorn app:app --bind 0.0.0.0:3000");
+}
+
+#[tokio::test]
+async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
+    use axum::{
+        Json, Router,
+        extract::{Path as AxumPath, State},
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use shipyard_api::aws::{AwsCredentials, AwsSigV4Client};
+    use shipyard_api::builder::codebuild::render_buildspec;
+    use shipyard_api::builder::{CodeBuildConfig, CodeBuildContainerRunner};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    assert!(render_buildspec().contains("ROOT_DIR"));
+
+    #[derive(Clone, Default)]
+    struct MockState {
+        start_build_envs: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    }
+
+    async fn github_tree(
+        AxumPath((_owner, _repo, _sha)): AxumPath<(String, String, String)>,
+    ) -> Json<serde_json::Value> {
+        let files = [
+            "README.md",
+            "backend/app.py",
+            "backend/requirements.txt",
+            "frontend/package.json",
+        ];
+        let tree: Vec<serde_json::Value> = files
+            .iter()
+            .map(|p| serde_json::json!({ "path": p, "type": "blob" }))
+            .collect();
+        Json(serde_json::json!({ "tree": tree }))
+    }
+
+    async fn github_contents(
+        AxumPath((_owner, _repo, file_path)): AxumPath<(String, String, String)>,
+    ) -> (StatusCode, String) {
+        match file_path.as_str() {
+            "backend/requirements.txt" => (
+                StatusCode::OK,
+                "flask\nflask-socketio\neventlet\ngunicorn\n".to_string(),
+            ),
+            "backend/app.py" => (StatusCode::OK, "app = object()\n".to_string()),
+            _ => (StatusCode::NOT_FOUND, "not found".to_string()),
+        }
+    }
+
+    async fn aws_rpc(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        raw_body: axum::body::Bytes,
+    ) -> Json<serde_json::Value> {
+        let target = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body: serde_json::Value = serde_json::from_slice(&raw_body).unwrap();
+        match target {
+            "CodeBuild_20161006.StartBuild" => {
+                let mut env_map = HashMap::new();
+                for item in body["environmentVariablesOverride"].as_array().unwrap() {
+                    env_map.insert(
+                        item["name"].as_str().unwrap().to_string(),
+                        item["value"].as_str().unwrap().to_string(),
+                    );
+                }
+                state.start_build_envs.lock().await.push(env_map);
+                Json(serde_json::json!({ "build": { "id": "shipyard-builder:cb-mono-1" } }))
+            }
+            "CodeBuild_20161006.BatchGetBuilds" => Json(serde_json::json!({
+                "builds": [{
+                    "id": "shipyard-builder:cb-mono-1",
+                    "buildStatus": "SUCCEEDED",
+                    "logs": { "groupName": "/aws/codebuild/shipyard", "streamName": "s1" }
+                }]
+            })),
+            "Logs_20140328.GetLogEvents" => Json(serde_json::json!({ "events": [] })),
+            "AmazonEC2ContainerRegistry_V20150921.DescribeImages" => Json(serde_json::json!({
+                "imageDetails": [{
+                    "imageDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }]
+            })),
+            other => panic!("Unexpected AWS RPC target: {other}"),
+        }
+    }
+
+    let mock_state = MockState::default();
+    let router = Router::new()
+        .route("/repos/{owner}/{repo}/git/trees/{sha}", get(github_tree))
+        .route(
+            "/repos/{owner}/{repo}/contents/{*path}",
+            get(github_contents),
+        )
+        .route("/", post(aws_rpc))
+        .with_state(mock_state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    let aws = AwsSigV4Client::new(AwsCredentials::new(
+        "ap-southeast-2",
+        "test-ak",
+        "test-sk",
+        None,
+    ));
+    let config = CodeBuildConfig {
+        project_name: "shipyard-builder".to_string(),
+        ecr_repository_url: "123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/shipyard-apps"
+            .to_string(),
+        codebuild_endpoint: format!("{base_url}/"),
+        ecr_endpoint: format!("{base_url}/"),
+        logs_endpoint: format!("{base_url}/"),
+        github_api_base: base_url,
+        github_token: None,
+        poll_interval: Duration::from_millis(10),
+        build_timeout: Duration::from_secs(5),
+    };
+    let runner = Arc::new(CodeBuildContainerRunner::new(aws, config).unwrap());
+    let store = Arc::new(MemoryProjectStore::new());
+    let queue = Arc::new(MemoryJobQueue::new());
+    let worker = BuildWorker::with_runner(store.clone(), queue.clone(), None, runner);
+
+    // 1. Without root_dir -> fails cleanly listing deployable directories
+    let p_id = Uuid::new_v4();
+    let b_fail_id = Uuid::new_v4();
+    store
+        .create_build(Build {
+            id: b_fail_id,
+            project_id: p_id,
+            commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            branch: "main".to_string(),
+            status: BuildStatus::Queued,
+            image_digest: None,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+    queue
+        .enqueue(BuildJob::new(
+            b_fail_id,
+            p_id,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            "main".to_string(),
+            "https://github.com/AryanSharma48/Online-Buzzer".to_string(),
+        ))
+        .await
+        .unwrap();
+    let failed_build = worker.process_one_job().await.unwrap().unwrap();
+    assert_eq!(failed_build.status, BuildStatus::Failed);
+    let reason = failed_build.failure_reason.unwrap();
+    assert!(reason.contains("backend (python)"));
+    assert!(reason.contains("frontend (node)"));
+
+    // 2. With root_dir = "backend" -> succeeds with ROOT_DIR=backend and eventlet gunicorn CMD
+    let b_ok_id = Uuid::new_v4();
+    store
+        .create_build(Build {
+            id: b_ok_id,
+            project_id: p_id,
+            commit_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            branch: "main".to_string(),
+            status: BuildStatus::Queued,
+            image_digest: None,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+    queue
+        .enqueue(
+            BuildJob::new(
+                b_ok_id,
+                p_id,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                "main".to_string(),
+                "https://github.com/AryanSharma48/Online-Buzzer".to_string(),
+            )
+            .with_root_dir(Some("backend".to_string())),
+        )
+        .await
+        .unwrap();
+    let ok_build = worker.process_one_job().await.unwrap().unwrap();
+    assert_eq!(ok_build.status, BuildStatus::Succeeded);
+
+    let envs = mock_state.start_build_envs.lock().await;
+    assert_eq!(envs.len(), 1);
+    assert_eq!(envs[0].get("ROOT_DIR").map(String::as_str), Some("backend"));
+    let generated_df =
+        String::from_utf8(hex::decode(envs[0].get("SHIPYARD_DOCKERFILE_HEX").unwrap()).unwrap())
+            .unwrap();
+    assert!(generated_df.contains(
+        "CMD [\"gunicorn\", \"--worker-class\", \"eventlet\", \"-w\", \"1\", \"app:app\", \"--bind\", \"0.0.0.0:3000\"]"
+    ));
+
+    let logs = store.get_build_logs(b_ok_id).await.unwrap().unwrap();
+    assert!(logs.content.contains("(root_dir: backend)"));
 }

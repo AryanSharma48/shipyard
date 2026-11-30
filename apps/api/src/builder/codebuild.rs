@@ -2,6 +2,7 @@ use crate::aws::{AwsCredentials, AwsSigV4Client, non_empty_env};
 use crate::builder::detector::{DetectedRuntime, detect_runtime_from_github};
 use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
 use crate::error::ApiError;
+use crate::models::normalize_root_dir;
 use crate::queue::BuildJob;
 use crate::store::BoxFuture;
 use std::time::{Duration, Instant};
@@ -100,6 +101,7 @@ impl CodeBuildContainerRunner {
         validate_commit_sha(&job.commit_sha)?;
         let (owner, repo) = parse_github_owner_repo(&job.repo_url)?;
         let clone_url = format!("https://github.com/{owner}/{repo}.git");
+        let root_dir = normalize_root_dir(job.root_dir.as_deref())?;
 
         let (runtime, generated_dockerfile) = detect_runtime_from_github(
             &self.http,
@@ -108,6 +110,7 @@ impl CodeBuildContainerRunner {
             &owner,
             &repo,
             &job.commit_sha,
+            root_dir.as_deref(),
         )
         .await?;
         let label = match runtime {
@@ -115,10 +118,17 @@ impl CodeBuildContainerRunner {
             DetectedRuntime::Node(_) => "auto-detected Node.js",
             DetectedRuntime::Python(_) => "auto-detected Python",
         };
-        logs.push(format!(
-            "[shipyard] Detected {label} for {owner}/{repo}@{}",
-            job.commit_sha
-        ));
+        if let Some(dir) = &root_dir {
+            logs.push(format!(
+                "[shipyard] Detected {label} for {owner}/{repo}@{} (root_dir: {dir})",
+                job.commit_sha
+            ));
+        } else {
+            logs.push(format!(
+                "[shipyard] Detected {label} for {owner}/{repo}@{}",
+                job.commit_sha
+            ));
+        }
 
         let build_short: String = job.build_id.simple().to_string().chars().take(8).collect();
         let image_tag_name = format!("{}-{build_short}", job.project_id.simple());
@@ -129,6 +139,7 @@ impl CodeBuildContainerRunner {
                 job,
                 &clone_url,
                 &image_tag_name,
+                root_dir.as_deref(),
                 generated_dockerfile.as_deref(),
             )
             .await?;
@@ -175,6 +186,7 @@ impl CodeBuildContainerRunner {
         job: &BuildJob,
         clone_url: &str,
         image_tag_name: &str,
+        root_dir: Option<&str>,
         generated_dockerfile: Option<&str>,
     ) -> Result<String, ApiError> {
         let mut env_vars = vec![
@@ -186,6 +198,9 @@ impl CodeBuildContainerRunner {
             env_var_json("IMAGE_TAG", image_tag_name),
             env_var_json("AWS_DEFAULT_REGION", self.aws.region()),
         ];
+        if let Some(dir) = root_dir {
+            env_vars.push(env_var_json("ROOT_DIR", dir));
+        }
         if let Some(df) = generated_dockerfile {
             env_vars.push(env_var_json(
                 "SHIPYARD_DOCKERFILE_HEX",
@@ -361,11 +376,22 @@ phases:
     commands:
       - cd src
       - |
+        set -eu
+        if [ -n "${ROOT_DIR:-}" ]; then
+          if [ ! -d "$ROOT_DIR" ]; then
+            echo "[shipyard] Configured ROOT_DIR '$ROOT_DIR' not found in checked out commit" >&2
+            exit 1
+          fi
+          cd "$ROOT_DIR"
+        fi
         if [ -n "${SHIPYARD_DOCKERFILE_HEX:-}" ]; then
           python3 -c 'import os; open(".shipyard.Dockerfile", "wb").write(bytes.fromhex(os.environ["SHIPYARD_DOCKERFILE_HEX"]))'
           docker build -f .shipyard.Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
-        else
+        elif [ -f Dockerfile ]; then
           docker build -f Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
+        else
+          echo "[shipyard] No Dockerfile found in build root" >&2
+          exit 1
         fi
   post_build:
     commands:

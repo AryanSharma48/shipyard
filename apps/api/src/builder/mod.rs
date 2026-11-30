@@ -6,9 +6,11 @@ pub mod worker;
 
 pub use codebuild::{CodeBuildConfig, CodeBuildContainerRunner};
 pub use detector::{
-    DetectedRuntime, NodeDetector, NodeProjectConfig, PackageManager, PythonDetector,
-    PythonPackageManager, PythonProjectConfig, detect_from_dir, detect_runtime_from_github,
-    filter_python_rel_paths, parse_github_owner_repo, validate_commit_sha,
+    DetectedDirectory, DetectedRuntime, NodeDetector, NodeProjectConfig, PackageManager,
+    PythonDetector, PythonPackageManager, PythonProjectConfig, RepoInspection, detect_from_dir,
+    detect_from_dir_with_root, detect_runtime_from_github, filter_python_rel_paths,
+    inspect_github_repo, inspect_local_dir, inspect_repo_paths, parse_github_owner_repo,
+    validate_commit_sha, validate_git_ref,
 };
 pub use docker::{
     BuildFailure, BuildResult, ContainerRunner, LocalDockerRunner, MockContainerRunner,

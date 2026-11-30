@@ -324,3 +324,54 @@ async fn test_get_nonexistent_build_returns_404() {
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn test_webhook_push_propagates_project_root_dir() {
+    use shipyard_api::queue::{JobQueue, MemoryJobQueue};
+    use std::sync::Arc;
+
+    let queue = Arc::new(MemoryJobQueue::new());
+    let state = AppState::in_memory_with_secret(TEST_SECRET.to_string()).with_queue(queue.clone());
+    let app = create_app(state);
+
+    let create_payload = serde_json::json!({
+        "name": "online-buzzer-backend",
+        "repo_url": "https://github.com/AryanSharma48/Online-Buzzer",
+        "default_branch": "main",
+        "root_dir": "./backend/"
+    });
+    let create_req = Request::builder()
+        .uri("/projects")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(create_payload.to_string()))
+        .unwrap();
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created_json = response_json(create_res.into_body()).await;
+    assert_eq!(created_json["root_dir"], "backend");
+
+    let push_body = serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "deadbeef1234567890",
+        "repository": {
+            "full_name": "AryanSharma48/Online-Buzzer"
+        }
+    })
+    .to_string();
+    let sig = compute_signature(TEST_SECRET, push_body.as_bytes());
+    let push_req = Request::builder()
+        .uri("/webhooks/github")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "delivery-monorepo-1")
+        .header("x-hub-signature-256", sig)
+        .body(Body::from(push_body))
+        .unwrap();
+    let push_res = app.oneshot(push_req).await.unwrap();
+    assert_eq!(push_res.status(), StatusCode::ACCEPTED);
+
+    let dequeued = queue.dequeue().await.unwrap().unwrap();
+    assert_eq!(dequeued.root_dir.as_deref(), Some("backend"));
+}

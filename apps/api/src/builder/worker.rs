@@ -130,8 +130,17 @@ impl BuildWorker {
                 reason,
             })?;
 
+        // Fallback to the project's configured root_dir if the queued job omitted it
+        let mut effective_job = job.clone();
+        if effective_job.root_dir.is_none()
+            && let Ok(Some(project)) = self.store.get_project(effective_job.project_id).await
+            && project.root_dir.is_some()
+        {
+            effective_job.root_dir = project.root_dir;
+        }
+
         // Build container image via ContainerRunner
-        let result = self.runner.build_job(job).await?;
+        let result = self.runner.build_job(&effective_job).await?;
 
         self.store
             .save_build_logs(job.build_id, &result.logs)

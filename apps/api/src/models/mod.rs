@@ -14,4 +14,6 @@ pub use env_var::{
     UpsertEnvVarsRequest, mask_env_value, normalize_environment, validate_env_key,
 };
 pub use environment::Environment;
-pub use project::{CreateProjectRequest, Project};
+pub use project::{
+    CreateProjectRequest, InspectRepoRequest, Project, UpdateProjectRequest, normalize_root_dir,
+};

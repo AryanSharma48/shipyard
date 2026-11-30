@@ -1,9 +1,10 @@
 use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
+use crate::models::normalize_root_dir;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -215,12 +216,17 @@ impl PythonDetector {
                 "python manage.py runserver 0.0.0.0:3000".to_string()
             }
         } else if deps.contains("gunicorn") {
-            if has_file("wsgi.py") {
-                "gunicorn wsgi:app --bind 0.0.0.0:3000".to_string()
+            let target = if has_file("wsgi.py") {
+                "wsgi:app"
             } else if has_file("main.py") {
-                "gunicorn main:app --bind 0.0.0.0:3000".to_string()
+                "main:app"
             } else {
-                "gunicorn app:app --bind 0.0.0.0:3000".to_string()
+                "app:app"
+            };
+            if deps.contains("eventlet") {
+                format!("gunicorn --worker-class eventlet -w 1 {target} --bind 0.0.0.0:3000")
+            } else {
+                format!("gunicorn {target} --bind 0.0.0.0:3000")
             }
         } else if deps.contains("flask") {
             "flask run --host=0.0.0.0 --port=3000".to_string()
@@ -247,8 +253,195 @@ pub enum DetectedRuntime {
     Python(PythonProjectConfig),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedDirectory {
+    pub path: String,
+    pub runtime: Option<String>,
+    pub has_dockerfile: bool,
+    pub lockfiles: Vec<String>,
+    pub manifests: Vec<String>,
+    pub deployable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoInspection {
+    pub repo_url: String,
+    pub branch: String,
+    pub root_has_dockerfile: bool,
+    pub root_lockfiles: Vec<String>,
+    pub root_deployable: bool,
+    pub needs_root_dir_selection: bool,
+    pub suggested_root_dir: Option<String>,
+    pub directories: Vec<DetectedDirectory>,
+}
+
+const KNOWN_MANIFESTS: &[&str] = &[
+    "Dockerfile",
+    "package.json",
+    "requirements.txt",
+    "pyproject.toml",
+];
+
+const KNOWN_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "poetry.lock",
+    "uv.lock",
+    "Pipfile.lock",
+];
+
+fn is_excluded_top_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "venv" | "__pycache__" | "target" | "dist" | "build" | "vendor"
+        )
+}
+
+fn inspect_dir_files(path: &str, file_names: &BTreeSet<String>) -> DetectedDirectory {
+    let manifests: Vec<String> = KNOWN_MANIFESTS
+        .iter()
+        .filter(|m| file_names.contains(**m))
+        .map(|m| (*m).to_string())
+        .collect();
+    let lockfiles: Vec<String> = KNOWN_LOCKFILES
+        .iter()
+        .filter(|l| file_names.contains(**l))
+        .map(|l| (*l).to_string())
+        .collect();
+
+    let has_dockerfile = file_names.contains("Dockerfile");
+    let runtime = if has_dockerfile {
+        Some("dockerfile".to_string())
+    } else if file_names.contains("package.json") {
+        Some("node".to_string())
+    } else if file_names.contains("requirements.txt") || file_names.contains("pyproject.toml") {
+        Some("python".to_string())
+    } else {
+        None
+    };
+
+    let deployable = runtime.is_some();
+    DetectedDirectory {
+        path: path.to_string(),
+        runtime,
+        has_dockerfile,
+        lockfiles,
+        manifests,
+        deployable,
+    }
+}
+
+/// Inspects normalized repository blob paths for root manifests/lockfiles and top-level subdirectories.
+pub fn inspect_repo_paths(repo_url: &str, branch: &str, blob_paths: &[String]) -> RepoInspection {
+    let mut root_files = BTreeSet::new();
+    let mut top_dir_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for raw in blob_paths {
+        let trimmed = raw.trim_start_matches("./").trim_start_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.split_once('/') {
+            None => {
+                root_files.insert(trimmed.to_string());
+            }
+            Some((dir, rest)) => {
+                if is_excluded_top_dir(dir) {
+                    continue;
+                }
+                let entry = top_dir_files.entry(dir.to_string()).or_default();
+                if !rest.is_empty() && !rest.contains('/') {
+                    entry.insert(rest.to_string());
+                }
+            }
+        }
+    }
+
+    let root = inspect_dir_files(".", &root_files);
+    let directories: Vec<DetectedDirectory> = top_dir_files
+        .iter()
+        .map(|(dir, files)| inspect_dir_files(dir, files))
+        .collect();
+
+    let deployable_subdirs: Vec<&DetectedDirectory> =
+        directories.iter().filter(|d| d.deployable).collect();
+
+    let (needs_root_dir_selection, suggested_root_dir) =
+        if !root.deployable && !deployable_subdirs.is_empty() {
+            let suggested = if deployable_subdirs.len() == 1 {
+                Some(deployable_subdirs[0].path.clone())
+            } else {
+                None
+            };
+            (true, suggested)
+        } else if root.deployable && !deployable_subdirs.is_empty() {
+            (true, Some(".".to_string()))
+        } else if root.deployable && deployable_subdirs.is_empty() {
+            (false, Some(".".to_string()))
+        } else {
+            (!directories.is_empty(), None)
+        };
+
+    RepoInspection {
+        repo_url: repo_url.to_string(),
+        branch: branch.to_string(),
+        root_has_dockerfile: root.has_dockerfile,
+        root_lockfiles: root.lockfiles,
+        root_deployable: root.deployable,
+        needs_root_dir_selection,
+        suggested_root_dir,
+        directories,
+    }
+}
+
+fn format_unsupported_root_error(inspection: &RepoInspection) -> ApiError {
+    let deployable: Vec<String> = inspection
+        .directories
+        .iter()
+        .filter(|d| d.deployable)
+        .map(|d| {
+            let rt = d.runtime.as_deref().unwrap_or("unknown");
+            format!("{} ({rt})", d.path)
+        })
+        .collect();
+
+    if deployable.is_empty() {
+        ApiError::BadRequest(
+            "Unsupported repository: no Dockerfile, package.json, requirements.txt, or pyproject.toml found"
+                .to_string(),
+        )
+    } else {
+        ApiError::BadRequest(format!(
+            "Unsupported repository root: no Dockerfile, package.json, requirements.txt, or pyproject.toml found. Detected deployable directories: {}. Set root_dir to select one.",
+            deployable.join(", ")
+        ))
+    }
+}
+
 pub fn detect_from_dir(repo_dir: &Path) -> Result<DetectedRuntime, ApiError> {
-    let dockerfile_path = repo_dir.join("Dockerfile");
+    detect_from_dir_with_root(repo_dir, None)
+}
+
+pub fn detect_from_dir_with_root(
+    repo_dir: &Path,
+    root_dir: Option<&str>,
+) -> Result<DetectedRuntime, ApiError> {
+    let normalized_root = normalize_root_dir(root_dir)?;
+    let target_dir = if let Some(sub) = &normalized_root {
+        let joined = repo_dir.join(sub);
+        if !joined.is_dir() {
+            return Err(ApiError::BadRequest(format!(
+                "Configured root_dir '{sub}' does not exist in repository"
+            )));
+        }
+        joined
+    } else {
+        repo_dir.to_path_buf()
+    };
+
+    let dockerfile_path = target_dir.join("Dockerfile");
     if dockerfile_path.is_file() {
         let content = fs::read_to_string(&dockerfile_path)
             .map_err(|err| ApiError::Internal(format!("Failed to read Dockerfile: {err}")))?;
@@ -257,21 +450,21 @@ pub fn detect_from_dir(repo_dir: &Path) -> Result<DetectedRuntime, ApiError> {
         }
     }
 
-    let pkg_path = repo_dir.join("package.json");
+    let pkg_path = target_dir.join("package.json");
     if pkg_path.is_file() {
         let pkg_json = fs::read_to_string(&pkg_path)
             .map_err(|err| ApiError::Internal(format!("Failed to read package.json: {err}")))?;
         let cfg = NodeDetector::detect_with_lockfiles(
             &pkg_json,
-            repo_dir.join("pnpm-lock.yaml").is_file(),
-            repo_dir.join("yarn.lock").is_file(),
+            target_dir.join("pnpm-lock.yaml").is_file(),
+            target_dir.join("yarn.lock").is_file(),
         )?;
 
         return Ok(DetectedRuntime::Node(cfg));
     }
 
-    let req_path = repo_dir.join("requirements.txt");
-    let pyproj_path = repo_dir.join("pyproject.toml");
+    let req_path = target_dir.join("requirements.txt");
+    let pyproj_path = target_dir.join("pyproject.toml");
     if req_path.is_file() || pyproj_path.is_file() {
         let req = req_path
             .is_file()
@@ -284,15 +477,56 @@ pub fn detect_from_dir(repo_dir: &Path) -> Result<DetectedRuntime, ApiError> {
             .transpose()
             .map_err(|err| ApiError::Internal(format!("Failed to read pyproject.toml: {err}")))?;
 
-        let files = collect_python_rel_files(repo_dir)?;
+        let files = collect_python_rel_files(&target_dir)?;
         let file_refs: Vec<&str> = files.iter().map(String::as_str).collect();
         let cfg = PythonDetector::detect(req.as_deref(), pyproj.as_deref(), &file_refs)?;
         return Ok(DetectedRuntime::Python(cfg));
     }
 
-    Err(ApiError::BadRequest(
-        "Unsupported repository: no Dockerfile, package.json, requirements.txt, or pyproject.toml found"
-            .to_string(),
+    if let Some(sub) = normalized_root {
+        return Err(ApiError::BadRequest(format!(
+            "Unsupported directory '{sub}': no Dockerfile, package.json, requirements.txt, or pyproject.toml found"
+        )));
+    }
+
+    let inspection = inspect_local_dir(repo_dir)?;
+    Err(format_unsupported_root_error(&inspection))
+}
+
+pub fn inspect_local_dir(repo_dir: &Path) -> Result<RepoInspection, ApiError> {
+    let mut blob_paths = Vec::new();
+    let entries = fs::read_dir(repo_dir)
+        .map_err(|err| ApiError::Internal(format!("Failed to read repository directory: {err}")))?;
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if path.is_file() {
+            blob_paths.push(name);
+        } else if path.is_dir()
+            && !is_excluded_top_dir(&name)
+            && let Ok(sub_entries) = fs::read_dir(&path)
+        {
+            let mut had_child = false;
+            for sub in sub_entries.flatten() {
+                had_child = true;
+                let sub_name = sub.file_name().to_string_lossy().to_string();
+                if sub.path().is_file() {
+                    blob_paths.push(format!("{name}/{sub_name}"));
+                } else if sub.path().is_dir() {
+                    blob_paths.push(format!("{name}/{sub_name}/_"));
+                }
+            }
+            if !had_child {
+                blob_paths.push(format!("{name}/"));
+            }
+        }
+    }
+
+    Ok(inspect_repo_paths(
+        &repo_dir.display().to_string(),
+        "local",
+        &blob_paths,
     ))
 }
 
@@ -395,17 +629,34 @@ pub fn validate_commit_sha(sha: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Inspects a GitHub commit tree and returns `(DetectedRuntime, Option<generated_dockerfile>)`.
-pub async fn detect_runtime_from_github(
+pub fn validate_git_ref(git_ref: &str) -> Result<(), ApiError> {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("//")
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "Invalid git reference '{git_ref}'"
+        )));
+    }
+    Ok(())
+}
+
+async fn fetch_github_tree_blobs(
     http: &reqwest::Client,
     github_api_base: &str,
     github_token: Option<&str>,
     owner: &str,
     repo: &str,
-    commit_sha: &str,
-) -> Result<(DetectedRuntime, Option<String>), ApiError> {
-    let tree_url =
-        format!("{github_api_base}/repos/{owner}/{repo}/git/trees/{commit_sha}?recursive=1");
+    git_ref: &str,
+) -> Result<Vec<String>, ApiError> {
+    let base = github_api_base.trim_end_matches('/');
+    let tree_url = format!("{base}/repos/{owner}/{repo}/git/trees/{git_ref}?recursive=1");
     let tree_text =
         github_get(http, &tree_url, "application/vnd.github+json", github_token).await?;
     let tree_json: Value = serde_json::from_str(&tree_text)
@@ -417,15 +668,103 @@ pub async fn detect_runtime_from_github(
             ApiError::Internal("GitHub git tree response missing 'tree' array".to_string())
         })?;
 
-    let blob_paths: Vec<String> = entries
+    Ok(entries
         .iter()
         .filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("blob"))
         .filter_map(|i| i.get("path").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
-    let blob_set: HashSet<&str> = blob_paths.iter().map(String::as_str).collect();
+        .collect())
+}
+
+/// Inspects a GitHub repository's root manifests/lockfiles and top-level directories.
+pub async fn inspect_github_repo(
+    http: &reqwest::Client,
+    github_api_base: &str,
+    github_token: Option<&str>,
+    repo_url: &str,
+    branch: Option<&str>,
+) -> Result<RepoInspection, ApiError> {
+    let (owner, repo) = parse_github_owner_repo(repo_url)?;
+    let base = github_api_base.trim_end_matches('/');
+
+    let resolved_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => {
+            validate_git_ref(b)?;
+            b.to_string()
+        }
+        None => {
+            let repo_meta_url = format!("{base}/repos/{owner}/{repo}");
+            let meta_text = github_get(
+                http,
+                &repo_meta_url,
+                "application/vnd.github+json",
+                github_token,
+            )
+            .await?;
+            let meta_json: Value = serde_json::from_str(&meta_text).map_err(|err| {
+                ApiError::Internal(format!("Invalid GitHub repository JSON response: {err}"))
+            })?;
+            meta_json
+                .get("default_branch")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .unwrap_or("main")
+                .to_string()
+        }
+    };
+
+    let blob_paths =
+        fetch_github_tree_blobs(http, base, github_token, &owner, &repo, &resolved_branch).await?;
+
+    Ok(inspect_repo_paths(repo_url, &resolved_branch, &blob_paths))
+}
+
+/// Inspects a GitHub commit tree (optionally scoped to `root_dir`) and returns
+/// `(DetectedRuntime, Option<generated_dockerfile>)`.
+pub async fn detect_runtime_from_github(
+    http: &reqwest::Client,
+    github_api_base: &str,
+    github_token: Option<&str>,
+    owner: &str,
+    repo: &str,
+    commit_sha: &str,
+    root_dir: Option<&str>,
+) -> Result<(DetectedRuntime, Option<String>), ApiError> {
+    let normalized_root = normalize_root_dir(root_dir)?;
+    let base = github_api_base.trim_end_matches('/');
+    let all_blobs =
+        fetch_github_tree_blobs(http, base, github_token, owner, repo, commit_sha).await?;
+
+    let scoped_blobs: Vec<String> = match &normalized_root {
+        Some(sub) => {
+            let prefix = format!("{sub}/");
+            let matched: Vec<String> = all_blobs
+                .iter()
+                .filter_map(|p| {
+                    p.trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .strip_prefix(&prefix)
+                        .map(str::to_string)
+                })
+                .collect();
+            if matched.is_empty() {
+                return Err(ApiError::BadRequest(format!(
+                    "Configured root_dir '{sub}' does not exist in repository '{owner}/{repo}'"
+                )));
+            }
+            matched
+        }
+        None => all_blobs.clone(),
+    };
+
+    let blob_set: HashSet<&str> = scoped_blobs.iter().map(String::as_str).collect();
 
     let raw_url = |file: &str| {
-        format!("{github_api_base}/repos/{owner}/{repo}/contents/{file}?ref={commit_sha}")
+        let full_path = match &normalized_root {
+            Some(sub) => format!("{sub}/{file}"),
+            None => file.to_string(),
+        };
+        format!("{base}/repos/{owner}/{repo}/contents/{full_path}?ref={commit_sha}")
     };
 
     if blob_set.contains("Dockerfile") {
@@ -492,7 +831,7 @@ pub async fn detect_runtime_from_github(
         } else {
             None
         };
-        let py_paths = filter_python_rel_paths(blob_paths.iter().map(String::as_str));
+        let py_paths = filter_python_rel_paths(scoped_blobs.iter().map(String::as_str));
         let py_refs: Vec<&str> = py_paths.iter().map(String::as_str).collect();
         let runtime = DetectedRuntime::Python(PythonDetector::detect(
             req.as_deref(),
@@ -505,10 +844,14 @@ pub async fn detect_runtime_from_github(
         ));
     }
 
-    Err(ApiError::BadRequest(
-        "Unsupported repository: no Dockerfile, package.json, requirements.txt, or pyproject.toml found"
-            .to_string(),
-    ))
+    if let Some(sub) = normalized_root {
+        return Err(ApiError::BadRequest(format!(
+            "Unsupported directory '{sub}': no Dockerfile, package.json, requirements.txt, or pyproject.toml found"
+        )));
+    }
+
+    let inspection = inspect_repo_paths(&format!("{owner}/{repo}"), commit_sha, &all_blobs);
+    Err(format_unsupported_root_error(&inspection))
 }
 
 async fn github_get(

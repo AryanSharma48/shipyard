@@ -176,3 +176,184 @@ async fn test_list_and_get_project() {
             .contains("not found")
     );
 }
+
+#[tokio::test]
+async fn test_create_and_update_project_root_dir() {
+    let app = create_app(AppState::in_memory());
+
+    // Invalid traversal root_dir rejected
+    let bad_payload = serde_json::json!({
+        "name": "bad-root",
+        "repo_url": "https://github.com/example/monorepo",
+        "root_dir": "../secrets"
+    });
+    let bad_req = Request::builder()
+        .uri("/projects")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bad_payload.to_string()))
+        .unwrap();
+    let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+    // Valid normalized root_dir stored
+    let payload = serde_json::json!({
+        "name": "online-buzzer",
+        "repo_url": "https://github.com/AryanSharma48/Online-Buzzer",
+        "root_dir": "./backend/"
+    });
+    let create_req = Request::builder()
+        .uri("/projects")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = response_json(create_res.into_body()).await;
+    let project_id = created["id"].as_str().unwrap();
+    assert_eq!(created["root_dir"], "backend");
+
+    // PATCH updates root_dir and default_branch
+    let patch_req = Request::builder()
+        .uri(format!("/projects/{project_id}"))
+        .method("PATCH")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "default_branch": "develop",
+                "root_dir": "services/api"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let patch_res = app.clone().oneshot(patch_req).await.unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+    let patched = response_json(patch_res.into_body()).await;
+    assert_eq!(patched["default_branch"], "develop");
+    assert_eq!(patched["root_dir"], "services/api");
+
+    // PATCH with null clears root_dir back to repository root
+    let clear_req = Request::builder()
+        .uri(format!("/projects/{project_id}"))
+        .method("PATCH")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({ "root_dir": null }).to_string(),
+        ))
+        .unwrap();
+    let clear_res = app.clone().oneshot(clear_req).await.unwrap();
+    assert_eq!(clear_res.status(), StatusCode::OK);
+    let cleared = response_json(clear_res.into_body()).await;
+    assert!(cleared["root_dir"].is_null());
+    assert_eq!(cleared["default_branch"], "develop");
+}
+
+#[tokio::test]
+async fn test_inspect_project_repo_endpoint() {
+    use axum::{Json, Router, extract::Path as AxumPath, routing::get};
+    use tokio::net::TcpListener;
+
+    async fn mock_repo_meta(AxumPath((_owner, _repo)): AxumPath<(String, String)>) -> Json<Value> {
+        Json(serde_json::json!({ "default_branch": "main" }))
+    }
+
+    async fn mock_repo_tree(
+        AxumPath((_owner, repo, git_ref)): AxumPath<(String, String, String)>,
+    ) -> Json<Value> {
+        let paths: Vec<&str> = if repo == "Online-Buzzer" {
+            vec![
+                "README.md",
+                "backend/app.py",
+                "backend/requirements.txt",
+                "frontend/package.json",
+                "frontend/src/App.jsx",
+            ]
+        } else if git_ref == "release" {
+            vec![
+                "Dockerfile",
+                "package.json",
+                "pnpm-lock.yaml",
+                "apps/worker/requirements.txt",
+                "apps/worker/main.py",
+            ]
+        } else {
+            vec!["README.md"]
+        };
+
+        let tree: Vec<Value> = paths
+            .into_iter()
+            .map(|p| serde_json::json!({ "path": p, "type": "blob" }))
+            .collect();
+        Json(serde_json::json!({ "tree": tree }))
+    }
+
+    let gh_router = Router::new()
+        .route("/repos/{owner}/{repo}", get(mock_repo_meta))
+        .route(
+            "/repos/{owner}/{repo}/git/trees/{git_ref}",
+            get(mock_repo_tree),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, gh_router).await.unwrap();
+    });
+
+    let state = AppState::in_memory().with_github_config(format!("http://{addr}"), None);
+    let app = create_app(state);
+
+    // 1. Auto-resolved default branch on Online-Buzzer monorepo
+    let req1 = Request::builder()
+        .uri("/projects/inspect")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "repo_url": "https://github.com/AryanSharma48/Online-Buzzer"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+    let body1 = response_json(res1.into_body()).await;
+    assert_eq!(body1["branch"], "main");
+    assert_eq!(body1["root_has_dockerfile"], false);
+    assert_eq!(body1["root_deployable"], false);
+    assert_eq!(body1["needs_root_dir_selection"], true);
+    assert!(body1["suggested_root_dir"].is_null());
+    let dirs1 = body1["directories"].as_array().unwrap();
+    assert_eq!(dirs1.len(), 2);
+    assert_eq!(dirs1[0]["path"], "backend");
+    assert_eq!(dirs1[0]["runtime"], "python");
+    assert_eq!(dirs1[0]["deployable"], true);
+    assert_eq!(dirs1[1]["path"], "frontend");
+    assert_eq!(dirs1[1]["runtime"], "node");
+    assert_eq!(dirs1[1]["deployable"], true);
+
+    // 2. Explicit branch with root Dockerfile + lockfile + subdirectory
+    let req2 = Request::builder()
+        .uri("/projects/inspect")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "repo_url": "https://github.com/acme/hybrid-repo",
+                "branch": "release"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res2 = app.oneshot(req2).await.unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let body2 = response_json(res2.into_body()).await;
+    assert_eq!(body2["branch"], "release");
+    assert_eq!(body2["root_has_dockerfile"], true);
+    assert_eq!(
+        body2["root_lockfiles"],
+        serde_json::json!(["pnpm-lock.yaml"])
+    );
+    assert_eq!(body2["root_deployable"], true);
+    assert_eq!(body2["suggested_root_dir"], ".");
+}

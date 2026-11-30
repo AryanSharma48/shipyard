@@ -17,6 +17,8 @@ pub struct BuildJob {
     pub commit_sha: String,
     pub branch: String,
     pub repo_url: String,
+    #[serde(default)]
+    pub root_dir: Option<String>,
     pub enqueued_at: DateTime<Utc>,
     #[serde(skip)]
     pub receipt_handle: Option<String>,
@@ -37,9 +39,15 @@ impl BuildJob {
             commit_sha,
             branch,
             repo_url,
+            root_dir: None,
             enqueued_at: Utc::now(),
             receipt_handle: None,
         }
+    }
+
+    pub fn with_root_dir(mut self, root_dir: Option<String>) -> Self {
+        self.root_dir = root_dir;
+        self
     }
 }
 

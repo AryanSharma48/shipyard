@@ -24,6 +24,7 @@ struct ProjectRow {
     name: String,
     repo_url: String,
     default_branch: String,
+    root_dir: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -35,6 +36,7 @@ impl From<ProjectRow> for Project {
             name: row.name,
             repo_url: row.repo_url,
             default_branch: row.default_branch,
+            root_dir: row.root_dir,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -267,15 +269,16 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                INSERT INTO projects (id, name, repo_url, default_branch, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
-                RETURNING id, name, repo_url, default_branch, created_at, updated_at
+                INSERT INTO projects (id, name, repo_url, default_branch, root_dir, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                RETURNING id, name, repo_url, default_branch, root_dir, created_at, updated_at
                 "#,
             )
             .bind(project.id)
             .bind(&project.name)
             .bind(&project.repo_url)
             .bind(&project.default_branch)
+            .bind(&project.root_dir)
             .bind(project.created_at)
             .bind(project.updated_at)
             .fetch_one(&self.pool)
@@ -290,7 +293,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, created_at, updated_at
                 FROM projects
                 WHERE id = $1
                 "#,
@@ -308,7 +311,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, created_at, updated_at
                 FROM projects
                 ORDER BY created_at DESC
                 "#,
@@ -329,7 +332,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, created_at, updated_at
                 FROM projects
                 ORDER BY created_at DESC
                 "#,
@@ -346,6 +349,53 @@ impl ProjectStore for PgProjectStore {
             }
 
             Ok(None)
+        })
+    }
+
+    fn update_project(
+        &self,
+        id: Uuid,
+        default_branch: Option<String>,
+        root_dir: Option<Option<String>>,
+    ) -> BoxFuture<'_, Result<Project, ApiError>> {
+        Box::pin(async move {
+            let existing = sqlx::query_as::<_, ProjectRow>(
+                r#"
+                SELECT id, name, repo_url, default_branch, root_dir, created_at, updated_at
+                FROM projects
+                WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{id}' not found")))?;
+
+            let next_branch = default_branch.unwrap_or(existing.default_branch);
+            let next_root_dir = match root_dir {
+                Some(new_root) => new_root,
+                None => existing.root_dir,
+            };
+            let now = Utc::now();
+
+            let updated = sqlx::query_as::<_, ProjectRow>(
+                r#"
+                UPDATE projects
+                SET default_branch = $2, root_dir = $3, updated_at = $4
+                WHERE id = $1
+                RETURNING id, name, repo_url, default_branch, root_dir, created_at, updated_at
+                "#,
+            )
+            .bind(id)
+            .bind(&next_branch)
+            .bind(&next_root_dir)
+            .bind(now)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(updated.into())
         })
     }
 

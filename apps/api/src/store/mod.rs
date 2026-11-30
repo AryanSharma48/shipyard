@@ -26,6 +26,12 @@ pub trait ProjectStore: Send + Sync {
         &self,
         repo_identifier: &str,
     ) -> BoxFuture<'_, Result<Option<Project>, ApiError>>;
+    fn update_project(
+        &self,
+        id: Uuid,
+        default_branch: Option<String>,
+        root_dir: Option<Option<String>>,
+    ) -> BoxFuture<'_, Result<Project, ApiError>>;
 
     fn create_deployment(
         &self,
@@ -157,6 +163,30 @@ impl ProjectStore for MemoryProjectStore {
                 }
             }
             Ok(None)
+        })
+    }
+
+    fn update_project(
+        &self,
+        id: Uuid,
+        default_branch: Option<String>,
+        root_dir: Option<Option<String>>,
+    ) -> BoxFuture<'_, Result<Project, ApiError>> {
+        Box::pin(async move {
+            let mut lock = self.projects.write().await;
+            let project = lock
+                .get_mut(&id)
+                .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{id}' not found")))?;
+
+            if let Some(branch) = default_branch {
+                project.default_branch = branch;
+            }
+            if let Some(new_root) = root_dir {
+                project.root_dir = new_root;
+            }
+            project.updated_at = Utc::now();
+
+            Ok(project.clone())
         })
     }
 

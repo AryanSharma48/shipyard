@@ -30,6 +30,13 @@ async fn main() {
         }
     };
 
+    let github_api_base = std::env::var("GITHUB_API_BASE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "https://api.github.com".to_string());
+    let github_token = std::env::var("GITHUB_TOKEN").ok();
+    state = state.with_github_config(github_api_base, github_token);
+
     if let Ok(queue_url) = std::env::var("SQS_QUEUE_URL")
         && !queue_url.trim().is_empty()
     {

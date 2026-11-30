@@ -131,7 +131,8 @@ pub async fn handle_github_webhook(
                 created.commit_sha.clone(),
                 created.branch.clone(),
                 project.repo_url.clone(),
-            );
+            )
+            .with_root_dir(project.root_dir.clone());
             state.queue.enqueue(job).await?;
 
             Ok((
