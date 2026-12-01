@@ -49,7 +49,20 @@ resource "aws_ecr_lifecycle_policy" "apps" {
     rules = [
       {
         rulePriority = 1
-        description  = "Keep only the most recent container images"
+        description  = "Protect active project deployment tags up to safety limit"
+        selection = {
+          tagStatus     = "tagged"
+          tagPrefixList = ["active-"]
+          countType     = "imageCountMoreThan"
+          countNumber   = var.ecr_max_image_count
+        }
+        action = {
+          type = "expire"
+        }
+      },
+      {
+        rulePriority = 2
+        description  = "Safety-net cap on remaining historical container images"
         selection = {
           tagStatus   = "any"
           countType   = "imageCountMoreThan"
@@ -257,7 +270,10 @@ resource "aws_iam_policy" "control_plane" {
         Effect = "Allow"
         Action = [
           "ecr:DescribeImages",
-          "ecr:DescribeRepositories"
+          "ecr:DescribeRepositories",
+          "ecr:BatchGetImage",
+          "ecr:PutImage",
+          "ecr:BatchDeleteImage"
         ]
         Resource = aws_ecr_repository.apps.arn
       },

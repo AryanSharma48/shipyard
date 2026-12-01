@@ -11,9 +11,9 @@ variable "project_prefix" {
 }
 
 variable "ecr_max_image_count" {
-  description = "Maximum number of container images retained in ECR"
+  description = "Safety-net maximum image count in ECR lifecycle policy (control plane prunes to 25)"
   type        = number
-  default     = 10
+  default     = 30
 }
 
 variable "control_plane_iam_user_name" {

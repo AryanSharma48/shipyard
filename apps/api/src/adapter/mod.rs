@@ -44,4 +44,9 @@ pub trait RuntimeAdapter: Send + Sync {
     fn sync_running_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
         Box::pin(async { Ok(0) })
     }
+
+    /// Tags a verified healthy deployment's image as active and prunes stale historical images.
+    fn promote_release(&self, _deployment: &Deployment) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
 }

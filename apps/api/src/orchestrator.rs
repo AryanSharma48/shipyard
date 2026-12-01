@@ -104,6 +104,12 @@ pub async fn execute_deployment(
             let healthy = store
                 .update_deployment_status(saved.id, DeploymentStatus::Healthy, None)
                 .await?;
+            if let Err(err) = adapter.promote_release(&healthy).await {
+                eprintln!(
+                    "Warning: failed to promote/prune ECR image for healthy deployment '{}': {err}",
+                    healthy.id
+                );
+            }
             Ok(healthy)
         }
         Ok(false) => {

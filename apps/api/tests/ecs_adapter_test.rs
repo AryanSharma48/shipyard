@@ -32,12 +32,35 @@ struct MockEcsServiceRecord {
 }
 
 #[derive(Clone)]
+struct MockEcrImage {
+    digest: String,
+    tags: Vec<String>,
+    pushed_at: f64,
+    manifest: String,
+}
+
+impl MockEcrImage {
+    fn new(digest: impl Into<String>, tags: Vec<String>, pushed_at: f64) -> Self {
+        let digest = digest.into();
+        let manifest = json!({ "schemaVersion": 2, "digest": digest }).to_string();
+        Self {
+            digest,
+            tags,
+            pushed_at,
+            manifest,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct MockEcsState {
     health_ok: Arc<AtomicBool>,
     task_defs: Arc<Mutex<Vec<Value>>>,
     services: Arc<Mutex<HashMap<String, MockEcsServiceRecord>>>,
     create_calls: Arc<Mutex<Vec<Value>>>,
     update_calls: Arc<Mutex<Vec<Value>>>,
+    ecr_images: Arc<Mutex<HashMap<String, MockEcrImage>>>,
+    ecr_deleted_digests: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockEcsState {
@@ -48,6 +71,8 @@ impl MockEcsState {
             services: Arc::new(Mutex::new(HashMap::new())),
             create_calls: Arc::new(Mutex::new(Vec::new())),
             update_calls: Arc::new(Mutex::new(Vec::new())),
+            ecr_images: Arc::new(Mutex::new(HashMap::new())),
+            ecr_deleted_digests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -273,6 +298,159 @@ async fn mock_ecs_rpc(
     }
 }
 
+async fn mock_ecr_rpc(
+    State(state): State<MockEcsState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let body: Value = match serde_json::from_slice(&raw_body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "message": format!("Invalid JSON body: {err}") })),
+            );
+        }
+    };
+
+    let target = headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    match target {
+        "AmazonEC2ContainerRegistry_V20150921.BatchGetImage" => {
+            let digest = body
+                .pointer("/imageIds/0/imageDigest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if digest.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "message": "Missing imageDigest" })),
+                );
+            }
+            let mut images = state.ecr_images.lock().await;
+            let entry = images
+                .entry(digest.clone())
+                .or_insert_with(|| MockEcrImage::new(digest.clone(), Vec::new(), 1000.0))
+                .clone();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "images": [{
+                        "imageId": { "imageDigest": entry.digest },
+                        "imageManifest": entry.manifest,
+                        "imageManifestMediaType": "application/vnd.docker.distribution.manifest.v2+json",
+                    }],
+                    "failures": []
+                })),
+            )
+        }
+        "AmazonEC2ContainerRegistry_V20150921.PutImage" => {
+            let manifest = body
+                .get("imageManifest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tag = body
+                .get("imageTag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let parsed_digest = serde_json::from_str::<Value>(manifest)
+                .ok()
+                .and_then(|v| v.get("digest").and_then(|d| d.as_str()).map(str::to_string));
+
+            let mut images = state.ecr_images.lock().await;
+            let target_digest = parsed_digest.or_else(|| {
+                images
+                    .values()
+                    .find(|img| img.manifest == manifest)
+                    .map(|img| img.digest.clone())
+            });
+            let Some(digest) = target_digest else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "message": "Unknown manifest in PutImage" })),
+                );
+            };
+
+            if images
+                .get(&digest)
+                .is_some_and(|img| img.tags.iter().any(|t| t == &tag))
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "__type": "ImageAlreadyExistsException",
+                        "message": "The image with the specified tag already exists"
+                    })),
+                );
+            }
+
+            for img in images.values_mut() {
+                img.tags.retain(|t| t != &tag);
+            }
+            if let Some(img) = images.get_mut(&digest) {
+                img.tags.push(tag.clone());
+            }
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "image": {
+                        "imageId": {
+                            "imageDigest": digest,
+                            "imageTag": tag,
+                        }
+                    }
+                })),
+            )
+        }
+        "AmazonEC2ContainerRegistry_V20150921.DescribeImages" => {
+            let images = state.ecr_images.lock().await;
+            let details: Vec<Value> = images
+                .values()
+                .map(|img| {
+                    json!({
+                        "imageDigest": img.digest,
+                        "imageTags": img.tags,
+                        "imagePushedAt": img.pushed_at,
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({ "imageDetails": details })))
+        }
+        "AmazonEC2ContainerRegistry_V20150921.BatchDeleteImage" => {
+            let requested = body
+                .get("imageIds")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut images = state.ecr_images.lock().await;
+            let mut deleted_log = state.ecr_deleted_digests.lock().await;
+            let mut deleted_ids = Vec::new();
+            for item in requested {
+                if let Some(digest) = item.get("imageDigest").and_then(|v| v.as_str())
+                    && images.remove(digest).is_some()
+                {
+                    deleted_log.push(digest.to_string());
+                    deleted_ids.push(json!({ "imageDigest": digest }));
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "imageIds": deleted_ids, "failures": [] })),
+            )
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": format!("Unsupported ECR target '{other}'") })),
+        ),
+    }
+}
+
 async fn start_mock_ecs_server() -> (u16, String, MockEcsState) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -283,6 +461,7 @@ async fn start_mock_ecs_server() -> (u16, String, MockEcsState) {
         .route("/health", get(mock_health_endpoint))
         .route("/hello", get(mock_hello_endpoint))
         .route("/ec2/", post(mock_ec2_query))
+        .route("/ecr/", post(mock_ecr_rpc))
         .route("/", post(mock_ecs_rpc))
         .with_state(state.clone());
 
@@ -316,6 +495,7 @@ fn build_adapter(
         public_base_url: "https://shipyard-api.ddns.net".to_string(),
         ecs_endpoint: format!("{mock_endpoint}/"),
         ec2_endpoint: format!("{mock_endpoint}/ec2/"),
+        ecr_endpoint: format!("{mock_endpoint}/ecr/"),
         port,
         health_check_path: "/health".to_string(),
         poll_interval: Duration::from_millis(10),
@@ -845,4 +1025,237 @@ async fn test_ecs_startup_sync_tracks_orphan_running_service_and_reaps_when_idle
     let updates = mock_state.update_calls.lock().await;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["desiredCount"].as_u64(), Some(0));
+}
+
+async fn seed_build(
+    store: &Arc<dyn ProjectStore>,
+    project_id: Uuid,
+    commit_sha: &str,
+    digest: &str,
+) -> Build {
+    let now = Utc::now();
+    let build = Build {
+        id: Uuid::new_v4(),
+        project_id,
+        commit_sha: commit_sha.to_string(),
+        branch: "main".to_string(),
+        status: BuildStatus::Succeeded,
+        image_digest: Some(digest.to_string()),
+        created_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+        failure_reason: None,
+    };
+    store.create_build(build.clone()).await.unwrap();
+    build
+}
+
+#[tokio::test]
+async fn test_ecs_healthy_deploy_and_rollback_move_active_ecr_tag() {
+    let (port, mock_url, mock_state) = start_mock_ecs_server().await;
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+
+    let (project, build_v1) =
+        seed_project_and_build(&store, "tagged-app", "sha-v1", Some("sha256:good1")).await;
+    let active_tag = format!("active-{}", project.id.simple());
+    let build_tag_prefix = project.id.simple().to_string();
+
+    {
+        let mut ecr = mock_state.ecr_images.lock().await;
+        ecr.insert(
+            "sha256:good1".to_string(),
+            MockEcrImage::new("sha256:good1", vec![format!("{build_tag_prefix}-v1")], 10.0),
+        );
+        ecr.insert(
+            "sha256:bad2".to_string(),
+            MockEcrImage::new("sha256:bad2", vec![format!("{build_tag_prefix}-v2")], 20.0),
+        );
+        ecr.insert(
+            "sha256:good3".to_string(),
+            MockEcrImage::new("sha256:good3", vec![format!("{build_tag_prefix}-v3")], 30.0),
+        );
+    }
+
+    // 1. Healthy v1 tags sha256:good1 as active-<project_id>.
+    let dep1 = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project.id,
+        "sha-v1",
+        None,
+        Some(build_v1.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep1.status, DeploymentStatus::Healthy);
+    {
+        let ecr = mock_state.ecr_images.lock().await;
+        assert!(ecr["sha256:good1"].tags.contains(&active_tag));
+        assert!(!ecr["sha256:bad2"].tags.contains(&active_tag));
+    }
+
+    // 2. Unhealthy v2 triggers automatic rollback; active tag must remain on sha256:good1.
+    let build_v2 = seed_build(&store, project.id, "sha-v2", "sha256:bad2").await;
+    mock_state.health_ok.store(false, Ordering::SeqCst);
+    let dep2 = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project.id,
+        "sha-v2",
+        None,
+        Some(build_v2.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep2.status, DeploymentStatus::RolledBack);
+    {
+        let ecr = mock_state.ecr_images.lock().await;
+        assert!(ecr["sha256:good1"].tags.contains(&active_tag));
+        assert!(!ecr["sha256:bad2"].tags.contains(&active_tag));
+    }
+
+    // 3. Healthy v3 moves active-<project_id> off sha256:good1 onto sha256:good3.
+    mock_state.health_ok.store(true, Ordering::SeqCst);
+    let build_v3 = seed_build(&store, project.id, "sha-v3", "sha256:good3").await;
+    let dep3 = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project.id,
+        "sha-v3",
+        None,
+        Some(build_v3.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep3.status, DeploymentStatus::Healthy);
+    {
+        let ecr = mock_state.ecr_images.lock().await;
+        assert!(!ecr["sha256:good1"].tags.contains(&active_tag));
+        assert!(ecr["sha256:good3"].tags.contains(&active_tag));
+    }
+}
+
+#[tokio::test]
+async fn test_ecs_ecr_pruner_caps_single_project_at_five_non_active_images() {
+    let (port, mock_url, mock_state) = start_mock_ecs_server().await;
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+
+    let (project, build_active) =
+        seed_project_and_build(&store, "cap5-app", "sha-8", Some("sha256:active8")).await;
+    let proj_prefix = project.id.simple().to_string();
+
+    {
+        let mut ecr = mock_state.ecr_images.lock().await;
+        for i in 1..=7 {
+            let digest = format!("sha256:old{i}");
+            ecr.insert(
+                digest.clone(),
+                MockEcrImage::new(digest, vec![format!("{proj_prefix}-b{i}")], i as f64),
+            );
+        }
+        ecr.insert(
+            "sha256:active8".to_string(),
+            MockEcrImage::new("sha256:active8", vec![format!("{proj_prefix}-b8")], 8.0),
+        );
+    }
+
+    let dep = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project.id,
+        "sha-8",
+        None,
+        Some(build_active.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep.status, DeploymentStatus::Healthy);
+
+    let ecr = mock_state.ecr_images.lock().await;
+    assert_eq!(ecr.len(), 6); // 1 active + 5 newest non-active
+    assert!(ecr.contains_key("sha256:active8"));
+    for i in 3..=7 {
+        assert!(ecr.contains_key(&format!("sha256:old{i}")));
+    }
+    assert!(!ecr.contains_key("sha256:old1"));
+    assert!(!ecr.contains_key("sha256:old2"));
+
+    let deleted = mock_state.ecr_deleted_digests.lock().await;
+    assert_eq!(deleted.len(), 2);
+}
+
+#[tokio::test]
+async fn test_ecs_ecr_pruner_enforces_25_global_cap_evicting_oldest_non_active_bottom_up() {
+    let (port, mock_url, mock_state) = start_mock_ecs_server().await;
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+
+    let (project_23, build_23) =
+        seed_project_and_build(&store, "proj-23", "sha-23", Some("sha256:active23")).await;
+
+    {
+        let mut ecr = mock_state.ecr_images.lock().await;
+        // Seed 22 older active images (pushed_at 1.0..=22.0) from 22 distinct projects.
+        for i in 1..=22 {
+            let pid = Uuid::new_v4().simple().to_string();
+            let digest = format!("sha256:act{i}");
+            ecr.insert(
+                digest.clone(),
+                MockEcrImage::new(digest, vec![format!("active-{pid}")], i as f64),
+            );
+        }
+        // Seed 5 newer non-active images (pushed_at 101.0..=105.0) across distinct projects.
+        for i in 1..=5 {
+            let pid = Uuid::new_v4().simple().to_string();
+            let digest = format!("sha256:hist{i}");
+            ecr.insert(
+                digest.clone(),
+                MockEcrImage::new(digest, vec![format!("{pid}-b1")], 100.0 + i as f64),
+            );
+        }
+        ecr.insert(
+            "sha256:active23".to_string(),
+            MockEcrImage::new(
+                "sha256:active23",
+                vec![format!("{}-b1", project_23.id.simple())],
+                200.0,
+            ),
+        );
+    }
+
+    let dep = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project_23.id,
+        "sha-23",
+        None,
+        Some(build_23.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep.status, DeploymentStatus::Healthy);
+
+    // Total active = 23, remaining slots = 25 - 23 = 2 -> only hist4 & hist5 survive.
+    let ecr = mock_state.ecr_images.lock().await;
+    assert_eq!(ecr.len(), 25);
+    for i in 1..=23 {
+        let key = if i == 23 {
+            "sha256:active23".to_string()
+        } else {
+            format!("sha256:act{i}")
+        };
+        assert!(ecr.contains_key(&key), "active image {key} must survive");
+    }
+    assert!(ecr.contains_key("sha256:hist4"));
+    assert!(ecr.contains_key("sha256:hist5"));
+    assert!(!ecr.contains_key("sha256:hist1"));
+    assert!(!ecr.contains_key("sha256:hist2"));
+    assert!(!ecr.contains_key("sha256:hist3"));
 }
