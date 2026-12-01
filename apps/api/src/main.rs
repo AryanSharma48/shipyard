@@ -72,6 +72,21 @@ async fn main() {
         println!("Configured AWS ECS Fargate Spot runtime adapter with 15-min idle scale-to-zero");
 
         tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(15), ecs_adapter.sync_running_services())
+                .await
+            {
+                Ok(Ok(count)) if count > 0 => {
+                    println!("Synced {count} running ECS service(s) into idle reaper");
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    eprintln!("Startup ECS service sync error: {err}");
+                }
+                Err(_) => {
+                    eprintln!("Startup ECS service sync timed out");
+                }
+            }
+
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 match ecs_adapter.sleep_idle_services().await {

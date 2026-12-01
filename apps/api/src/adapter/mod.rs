@@ -39,4 +39,9 @@ pub trait RuntimeAdapter: Send + Sync {
     fn sleep_all_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
         Box::pin(async { Ok(0) })
     }
+
+    /// Re-registers active running services into the idle tracker after an unclean restart.
+    fn sync_running_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
+        Box::pin(async { Ok(0) })
+    }
 }

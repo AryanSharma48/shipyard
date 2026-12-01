@@ -569,6 +569,74 @@ impl EcsFargateRuntimeAdapter {
         }
     }
 
+    async fn list_running_service_names(&self) -> Result<Vec<String>, ApiError> {
+        let mut service_arns = Vec::new();
+        let mut next_token: Option<String> = None;
+
+        for _ in 0..20 {
+            let mut payload = json!({ "cluster": self.config.cluster_name });
+            if let Some(token) = &next_token {
+                payload["nextToken"] = Value::String(token.clone());
+            }
+            let list_resp = self.ecs_rpc("ListServices", &payload).await?;
+
+            if let Some(arns) = list_resp.get("serviceArns").and_then(|v| v.as_array()) {
+                for arn in arns.iter().filter_map(|v| v.as_str()) {
+                    service_arns.push(arn.to_string());
+                }
+            }
+
+            next_token = list_resp
+                .get("nextToken")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            if next_token.is_none() {
+                break;
+            }
+        }
+
+        let mut running = Vec::new();
+        for chunk in service_arns.chunks(10) {
+            let desc_resp = self
+                .ecs_rpc(
+                    "DescribeServices",
+                    &json!({
+                        "cluster": self.config.cluster_name,
+                        "services": chunk,
+                    }),
+                )
+                .await?;
+
+            let Some(services) = desc_resp.get("services").and_then(|v| v.as_array()) else {
+                continue;
+            };
+
+            for svc in services {
+                let status = svc.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let desired = svc
+                    .get("desiredCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let service_name = svc.get("serviceName").and_then(|v| v.as_str()).or_else(|| {
+                    svc.get("serviceArn")
+                        .and_then(|v| v.as_str())
+                        .and_then(|arn| arn.rsplit('/').next())
+                });
+
+                if status == "ACTIVE"
+                    && desired > 0
+                    && let Some(name) = service_name
+                {
+                    running.push(name.to_string());
+                }
+            }
+        }
+
+        Ok(running)
+    }
+
     async fn wake_lock_for(&self, key: &(Uuid, String)) -> Arc<Mutex<()>> {
         let mut locks = self.wake_locks.lock().await;
         locks
@@ -810,82 +878,26 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
         let adapter = self.clone();
 
         Box::pin(async move {
-            let mut service_arns = Vec::new();
-            let mut next_token: Option<String> = None;
-
-            for _ in 0..20 {
-                let mut payload = json!({ "cluster": adapter.config.cluster_name });
-                if let Some(token) = &next_token {
-                    payload["nextToken"] = Value::String(token.clone());
-                }
-                let list_resp = adapter.ecs_rpc("ListServices", &payload).await?;
-
-                if let Some(arns) = list_resp.get("serviceArns").and_then(|v| v.as_array()) {
-                    for arn in arns.iter().filter_map(|v| v.as_str()) {
-                        service_arns.push(arn.to_string());
-                    }
-                }
-
-                next_token = list_resp
-                    .get("nextToken")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_string);
-                if next_token.is_none() {
-                    break;
-                }
-            }
-
+            let running = adapter.list_running_service_names().await?;
             let mut put_to_sleep = 0;
-            for chunk in service_arns.chunks(10) {
-                let desc_resp = adapter
+
+            for service_name in running {
+                match adapter
                     .ecs_rpc(
-                        "DescribeServices",
+                        "UpdateService",
                         &json!({
                             "cluster": adapter.config.cluster_name,
-                            "services": chunk,
+                            "service": service_name,
+                            "desiredCount": 0,
                         }),
                     )
-                    .await?;
-
-                let Some(services) = desc_resp.get("services").and_then(|v| v.as_array()) else {
-                    continue;
-                };
-
-                for svc in services {
-                    let status = svc.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    let desired = svc
-                        .get("desiredCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let service_id = svc
-                        .get("serviceName")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| svc.get("serviceArn").and_then(|v| v.as_str()));
-
-                    if status == "ACTIVE"
-                        && desired > 0
-                        && let Some(service_name) = service_id
-                    {
-                        match adapter
-                            .ecs_rpc(
-                                "UpdateService",
-                                &json!({
-                                    "cluster": adapter.config.cluster_name,
-                                    "service": service_name,
-                                    "desiredCount": 0,
-                                }),
-                            )
-                            .await
-                        {
-                            Ok(_) => put_to_sleep += 1,
-                            Err(err) => {
-                                eprintln!(
-                                    "Failed to scale ECS service '{service_name}' to 0 during shutdown: {err}"
-                                );
-                            }
-                        }
+                    .await
+                {
+                    Ok(_) => put_to_sleep += 1,
+                    Err(err) => {
+                        eprintln!(
+                            "Failed to scale ECS service '{service_name}' to 0 during shutdown: {err}"
+                        );
                     }
                 }
             }
@@ -897,6 +909,44 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             }
 
             Ok(put_to_sleep)
+        })
+    }
+
+    fn sync_running_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
+        let adapter = self.clone();
+
+        Box::pin(async move {
+            let running = adapter.list_running_service_names().await?;
+            if running.is_empty() {
+                return Ok(0);
+            }
+
+            let projects = adapter.store.list_projects().await?;
+            let name_to_project: HashMap<String, Uuid> = projects
+                .into_iter()
+                .map(|p| (ecs_service_name(p.id, "production"), p.id))
+                .collect();
+
+            let mut routes = adapter.routes.write().await;
+            let mut synced = 0;
+            for service_name in running {
+                if let Some(&project_id) = name_to_project.get(&service_name) {
+                    let key = (project_id, "production".to_string());
+                    if routes.get(&key).is_none_or(|r| r.sleeping) {
+                        routes.insert(
+                            key,
+                            ActiveRoute {
+                                upstream_url: None,
+                                last_request_at: Instant::now(),
+                                sleeping: false,
+                            },
+                        );
+                        synced += 1;
+                    }
+                }
+            }
+
+            Ok(synced)
         })
     }
 }

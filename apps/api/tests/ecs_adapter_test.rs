@@ -788,3 +788,61 @@ async fn test_ecs_unhealthy_initial_deploy_scales_service_to_zero() {
     let svc = services.values().next().unwrap();
     assert_eq!(svc.desired_count, 0);
 }
+
+#[tokio::test]
+async fn test_ecs_startup_sync_tracks_orphan_running_service_and_reaps_when_idle() {
+    let (port, mock_url, mock_state) = start_mock_ecs_server().await;
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_millis(20));
+
+    let (project, build) =
+        seed_project_and_build(&store, "orphan-app", "sha-orphan", Some("sha256:orphan1")).await;
+
+    let dep = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project.id,
+        "sha-orphan",
+        None,
+        Some(build.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep.status, DeploymentStatus::Healthy);
+    assert!(mock_state.update_calls.lock().await.is_empty());
+
+    // Simulate an unclean crash + restart: brand-new adapter with an empty in-memory cache.
+    let restarted_adapter =
+        build_adapter(store.clone(), port, &mock_url, Duration::from_millis(20));
+    let synced = restarted_adapter.sync_running_services().await.unwrap();
+    assert_eq!(synced, 1);
+
+    // Incoming traffic should resolve the already-running task without calling UpdateService.
+    let app = create_app(AppState::new(
+        store,
+        restarted_adapter.clone(),
+        Arc::new(shipyard_api::queue::MemoryJobQueue::new()),
+        "test-secret".to_string(),
+    ));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/apps/orphan-app/hello")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(mock_state.update_calls.lock().await.is_empty());
+
+    // After the idle window elapses, the synced service should be scaled down to 0.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let slept = restarted_adapter.sleep_idle_services().await.unwrap();
+    assert_eq!(slept, 1);
+
+    let updates = mock_state.update_calls.lock().await;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["desiredCount"].as_u64(), Some(0));
+}
