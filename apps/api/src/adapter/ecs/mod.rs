@@ -17,8 +17,8 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 pub use config::EcsConfig;
-pub use naming::{ecs_service_name, slugify_project_name};
 use naming::parse_region_from_ecr_url;
+pub use naming::{ecs_service_name, slugify_project_name};
 
 #[derive(Debug, Clone)]
 struct ActiveRoute {
