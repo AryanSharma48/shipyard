@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 @theme {
-  --color-canvas: #fafaf9;
+  --color-canvas: #faf9f6;
   --color-panel: #ffffff;
   --color-foreground: #1c1917;
   --color-muted: #78716c;
@@ -16,8 +16,10 @@
   --color-status-failed: #dc2626;
   --color-status-rolled-back: #7c3aed;
 
-  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-serif: "Plantin", "Plantin MT Pro", "Newsreader", Georgia, serif;
+  --font-sans: "Inter", "Figtree", system-ui, -apple-system, sans-serif;
+  --font-editorial-sans: "Figtree", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {

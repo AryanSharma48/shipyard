@@ -18,6 +18,10 @@ export const queryKeys = {
     detail: (id: string) => ['shipyard', 'builds', id] as const,
     logs: (id: string) => ['shipyard', 'builds', id, 'logs'] as const,
   },
+  runtimeLogs: {
+    list: (projectId: string, environment = 'production') =>
+      ['shipyard', 'runtime-logs', projectId, environment] as const,
+  },
   envVars: {
     list: (projectId: string, environment: string) =>
       ['shipyard', 'env', projectId, environment] as const,

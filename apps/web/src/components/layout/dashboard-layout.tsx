@@ -10,7 +10,7 @@ import { api } from '@/services/api';
 export function DashboardLayout() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const { user, clearCredentials } = useAuthStore();
+  const { user, isDemoMode, clearCredentials } = useAuthStore();
 
   const healthQuery = useQuery({
     queryKey: queryKeys.health(),
@@ -59,6 +59,11 @@ export function DashboardLayout() {
             />
             <span>{healthQuery.isLoading ? 'Checking API' : apiHealthy ? 'API Online' : 'API Offline'}</span>
           </div>
+          {isDemoMode && (
+            <span className="rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">
+              Demo Mode
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-3">

@@ -1,3 +1,4 @@
+import { Suspense, lazy } from 'react';
 import {
   Outlet,
   createRootRoute,
@@ -8,13 +9,50 @@ import {
 import { DashboardLayout } from '@/components/layout/dashboard-layout';
 import { ProjectLayout } from '@/components/layout/project-layout';
 import { useAuthStore } from '@/lib/store/auth.store';
-import { AuthCallbackPage } from '@/pages/auth-callback-page';
-import { DashboardPage } from '@/pages/dashboard-page';
 import { HomePage } from '@/pages/home-page';
 import { LoginPage } from '@/pages/login-page';
-import { NewProjectPage } from '@/pages/new-project-page';
-import { ProjectDeploymentsPage } from '@/pages/project-deployments-page';
-import { ProjectSettingsPage } from '@/pages/project-settings-page';
+
+// Route-level code splitting (vercel-react-best-practices: bundle-dynamic-imports)
+const AuthCallbackPage = lazy(() =>
+  import('@/pages/auth-callback-page').then((m) => ({ default: m.AuthCallbackPage })),
+);
+const DashboardPage = lazy(() =>
+  import('@/pages/dashboard-page').then((m) => ({ default: m.DashboardPage })),
+);
+const NewProjectPage = lazy(() =>
+  import('@/pages/new-project-page').then((m) => ({ default: m.NewProjectPage })),
+);
+const ProjectDeploymentsPage = lazy(() =>
+  import('@/pages/project-deployments-page').then((m) => ({
+    default: m.ProjectDeploymentsPage,
+  })),
+);
+const ProjectBuildsPage = lazy(() =>
+  import('@/pages/project-builds-page').then((m) => ({ default: m.ProjectBuildsPage })),
+);
+const ProjectLogsPage = lazy(() =>
+  import('@/pages/project-logs-page').then((m) => ({ default: m.ProjectLogsPage })),
+);
+const ProjectEnvPage = lazy(() =>
+  import('@/pages/project-env-page').then((m) => ({ default: m.ProjectEnvPage })),
+);
+const ProjectSettingsPage = lazy(() =>
+  import('@/pages/project-settings-page').then((m) => ({ default: m.ProjectSettingsPage })),
+);
+
+const ROUTE_FALLBACK = (
+  <div className="py-12 text-center text-xs text-muted font-mono">Loading view...</div>
+);
+
+function withSuspense(Component: React.ComponentType) {
+  return function SuspendedRoute() {
+    return (
+      <Suspense fallback={ROUTE_FALLBACK}>
+        <Component />
+      </Suspense>
+    );
+  };
+}
 
 const rootRoute = createRootRoute({
   component: () => <Outlet />,
@@ -35,7 +73,7 @@ const loginRoute = createRoute({
 const authCallbackRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/auth/callback',
-  component: AuthCallbackPage,
+  component: withSuspense(AuthCallbackPage),
 });
 
 const authLayoutRoute = createRoute({
@@ -53,13 +91,13 @@ const authLayoutRoute = createRoute({
 const dashboardRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/dashboard',
-  component: DashboardPage,
+  component: withSuspense(DashboardPage),
 });
 
 const newProjectRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/projects/new',
-  component: NewProjectPage,
+  component: withSuspense(NewProjectPage),
 });
 
 const projectLayoutRoute = createRoute({
@@ -71,13 +109,31 @@ const projectLayoutRoute = createRoute({
 const projectDeploymentsRoute = createRoute({
   getParentRoute: () => projectLayoutRoute,
   path: '/',
-  component: ProjectDeploymentsPage,
+  component: withSuspense(ProjectDeploymentsPage),
+});
+
+const projectBuildsRoute = createRoute({
+  getParentRoute: () => projectLayoutRoute,
+  path: '/builds',
+  component: withSuspense(ProjectBuildsPage),
+});
+
+const projectLogsRoute = createRoute({
+  getParentRoute: () => projectLayoutRoute,
+  path: '/logs',
+  component: withSuspense(ProjectLogsPage),
+});
+
+const projectEnvRoute = createRoute({
+  getParentRoute: () => projectLayoutRoute,
+  path: '/env',
+  component: withSuspense(ProjectEnvPage),
 });
 
 const projectSettingsRoute = createRoute({
   getParentRoute: () => projectLayoutRoute,
   path: '/settings',
-  component: ProjectSettingsPage,
+  component: withSuspense(ProjectSettingsPage),
 });
 
 const routeTree = rootRoute.addChildren([
@@ -87,7 +143,13 @@ const routeTree = rootRoute.addChildren([
   authLayoutRoute.addChildren([
     dashboardRoute,
     newProjectRoute,
-    projectLayoutRoute.addChildren([projectDeploymentsRoute, projectSettingsRoute]),
+    projectLayoutRoute.addChildren([
+      projectDeploymentsRoute,
+      projectBuildsRoute,
+      projectLogsRoute,
+      projectEnvRoute,
+      projectSettingsRoute,
+    ]),
   ]),
 ]);
 

@@ -11,6 +11,7 @@ pub mod store;
 
 use adapter::RuntimeAdapter;
 use auth::OAuthConfig;
+use aws::{AwsCredentials, non_empty_env};
 use axum::{
     Router,
     http::{HeaderValue, Method, header},
@@ -32,6 +33,9 @@ pub struct AppState {
     pub github_api_base: String,
     pub github_token: Option<String>,
     pub oauth: OAuthConfig,
+    pub ecs_log_group_name: String,
+    pub cloudwatch_logs_endpoint: Option<String>,
+    pub aws_credentials: Option<AwsCredentials>,
 }
 
 impl AppState {
@@ -50,7 +54,28 @@ impl AppState {
             github_api_base: "https://api.github.com".to_string(),
             github_token: None,
             oauth: OAuthConfig::default(),
+            ecs_log_group_name: non_empty_env("ECS_LOG_GROUP_NAME")
+                .unwrap_or_else(|| "/ecs/shipyard-apps".to_string()),
+            cloudwatch_logs_endpoint: None,
+            aws_credentials: None,
         }
+    }
+
+    pub fn with_cloudwatch_logs(
+        mut self,
+        log_group_name: impl Into<String>,
+        endpoint: Option<String>,
+        credentials: Option<AwsCredentials>,
+    ) -> Self {
+        let group = log_group_name.into().trim().to_string();
+        if !group.is_empty() {
+            self.ecs_log_group_name = group;
+        }
+        self.cloudwatch_logs_endpoint = endpoint
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty());
+        self.aws_credentials = credentials;
+        self
     }
 
     pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
@@ -177,7 +202,12 @@ pub fn create_app(state: AppState) -> Router {
         )
         .route(
             "/projects/{id}/builds",
-            get(routes::builds::list_project_builds),
+            get(routes::builds::list_project_builds).post(routes::builds::trigger_project_build),
+        )
+        .route("/projects/{id}/logs", get(routes::logs::get_project_logs))
+        .route(
+            "/projects/{id}/logs",
+            get(routes::logs::get_project_logs),
         )
         .route("/deployments", post(routes::deployments::create_deployment))
         .route(

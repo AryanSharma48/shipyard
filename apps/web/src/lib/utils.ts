@@ -16,3 +16,7 @@ export function formatRelativeTime(iso: string): string {
   const days = Math.floor(hrs / 24);
   return `${days}d ago`;
 }
+
+export function shortSha(sha: string): string {
+  return sha.slice(0, 7);
+}

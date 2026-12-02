@@ -3,6 +3,7 @@ pub mod builds;
 pub mod deployments;
 pub mod env_vars;
 pub mod health;
+pub mod logs;
 pub mod projects;
 pub mod proxy;
 pub mod webhooks;

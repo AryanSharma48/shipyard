@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Link, useNavigate } from '@tanstack/react-router';
-import { Github } from 'lucide-react';
+import { ArrowRight, Github } from 'lucide-react';
 import { toast } from 'sonner';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { useAuthStore } from '@/lib/store/auth.store';
@@ -14,6 +14,7 @@ const ERROR_MESSAGES: Record<string, string> = {
 export function LoginPage() {
   const navigate = useNavigate();
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const enterDemoMode = useAuthStore((s) => s.enterDemoMode);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -33,15 +34,24 @@ export function LoginPage() {
     window.location.assign(api.oauthGithubUrl());
   };
 
+  const handleDemoPass = () => {
+    enterDemoMode();
+    toast.success('Entered Demo Mode with sample projects & deployments.');
+    navigate({ to: '/dashboard' });
+  };
+
   return (
     <div className="min-h-screen bg-canvas flex flex-col items-center justify-center px-4">
       <div className="w-full max-w-sm rounded-lg border border-border bg-panel p-8 shadow-[0_1px_2px_rgba(0,0,0,0.05)]">
         <div className="flex flex-col items-center text-center">
           <ShipyardLogo className="h-11 w-11 mb-5" />
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">
-            Sign in to Shipyard
+          <h1 className="font-serif font-normal text-2xl tracking-[-0.015em] text-foreground">
+            Sign in to <span className="italic">Shipyard</span>
           </h1>
-          <p className="mt-2 text-sm text-muted">
+          <p
+            style={{ fontFamily: 'var(--font-editorial-sans)' }}
+            className="mt-2 text-sm text-muted"
+          >
             Use your authorized GitHub account to access the deployment control plane.
           </p>
         </div>
@@ -53,6 +63,15 @@ export function LoginPage() {
         >
           <Github className="h-4 w-4" />
           <span>Continue with GitHub</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleDemoPass}
+          className="mt-2.5 w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-border bg-canvas px-4 py-2 text-sm font-medium text-foreground hover:border-foreground/40 transition-opacity cursor-pointer"
+        >
+          <span>Continue in Demo Mode</span>
+          <ArrowRight className="h-3.5 w-3.5 text-muted" />
         </button>
 
         <div className="mt-6 pt-5 border-t border-border text-center">

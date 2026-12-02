@@ -93,8 +93,13 @@ export function NewProjectPage() {
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>Back to projects</span>
         </Link>
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">New Project</h1>
-        <p className="mt-1 text-sm text-muted">
+        <h1 className="font-serif font-normal text-3xl tracking-[-0.02em] text-foreground">
+          New Project
+        </h1>
+        <p
+          style={{ fontFamily: 'var(--font-editorial-sans)' }}
+          className="mt-1 text-sm text-muted"
+        >
           Inspect a GitHub repository to auto-detect its runtime or monorepo subdirectory, then
           register it with Shipyard.
         </p>
