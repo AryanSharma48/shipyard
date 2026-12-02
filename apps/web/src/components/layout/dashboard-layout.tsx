@@ -108,8 +108,13 @@ export function DashboardLayout() {
                 <span>Projects</span>
               </Link>
               <Link
-                to="/dashboard"
-                className="flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium text-muted hover:text-foreground"
+                to="/projects/new"
+                className={cn(
+                  'flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium',
+                  pathname === '/projects/new'
+                    ? 'bg-canvas text-foreground border border-border'
+                    : 'text-muted hover:text-foreground',
+                )}
               >
                 <Plus className="h-4 w-4" />
                 <span>New Project</span>
@@ -128,13 +133,20 @@ export function DashboardLayout() {
                   </div>
                 ) : projectsQuery.data && projectsQuery.data.length > 0 ? (
                   projectsQuery.data.map((project) => (
-                    <div
+                    <Link
                       key={project.id}
-                      className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-sm text-muted hover:text-foreground"
+                      to="/projects/$projectId"
+                      params={{ projectId: project.id }}
+                      className={cn(
+                        'flex items-center gap-2 rounded-md px-2.5 py-1.5 text-sm',
+                        pathname.startsWith(`/projects/${project.id}`)
+                          ? 'bg-canvas text-foreground font-medium border border-border'
+                          : 'text-muted hover:text-foreground',
+                      )}
                     >
                       <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
                       <span className="truncate">{project.name}</span>
-                    </div>
+                    </Link>
                   ))
                 ) : (
                   <p className="px-2.5 text-xs text-muted">No projects yet</p>

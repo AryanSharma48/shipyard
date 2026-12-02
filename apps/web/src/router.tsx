@@ -6,11 +6,15 @@ import {
   redirect,
 } from '@tanstack/react-router';
 import { DashboardLayout } from '@/components/layout/dashboard-layout';
+import { ProjectLayout } from '@/components/layout/project-layout';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { AuthCallbackPage } from '@/pages/auth-callback-page';
 import { DashboardPage } from '@/pages/dashboard-page';
 import { HomePage } from '@/pages/home-page';
 import { LoginPage } from '@/pages/login-page';
+import { NewProjectPage } from '@/pages/new-project-page';
+import { ProjectDeploymentsPage } from '@/pages/project-deployments-page';
+import { ProjectSettingsPage } from '@/pages/project-settings-page';
 
 const rootRoute = createRootRoute({
   component: () => <Outlet />,
@@ -52,11 +56,39 @@ const dashboardRoute = createRoute({
   component: DashboardPage,
 });
 
+const newProjectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: '/projects/new',
+  component: NewProjectPage,
+});
+
+const projectLayoutRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: '/projects/$projectId',
+  component: ProjectLayout,
+});
+
+const projectDeploymentsRoute = createRoute({
+  getParentRoute: () => projectLayoutRoute,
+  path: '/',
+  component: ProjectDeploymentsPage,
+});
+
+const projectSettingsRoute = createRoute({
+  getParentRoute: () => projectLayoutRoute,
+  path: '/settings',
+  component: ProjectSettingsPage,
+});
+
 const routeTree = rootRoute.addChildren([
   indexRoute,
   loginRoute,
   authCallbackRoute,
-  authLayoutRoute.addChildren([dashboardRoute]),
+  authLayoutRoute.addChildren([
+    dashboardRoute,
+    newProjectRoute,
+    projectLayoutRoute.addChildren([projectDeploymentsRoute, projectSettingsRoute]),
+  ]),
 ]);
 
 export const router = createRouter({ routeTree });

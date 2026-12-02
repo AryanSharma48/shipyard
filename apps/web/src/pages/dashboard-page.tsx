@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
 import { ExternalLink, FolderGit2, GitBranch, Plus } from 'lucide-react';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
@@ -23,13 +24,13 @@ export function DashboardPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          className="inline-flex items-center gap-1.5 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover transition-opacity cursor-pointer"
+        <Link
+          to="/projects/new"
+          className="inline-flex items-center gap-1.5 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover transition-opacity"
         >
           <Plus className="h-4 w-4" />
           <span>New Project</span>
-        </button>
+        </Link>
       </div>
 
       {projectsQuery.isLoading ? (
@@ -58,7 +59,13 @@ export function DashboardPage() {
             >
               <div>
                 <div className="flex items-start justify-between gap-2">
-                  <h2 className="font-semibold text-foreground truncate">{project.name}</h2>
+                  <Link
+                    to="/projects/$projectId"
+                    params={{ projectId: project.id }}
+                    className="font-semibold text-foreground hover:text-accent truncate"
+                  >
+                    {project.name}
+                  </Link>
                   <a
                     href={api.appUrl(project.name)}
                     target="_blank"

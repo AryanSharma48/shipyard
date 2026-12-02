@@ -1,0 +1,212 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useParams } from '@tanstack/react-router';
+import { ExternalLink, RotateCcw } from 'lucide-react';
+import { toast } from 'sonner';
+import { StatusBadge } from '@/components/common/status-badge';
+import { queryKeys } from '@/lib/queryKeys';
+import { cn, formatRelativeTime } from '@/lib/utils';
+import { api, type Deployment } from '@/services/api';
+
+const ACTIVE_STATUSES = new Set(['queued', 'deploying', 'verifying', 'rolling_back', 'rollingback']);
+
+export function ProjectDeploymentsPage() {
+  const { projectId } = useParams({ strict: false }) as { projectId: string };
+  const queryClient = useQueryClient();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
+
+  const deploymentsQuery = useQuery({
+    queryKey: queryKeys.deployments.list(projectId),
+    queryFn: () => api.listProjectDeployments(projectId),
+    refetchInterval: (query) => {
+      const list = query.state.data;
+      if (!list) return false;
+      const hasActive = list.some((d) => ACTIVE_STATUSES.has(d.status.toLowerCase()));
+      return hasActive ? 5000 : false;
+    },
+  });
+
+  const deployments = deploymentsQuery.data ?? [];
+  const selected: Deployment | undefined =
+    deployments.find((d) => d.id === selectedId) ?? deployments[0];
+
+  const logsQuery = useQuery({
+    queryKey: queryKeys.builds.logs(selected?.build_id ?? ''),
+    queryFn: () => api.getBuildLogs(selected!.build_id!),
+    enabled: Boolean(selected?.build_id),
+  });
+
+  const rollbackMutation = useMutation({
+    mutationFn: api.rollbackDeployment,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(projectId) });
+      setConfirmRollbackId(null);
+      toast.success('Rollback executed.');
+    },
+    onError: (err: { response?: { data?: { error?: string } } }) => {
+      toast.error(err.response?.data?.error ?? 'Rollback failed.');
+    },
+  });
+
+  if (deploymentsQuery.isLoading) {
+    return <div className="h-48 rounded-lg border border-border bg-panel p-6 text-sm text-muted">Loading deployments...</div>;
+  }
+
+  if (deployments.length === 0) {
+    return (
+      <div className="rounded-lg border border-border bg-panel p-10 text-center space-y-2">
+        <p className="text-sm font-medium text-foreground">No deployments yet</p>
+        <p className="text-xs text-muted max-w-md mx-auto">
+          Push a commit to your repository&apos;s default branch (with GitHub webhook configured) to
+          trigger an automated CodeBuild and ECS Fargate Spot deployment.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Left panel: Deployment list */}
+      <div className="lg:col-span-5 rounded-lg border border-border bg-panel overflow-hidden">
+        <div className="px-4 py-3 border-b border-border text-xs font-semibold uppercase tracking-wider text-muted">
+          Releases ({deployments.length})
+        </div>
+        <div className="divide-y divide-border">
+          {deployments.map((dep) => {
+            const isSelected = selected?.id === dep.id;
+            return (
+              <button
+                key={dep.id}
+                type="button"
+                onClick={() => {
+                  setSelectedId(dep.id);
+                  setConfirmRollbackId(null);
+                }}
+                className={cn(
+                  'w-full text-left px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer',
+                  isSelected ? 'bg-canvas' : 'hover:bg-canvas/50',
+                )}
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2">
+                    <StatusBadge status={dep.status} />
+                    <span className="text-xs font-mono text-foreground">
+                      {dep.commit_sha.slice(0, 7)}
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted font-mono truncate">
+                    {dep.environment} · {dep.target_type}
+                  </p>
+                </div>
+                <span className="text-xs text-muted shrink-0">
+                  {formatRelativeTime(dep.created_at)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Right panel: Selected deployment detail */}
+      {selected && (
+        <div className="lg:col-span-7 rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-border">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2.5">
+                <StatusBadge status={selected.status} />
+                <span className="font-mono text-sm font-medium text-foreground">
+                  {selected.commit_sha.slice(0, 12)}
+                </span>
+              </div>
+              <p className="text-xs text-muted">
+                Created {formatRelativeTime(selected.created_at)} · {selected.environment}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {confirmRollbackId === selected.id ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRollbackId(null)}
+                    className="rounded-md border border-border px-2.5 py-1.5 text-xs text-muted hover:text-foreground cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={rollbackMutation.isPending}
+                    onClick={() => rollbackMutation.mutate(selected.id)}
+                    className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
+                  >
+                    {rollbackMutation.isPending ? 'Rolling back...' : 'Confirm Rollback'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmRollbackId(selected.id)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Rollback</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {selected.failure_reason && (
+            <div className="rounded-md border border-accent/30 bg-accent/5 p-3 text-xs text-accent font-mono">
+              {selected.failure_reason}
+            </div>
+          )}
+
+          <dl className="grid grid-cols-2 gap-4 text-xs">
+            <div>
+              <dt className="text-muted">Deployment ID</dt>
+              <dd className="mt-0.5 font-mono text-foreground truncate">{selected.id}</dd>
+            </div>
+            <div>
+              <dt className="text-muted">Runtime Target</dt>
+              <dd className="mt-0.5 font-mono text-foreground">{selected.target_type}</dd>
+            </div>
+            {selected.target_url && (
+              <div className="col-span-2">
+                <dt className="text-muted">Target URL</dt>
+                <dd className="mt-0.5">
+                  <a
+                    href={selected.target_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-mono text-foreground underline"
+                  >
+                    <span>{selected.target_url}</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </dd>
+              </div>
+            )}
+          </dl>
+
+          {/* Linked Build Log Preview */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-foreground">Build Logs</span>
+              {logsQuery.data?.truncated && (
+                <span className="text-status-deploying">Truncated at 128 KB</span>
+              )}
+            </div>
+            <pre className="rounded-md border border-border bg-[#0d0d0f] text-[#f5f5f4] p-4 text-xs font-mono overflow-x-auto max-h-80 leading-relaxed whitespace-pre-wrap">
+              {!selected.build_id
+                ? 'No build attached to this deployment.'
+                : logsQuery.isLoading
+                  ? 'Loading build logs...'
+                  : logsQuery.data?.content || 'No build log output recorded yet.'}
+            </pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
