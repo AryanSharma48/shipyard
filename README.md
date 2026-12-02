@@ -61,19 +61,19 @@ flowchart LR
 shipyard-cloud/
 ├── apps/
 │   └── api/                       # Rust / Axum control plane & build worker
-│       ├── migrations/            # Embedded SQLx PostgreSQL migrations (0001–0004)
+│       ├── migrations/            # Embedded SQLx PostgreSQL migrations (0001–0006)
 │       ├── src/
 │       │   ├── adapter/           # RuntimeAdapter trait, MockRuntimeAdapter & EcsFargateRuntimeAdapter
 │       │   ├── builder/           # Node/Python/Dockerfile detector, template generator, CodeBuild runner, worker
 │       │   ├── models/            # Project, Build, Deployment, Environment, EnvVar domain models
 │       │   ├── queue/             # JobQueue trait, MemoryJobQueue, SqsJobQueue
-│       │   ├── routes/            # Axum HTTP handlers (health, projects, env_vars, builds, deployments, webhooks)
+│       │   ├── routes/            # Axum HTTP handlers (health, projects, env_vars, builds, deployments, webhooks, proxy)
 │       │   ├── store/             # ProjectStore trait, MemoryProjectStore, PgProjectStore
 │       │   ├── aws.rs             # Shared zero-SDK AWS SigV4 HTTP client & CloudWatch Logs reader
 │       │   ├── auth.rs            # Constant-time Bearer API key middleware
 │       │   └── orchestrator.rs    # Deployment & auto-rollback state machine
 │       └── tests/                 # Route, build engine, webhook, and PostgreSQL integration tests
-├── infra/                         # Terraform IaC (SQS + DLQ, ECR lifecycle, CodeBuild, ECS Fargate Spot IAM)
+├── infra/                         # Terraform IaC (SQS + DLQ, ECR lifecycle, CodeBuild, ECS Fargate Spot cluster, security group & IAM)
 └── .github/workflows/             # CI, tagged EC2 release, and Terraform workflows
 ```
 
@@ -112,6 +112,15 @@ AWS_ACCESS_KEY_ID=<aws-access-key-id>
 AWS_SECRET_ACCESS_KEY=<aws-secret-access-key>
 CODEBUILD_PROJECT_NAME=shipyard-builder
 ECR_REPOSITORY_URL=<account-id>.dkr.ecr.<region>.amazonaws.com/shipyard-apps
+ECS_CLUSTER_NAME=shipyard-cluster
+ECS_TASK_EXECUTION_ROLE_ARN=<ecs-task-execution-role-arn>
+ECS_SUBNET_IDS=<subnet-id-1>,<subnet-id-2>
+ECS_SECURITY_GROUP_ID=<ecs-security-group-id>
+ECS_LOG_GROUP_NAME=/ecs/shipyard-apps
+ECS_PORT=3000
+ECS_HEALTH_CHECK_PATH=/health
+ECS_IDLE_TIMEOUT_SECS=900
+SHIPYARD_PUBLIC_BASE_URL=http://127.0.0.1:3000
 GITHUB_TOKEN=<optional-github-token-for-private-repos>
 ```
 
@@ -144,14 +153,16 @@ terraform -chdir=infra apply
 ## API Reference
 
 > [!IMPORTANT]
-> When `SHIPYARD_API_KEY` is configured, all control-plane endpoints below require `Authorization: Bearer <SHIPYARD_API_KEY>`. Only `GET /health` and HMAC-SHA256 verified `POST /webhooks/github` remain public.
+> When `SHIPYARD_API_KEY` is configured, all control-plane endpoints below require `Authorization: Bearer <SHIPYARD_API_KEY>`. Only `GET /health`, HMAC-SHA256 verified `POST /webhooks/github`, and the `/apps/*` reverse proxy remain public.
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/health` | Control plane health probe (`{"status":"ok","service":"shipyard-api"}`) |
-| `POST` | `/projects` | Register a project (`name`, `repo_url`, optional `default_branch`) |
+| `POST` | `/projects` | Register a project (`name`, `repo_url`, optional `default_branch`, `root_dir`) |
 | `GET` | `/projects` | List registered projects ordered by creation timestamp |
+| `POST` | `/projects/inspect` | Inspect a GitHub repository (`repo_url`, optional `branch`) to detect runtime and root directory |
 | `GET` | `/projects/{id}` | Retrieve a single project by UUID |
+| `PATCH` | `/projects/{id}` | Update a project's `default_branch` and/or `root_dir` |
 | `PUT` | `/projects/{id}/env` | Upsert project/environment runtime env vars (returns masked values) |
 | `GET` | `/projects/{id}/env` | List masked runtime env vars (`?environment=production` default) |
 | `DELETE` | `/projects/{id}/env/{key}` | Delete a runtime env var scoped to `?environment=` |
@@ -163,6 +174,8 @@ terraform -chdir=infra apply
 | `GET` | `/projects/{id}/deployments` | List deployment history for a project |
 | `POST` | `/deployments/{id}/rollback` | Trigger rollback for a `failed` deployment (`Failed -> RollingBack -> RolledBack`) |
 | `POST` | `/webhooks/github` | Verify `X-Hub-Signature-256`, deduplicate via `X-GitHub-Delivery`, and enqueue builds |
+| `ANY` | `/apps/{project_ref}` | Public reverse proxy to a project's live `production` runtime (by UUID or name/slug) |
+| `ANY` | `/apps/{project_ref}/{*rest}` | Public reverse proxy forwarding sub-paths to a project's live runtime |
 
 ### Quick Example
 

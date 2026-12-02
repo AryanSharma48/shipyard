@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod builds;
 pub mod deployments;
 pub mod env_vars;

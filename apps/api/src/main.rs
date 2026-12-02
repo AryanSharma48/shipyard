@@ -1,4 +1,5 @@
 use shipyard_api::adapter::{EcsFargateRuntimeAdapter, RuntimeAdapter};
+use shipyard_api::auth::OAuthConfig;
 use shipyard_api::builder::{BuildWorker, CodeBuildContainerRunner};
 use shipyard_api::queue::SqsJobQueue;
 use shipyard_api::store::PgProjectStore;
@@ -35,7 +36,9 @@ async fn main() {
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "https://api.github.com".to_string());
     let github_token = std::env::var("GITHUB_TOKEN").ok();
-    state = state.with_github_config(github_api_base, github_token);
+    state = state
+        .with_github_config(github_api_base, github_token)
+        .with_oauth_config(OAuthConfig::from_env());
 
     if let Ok(queue_url) = std::env::var("SQS_QUEUE_URL")
         && !queue_url.trim().is_empty()

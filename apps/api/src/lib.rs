@@ -10,13 +10,17 @@ pub mod routes;
 pub mod store;
 
 use adapter::RuntimeAdapter;
+use auth::OAuthConfig;
 use axum::{
-    Router, middleware,
+    Router,
+    http::{HeaderValue, Method, header},
+    middleware,
     routing::{any, delete, get, post, put},
 };
 use queue::JobQueue;
 use std::sync::Arc;
 use store::ProjectStore;
+use tower_http::cors::CorsLayer;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +31,7 @@ pub struct AppState {
     pub api_key: Option<String>,
     pub github_api_base: String,
     pub github_token: Option<String>,
+    pub oauth: OAuthConfig,
 }
 
 impl AppState {
@@ -44,6 +49,7 @@ impl AppState {
             api_key: None,
             github_api_base: "https://api.github.com".to_string(),
             github_token: None,
+            oauth: OAuthConfig::default(),
         }
     }
 
@@ -51,6 +57,11 @@ impl AppState {
         self.api_key = api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+        self
+    }
+
+    pub fn with_oauth_config(mut self, oauth: OAuthConfig) -> Self {
+        self.oauth = oauth;
         self
     }
 
@@ -82,69 +93,54 @@ impl AppState {
     pub fn in_memory() -> Self {
         let secret = std::env::var("GITHUB_WEBHOOK_SECRET")
             .unwrap_or_else(|_| "shipyard-test-secret".to_string());
-        Self {
-            store: Arc::new(store::MemoryProjectStore::new()),
-            adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
-            queue: Arc::new(queue::MemoryJobQueue::new()),
-            webhook_secret: secret,
-            api_key: None,
-            github_api_base: "https://api.github.com".to_string(),
-            github_token: None,
-        }
+        Self::new(
+            Arc::new(store::MemoryProjectStore::new()),
+            Arc::new(adapter::MockRuntimeAdapter::new()),
+            Arc::new(queue::MemoryJobQueue::new()),
+            secret,
+        )
     }
 
     pub fn with_store(store: Arc<dyn ProjectStore>) -> Self {
         let secret = std::env::var("GITHUB_WEBHOOK_SECRET")
             .unwrap_or_else(|_| "shipyard-test-secret".to_string());
-        Self {
+        Self::new(
             store,
-            adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
-            queue: Arc::new(queue::MemoryJobQueue::new()),
-            webhook_secret: secret,
-            api_key: None,
-            github_api_base: "https://api.github.com".to_string(),
-            github_token: None,
-        }
+            Arc::new(adapter::MockRuntimeAdapter::new()),
+            Arc::new(queue::MemoryJobQueue::new()),
+            secret,
+        )
     }
 
     pub fn in_memory_with_secret(webhook_secret: String) -> Self {
-        Self {
-            store: Arc::new(store::MemoryProjectStore::new()),
-            adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
-            queue: Arc::new(queue::MemoryJobQueue::new()),
+        Self::new(
+            Arc::new(store::MemoryProjectStore::new()),
+            Arc::new(adapter::MockRuntimeAdapter::new()),
+            Arc::new(queue::MemoryJobQueue::new()),
             webhook_secret,
-            api_key: None,
-            github_api_base: "https://api.github.com".to_string(),
-            github_token: None,
-        }
+        )
     }
 
     pub fn in_memory_with_adapter(adapter: Arc<dyn RuntimeAdapter>) -> Self {
         let secret = std::env::var("GITHUB_WEBHOOK_SECRET")
             .unwrap_or_else(|_| "shipyard-test-secret".to_string());
-        Self {
-            store: Arc::new(store::MemoryProjectStore::new()),
+        Self::new(
+            Arc::new(store::MemoryProjectStore::new()),
             adapter,
-            queue: Arc::new(queue::MemoryJobQueue::new()),
-            webhook_secret: secret,
-            api_key: None,
-            github_api_base: "https://api.github.com".to_string(),
-            github_token: None,
-        }
+            Arc::new(queue::MemoryJobQueue::new()),
+            secret,
+        )
     }
 
     pub fn in_memory_with_queue(queue: Arc<dyn JobQueue>) -> Self {
         let secret = std::env::var("GITHUB_WEBHOOK_SECRET")
             .unwrap_or_else(|_| "shipyard-test-secret".to_string());
-        Self {
-            store: Arc::new(store::MemoryProjectStore::new()),
-            adapter: Arc::new(adapter::MockRuntimeAdapter::new()),
+        Self::new(
+            Arc::new(store::MemoryProjectStore::new()),
+            Arc::new(adapter::MockRuntimeAdapter::new()),
             queue,
-            webhook_secret: secret,
-            api_key: None,
-            github_api_base: "https://api.github.com".to_string(),
-            github_token: None,
-        }
+            secret,
+        )
     }
 
     pub fn in_memory_with_api_key(api_key: String) -> Self {
@@ -199,8 +195,34 @@ pub fn create_app(state: AppState) -> Router {
             auth::require_api_key,
         ));
 
+    let cors = {
+        let mut layer = CorsLayer::new()
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+            .allow_credentials(true);
+
+        if let Ok(origin) = HeaderValue::from_str(&state.oauth.frontend_base_url) {
+            layer = layer.allow_origin(origin);
+        }
+        layer
+    };
+
     Router::new()
         .route("/health", get(routes::health::health))
+        .route("/oauth/github", get(routes::auth::github_oauth_redirect))
+        .route(
+            "/oauth/github/callback",
+            get(routes::auth::github_oauth_callback),
+        )
+        .route("/auth/me", get(routes::auth::me))
+        .route("/auth/logout", post(routes::auth::logout))
         .route(
             "/webhooks/github",
             post(routes::webhooks::handle_github_webhook),
@@ -212,5 +234,6 @@ pub fn create_app(state: AppState) -> Router {
             any(routes::proxy::proxy_app_path),
         )
         .merge(protected)
+        .layer(cors)
         .with_state(state)
 }

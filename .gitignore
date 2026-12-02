@@ -12,9 +12,19 @@ AGENTS.md
 *.tfstate.*
 *.tfvars
 .terraform.lock.hcl
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfvars
-.terraform.lock.hcl
 .commandcode*
+
+# Frontend (apps/web)
+frontend.md
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+*.local
+npm-debug.log*
+coverage/
+playwright-report/
+test-results/
+.DS_Store
+Thumbs.db
