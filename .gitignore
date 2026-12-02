@@ -17,3 +17,4 @@ AGENTS.md
 *.tfstate.*
 *.tfvars
 .terraform.lock.hcl
+.commandcode*

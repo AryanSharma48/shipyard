@@ -1,6 +1,6 @@
 # Shipyard Cloud
 
-A Rust-powered cloud-native deployment control plane that builds Node.js, Python, and custom-`Dockerfile` web services from GitHub to AWS (`CodeBuild -> ECR -> App Runner`) with scoped runtime environment variables, health-gated rollouts, and automatic rollback on failure.
+A Rust-powered cloud-native deployment control plane that builds Node.js, Python, and custom-`Dockerfile` web services from GitHub to AWS (`CodeBuild -> ECR -> ECS Fargate Spot`) with scoped runtime environment variables, health-gated rollouts, and automatic rollback on failure.
 
 > [!NOTE]
 > [PRD.md](PRD.md) is the canonical product specification, architecture reference, and milestone roadmap for Shipyard Cloud.
@@ -13,6 +13,7 @@ A Rust-powered cloud-native deployment control plane that builds Node.js, Python
 - **Isolated AWS CodeBuild -> ECR Pipeline:** Untrusted repository builds never execute on the control plane host. `CodeBuildContainerRunner` triggers `shipyard-builder`, clones at the exact `commit_sha`, pushes to Amazon ECR (`shipyard-apps`), captures bounded CloudWatch Logs into PostgreSQL, and resolves immutable OCI image digests (`sha256:...`).
 - **Scoped & Redacted Runtime Env Vars:** Project/environment runtime variables (`PUT`, `GET`, `DELETE /projects/{id}/env`) are isolated by `(project_id, environment)` and masked (`********`) on every HTTP read so secrets never leak.
 - **Failure-Resilient Orchestration:** Supports SQS + Dead-Letter Queue (`shipyard-build-dlq`) recovery, HMAC-SHA256 webhook verification with `X-GitHub-Delivery` deduplication, per-environment overlapping-deployment conflict guards, and automated rollback (`Failed -> RollingBack -> RolledBack`) when health verification fails.
+- **Active ECR Image Protection & Pruning:** When a deployment is marked `Healthy`, its image digest is tagged `active-<project_id>` in Amazon ECR so live releases are never garbage-collected. Stale images are pruned automatically, keeping at most five non-active images per project and a hard cap of 25 total images.
 
 ---
 
@@ -32,7 +33,7 @@ flowchart TD
     CodeBuild --> ECR[("Amazon ECR (sha256 digest)")]
     CodeBuild --> CWLogs["CloudWatch Build Logs -> PostgreSQL"]
     Worker --> Orch["Deploy Orchestrator"]
-    Orch --> Adapter["RuntimeAdapter (Mock / AWS App Runner)"]
+    Orch --> Adapter["RuntimeAdapter (Mock / ECS Fargate Spot)"]
     Adapter --> Gate{"Health Verification"}
     Gate -->|Pass| Healthy["Healthy (Previous -> Superseded)"]
     Gate -->|Fail| Rollback["Auto-Rollback to Prior Healthy Release"]
@@ -62,7 +63,7 @@ shipyard-cloud/
 │   └── api/                       # Rust / Axum control plane & build worker
 │       ├── migrations/            # Embedded SQLx PostgreSQL migrations (0001–0004)
 │       ├── src/
-│       │   ├── adapter/           # RuntimeAdapter trait & MockRuntimeAdapter
+│       │   ├── adapter/           # RuntimeAdapter trait, MockRuntimeAdapter & EcsFargateRuntimeAdapter
 │       │   ├── builder/           # Node/Python/Dockerfile detector, template generator, CodeBuild runner, worker
 │       │   ├── models/            # Project, Build, Deployment, Environment, EnvVar domain models
 │       │   ├── queue/             # JobQueue trait, MemoryJobQueue, SqsJobQueue
@@ -72,7 +73,7 @@ shipyard-cloud/
 │       │   ├── auth.rs            # Constant-time Bearer API key middleware
 │       │   └── orchestrator.rs    # Deployment & auto-rollback state machine
 │       └── tests/                 # Route, build engine, webhook, and PostgreSQL integration tests
-├── infra/                         # Terraform IaC (SQS + DLQ, ECR lifecycle, CodeBuild, App Runner IAM)
+├── infra/                         # Terraform IaC (SQS + DLQ, ECR lifecycle, CodeBuild, ECS Fargate Spot IAM)
 └── .github/workflows/             # CI, tagged EC2 release, and Terraform workflows
 ```
 
@@ -80,8 +81,8 @@ shipyard-cloud/
 | :--- | :--- | :--- |
 | **Control Plane API** | Rust 2024, Axum 0.8, Tokio | HTTP routes, state machine validation, webhook verification, background worker |
 | **Persistence** | PostgreSQL (Neon), SQLx 0.8 | Connection-pooled storage (`PgProjectStore`) and embedded migrations |
-| **AWS Integration** | Custom SigV4 (`reqwest`, `hmac`, `sha2`) | Lightweight JSON-RPC client for SQS, CodeBuild, ECR, CloudWatch Logs, and App Runner |
-| **Infrastructure** | Terraform (`infra/`) | Provisions SQS + DLQ, ECR repo & lifecycle policy, CodeBuild project, and IAM roles |
+| **AWS Integration** | Custom SigV4 (`reqwest`, `hmac`, `sha2`) | Lightweight JSON-RPC client for SQS, CodeBuild, ECR, CloudWatch Logs, and ECS Fargate Spot |
+| **Infrastructure** | Terraform (`infra/`) | Provisions SQS + DLQ, ECR repo & lifecycle policy, CodeBuild project, ECS Fargate Spot cluster, security group, and IAM roles |
 | **Self-Deploy CI/CD** | GitHub Actions, S3, AWS SSM, systemd | Automated testing, release artifact upload, and health-checked EC2 updates |
 
 ---
@@ -194,5 +195,5 @@ curl -s -X POST http://127.0.0.1:3000/deployments \
 | **Milestone 1** | Infrastructure & CI/CD Foundation (Axum health API, GitHub Actions CI/Release, S3 artifacts, SSM EC2 deploy) | Completed |
 | **Milestone 2** | Control Plane Domain & Build Engine (Projects/Builds/Deployments REST API, GitHub webhooks, `NodeDetector`, `DockerfileGenerator`, `BuildWorker`, auto-rollback) | Completed |
 | **Milestone 3** | PostgreSQL Persistence & Database Migrations (`sqlx::migrate!`, `PgProjectStore` on Neon, restart durability, overlapping-deployment guard) | Completed |
-| **Milestone 4** | AWS App Runner, CodeBuild & SQS Integration (Terraform `infra/`, `SqsJobQueue`, `SHIPYARD_API_KEY` guard, Python & custom `Dockerfile` detection, scoped env vars API, shared SigV4 client, `CodeBuildContainerRunner` -> ECR; `AppRunnerRuntimeAdapter` remaining) | In Progress |
+| **Milestone 4** | AWS ECS Fargate Spot, CodeBuild & SQS Integration (Terraform `infra/`, `SqsJobQueue`, `SHIPYARD_API_KEY` guard, Python & custom `Dockerfile` detection, scoped env vars API, shared SigV4 client, `CodeBuildContainerRunner` -> ECR; `EcsFargateRuntimeAdapter` with health gating, 15-min idle scale-to-zero, and active ECR image protection) | Completed |
 | **Milestone 5** | Dashboard, Hybrid Observability & GitHub OAuth (`apps/web/` React + TypeScript + Vite UI, env var editor, CloudWatch runtime logs, GitHub OAuth) | Planned |
