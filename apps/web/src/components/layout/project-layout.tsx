@@ -95,7 +95,7 @@ export function ProjectLayout() {
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="min-w-0">
-            <h1 className="font-serif font-normal text-3xl tracking-[-0.02em] text-foreground truncate">
+            <h1 className="font-serif font-light text-3xl tracking-[-0.02em] text-foreground truncate">
               {project.name}
             </h1>
             <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted">

@@ -1,5 +1,13 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "Plantin MT Pro";
+  src: url("../fonts/plantin/PlantinMTProLight.TTF") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 @theme {
   --color-canvas: #faf9f6;
   --color-panel: #ffffff;
@@ -16,7 +24,7 @@
   --color-status-failed: #dc2626;
   --color-status-rolled-back: #7c3aed;
 
-  --font-serif: "Plantin", "Plantin MT Pro", "Newsreader", Georgia, serif;
+  --font-serif: "Plantin MT Pro", "Plantin", "Newsreader", Georgia, serif;
   --font-sans: "Inter", "Figtree", system-ui, -apple-system, sans-serif;
   --font-editorial-sans: "Figtree", "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -27,6 +35,7 @@
     font-family: var(--font-sans);
     background-color: var(--color-canvas);
     color: var(--color-foreground);
+    font-synthesis-weight: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

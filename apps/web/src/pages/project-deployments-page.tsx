@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useParams } from '@tanstack/react-router';
 import { ExternalLink, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
+import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
 import { queryKeys } from '@/lib/queryKeys';
-import { cn, formatRelativeTime } from '@/lib/utils';
+import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
 import { api, type Deployment } from '@/services/api';
 
 const ACTIVE_STATUSES = new Set(['queued', 'deploying', 'verifying', 'rolling_back', 'rollingback']);
@@ -28,6 +29,32 @@ export function ProjectDeploymentsPage() {
   });
 
   const deployments = deploymentsQuery.data ?? [];
+  const prevStatusesRef = useRef<Map<string, string>>(new Map());
+
+  // Notify via Sonner when a polled deployment reaches a terminal state
+  useEffect(() => {
+    const prev = prevStatusesRef.current;
+    if (prev.size > 0) {
+      for (const dep of deployments) {
+        const previousStatus = prev.get(dep.id);
+        if (!previousStatus || previousStatus === dep.status) continue;
+        const normalized = dep.status.toLowerCase();
+        if (normalized === 'healthy') {
+          toast.success(`Deployment ${shortSha(dep.commit_sha)} is now Healthy.`);
+        } else if (normalized === 'failed') {
+          toast.error(`Deployment ${shortSha(dep.commit_sha)} failed.`);
+        } else if (normalized === 'rolledback' || normalized === 'rolled_back') {
+          toast.info(`Deployment ${shortSha(dep.commit_sha)} was rolled back.`);
+        }
+      }
+    }
+    const next = new Map<string, string>();
+    for (const dep of deployments) {
+      next.set(dep.id, dep.status);
+    }
+    prevStatusesRef.current = next;
+  }, [deployments]);
+
   const selected: Deployment | undefined =
     deployments.find((d) => d.id === selectedId) ?? deployments[0];
 
@@ -50,7 +77,23 @@ export function ProjectDeploymentsPage() {
   });
 
   if (deploymentsQuery.isLoading) {
-    return <div className="h-48 rounded-lg border border-border bg-panel p-6 text-sm text-muted">Loading deployments...</div>;
+    return (
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-5 space-y-2.5">
+          {[1, 2, 3].map((i) => (
+            <div key={i} className="rounded-lg border border-border bg-panel p-4 space-y-3">
+              <Skeleton className="h-4 w-24" />
+              <Skeleton className="h-3.5 w-40" />
+            </div>
+          ))}
+        </div>
+        <div className="lg:col-span-7 rounded-lg border border-border bg-panel p-6 space-y-4">
+          <Skeleton className="h-5 w-32" />
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-48 w-full" />
+        </div>
+      </div>
+    );
   }
 
   if (deployments.length === 0) {

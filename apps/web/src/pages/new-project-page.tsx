@@ -93,7 +93,7 @@ export function NewProjectPage() {
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>Back to projects</span>
         </Link>
-        <h1 className="font-serif font-normal text-3xl tracking-[-0.02em] text-foreground">
+        <h1 className="font-serif font-light text-3xl tracking-[-0.02em] text-foreground">
           New Project
         </h1>
         <p

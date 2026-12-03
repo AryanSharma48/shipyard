@@ -59,7 +59,7 @@ export function HomePage() {
         <div className="max-w-5xl mx-auto px-6 h-16 flex items-center justify-between">
           <Link to="/" className="flex items-center gap-2.5 tracking-tight">
             <ShipyardLogo className="h-7 w-7" />
-            <span className="font-serif text-xl font-medium text-foreground">Shipyard</span>
+            <span className="font-serif text-xl font-light text-foreground">Shipyard</span>
           </Link>
 
           <div className="flex items-center gap-5">
@@ -85,12 +85,9 @@ export function HomePage() {
       {/* Hero */}
       <main className="flex-1">
         <section className="max-w-5xl mx-auto px-6 pt-24 pb-20 border-b border-border">
-          <p className="text-xs font-mono uppercase tracking-[0.16em] text-muted mb-5">
-            Rust Control Plane · AWS ECS Fargate Spot
-          </p>
-          <h1 className="font-serif font-medium text-5xl sm:text-6xl tracking-[-0.025em] text-foreground max-w-3xl leading-[1.06]">
+          <h1 className="font-serif font-light text-5xl sm:text-6xl tracking-[-0.025em] text-foreground max-w-3xl leading-[1.06]">
             Deploy from GitHub to AWS{' '}
-            <span className="italic font-medium text-foreground/90">in seconds.</span>
+            <span className="italic font-light text-foreground/90">in seconds.</span>
           </h1>
           <p
             style={{ fontFamily: 'var(--font-editorial-sans)' }}
@@ -121,11 +118,8 @@ export function HomePage() {
         {/* Capabilities: Asymmetric Editorial Grid */}
         <section id="architecture" className="max-w-5xl mx-auto px-6 py-20">
           <div className="mb-10 max-w-xl">
-            <p className="text-xs font-mono uppercase tracking-[0.16em] text-muted mb-2.5">
-              Architecture
-            </p>
-            <h2 className="font-serif font-medium text-3xl sm:text-4xl tracking-[-0.02em] text-foreground leading-tight">
-              Calm infrastructure for <span className="italic font-medium">solo operators.</span>
+            <h2 className="font-serif font-light text-3xl sm:text-4xl tracking-[-0.02em] text-foreground leading-tight">
+              Calm infrastructure for <span className="italic font-light">solo operators.</span>
             </h2>
           </div>
 
@@ -141,7 +135,7 @@ export function HomePage() {
                     <Icon className="h-4 w-4 text-accent" />
                     <span>{item.eyebrow}</span>
                   </div>
-                  <h3 className="font-serif font-medium text-2xl tracking-[-0.015em] text-foreground">
+                  <h3 className="font-serif font-light text-2xl tracking-[-0.015em] text-foreground">
                     {item.title}
                   </h3>
                   <p

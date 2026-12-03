@@ -18,7 +18,7 @@ export function DashboardPage() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="font-serif font-normal text-3xl tracking-[-0.02em] text-foreground">
+          <h1 className="font-serif font-light text-3xl tracking-[-0.02em] text-foreground">
             Projects
           </h1>
           <p
@@ -102,7 +102,7 @@ export function DashboardPage() {
       ) : (
         <div className="rounded-lg border border-border bg-panel p-12 text-center">
           <FolderGit2 className="h-8 w-8 text-muted mx-auto mb-3" />
-          <h2 className="font-serif font-normal text-xl text-foreground">No projects yet</h2>
+          <h2 className="font-serif font-light text-xl text-foreground">No projects yet</h2>
           <p className="mt-1 text-sm text-muted max-w-sm mx-auto">
             Connect a GitHub repository to synthesize a container and deploy to AWS ECS Fargate
             Spot.
