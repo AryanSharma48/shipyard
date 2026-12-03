@@ -30,7 +30,7 @@ export function DashboardLayout() {
       // Stateless logout: clear local credentials even if network call fails
     } finally {
       clearCredentials();
-      navigate({ to: '/login' });
+      navigate({ to: '/' });
     }
   };
 
