@@ -127,7 +127,7 @@ pub async fn github_oauth_callback(
         .as_deref()
         .ok_or_else(|| ApiError::Internal("JWT_SECRET is not configured".to_string()))?;
 
-    let client = reqwest::Client::new();
+    let client = crate::aws::default_http_client();
     let token_url = format!("{}/login/oauth/access_token", state.oauth.github_oauth_base);
     let token_resp: GitHubTokenResponse = client
         .post(&token_url)

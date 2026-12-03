@@ -205,7 +205,6 @@ pub fn create_app(state: AppState) -> Router {
             get(routes::builds::list_project_builds).post(routes::builds::trigger_project_build),
         )
         .route("/projects/{id}/logs", get(routes::logs::get_project_logs))
-        .route("/projects/{id}/logs", get(routes::logs::get_project_logs))
         .route("/deployments", post(routes::deployments::create_deployment))
         .route(
             "/deployments/{id}",

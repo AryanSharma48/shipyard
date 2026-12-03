@@ -70,6 +70,15 @@ pub struct SigV4Request<'a> {
     pub body: &'a [u8],
 }
 
+/// Builds a `reqwest::Client` that bypasses OS/environment HTTP proxies so loopback
+/// mock servers and direct ECS container IP health checks are not intercepted.
+pub fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Shared AWS SigV4 HTTP client reused by SQS, CodeBuild, ECR, CloudWatch Logs, and App Runner.
 #[derive(Clone)]
 pub struct AwsSigV4Client {
@@ -80,7 +89,7 @@ pub struct AwsSigV4Client {
 impl AwsSigV4Client {
     pub fn new(credentials: AwsCredentials) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             credentials,
         }
     }

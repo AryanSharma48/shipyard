@@ -126,7 +126,7 @@ impl EcsFargateRuntimeAdapter {
 
         Ok(Self {
             aws,
-            http: reqwest::Client::new(),
+            http: crate::aws::default_http_client(),
             store,
             config,
             routes: Arc::new(RwLock::new(HashMap::new())),

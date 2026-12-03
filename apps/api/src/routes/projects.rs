@@ -86,7 +86,7 @@ pub async fn inspect_project_repo(
     }
 
     let inspection = inspect_github_repo(
-        &reqwest::Client::new(),
+        &crate::aws::default_http_client(),
         &state.github_api_base,
         state.github_token.as_deref(),
         repo_url,

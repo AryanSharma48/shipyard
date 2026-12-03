@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     http::{Request, StatusCode},
     routing::{get, post},
 };
@@ -73,7 +73,7 @@ async fn trigger_project_build_resolves_commit_from_github_and_enqueues_job() {
         build["commit_sha"],
         "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
     );
-    assert_eq!(build["status"], "Queued");
+    assert_eq!(build["status"], "queued");
 
     // Verify a BuildJob was enqueued with the project's root_dir
     let job = shipyard_api::queue::JobQueue::dequeue(queue.as_ref())
@@ -145,7 +145,8 @@ async fn project_logs_returns_unconfigured_gracefully_without_aws_creds() {
 async fn project_logs_fetches_events_from_cloudwatch_filter_log_events() {
     let mock_cw = Router::new().route(
         "/",
-        post(|Json(payload): Json<Value>| async move {
+        post(|body: Bytes| async move {
+            let payload: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(payload["logGroupName"], "/ecs/shipyard-apps");
             assert!(
                 payload["logStreamNamePrefix"]

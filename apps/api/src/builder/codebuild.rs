@@ -76,7 +76,7 @@ impl CodeBuildContainerRunner {
 
         Ok(Self {
             aws,
-            http: reqwest::Client::new(),
+            http: crate::aws::default_http_client(),
             config,
             ecr_registry,
             ecr_repository_name,

@@ -142,7 +142,7 @@ async fn resolve_latest_commit_sha(
         state.github_api_base.trim_end_matches('/')
     );
 
-    let client = reqwest::Client::new();
+    let client = crate::aws::default_http_client();
     let mut req = client
         .get(&url)
         .header("User-Agent", "shipyard-cloud")

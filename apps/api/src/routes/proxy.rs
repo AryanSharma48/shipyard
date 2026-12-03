@@ -89,7 +89,7 @@ async fn forward_to_app(
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .map_err(|err| ApiError::BadRequest(format!("Unsupported HTTP method: {err}")))?;
 
-    let client = reqwest::Client::new();
+    let client = crate::aws::default_http_client();
     let mut builder = client
         .request(req_method, &target_url)
         .timeout(Duration::from_secs(30));
