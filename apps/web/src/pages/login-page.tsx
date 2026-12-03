@@ -45,13 +45,11 @@ export function LoginPage() {
       <div className="w-full max-w-sm rounded-lg border border-border bg-panel p-8 shadow-[0_1px_2px_rgba(0,0,0,0.05)]">
         <div className="flex flex-col items-center text-center">
           <ShipyardLogo className="h-11 w-11 mb-5" />
-          <h1 className="font-serif font-light text-2xl tracking-[-0.015em] text-foreground">
-            Sign in to <span className="italic font-light">Shipyard</span>
+          <h1 className="font-sans font-semibold text-2xl tracking-[-0.025em] text-foreground">
+            Sign in to{' '}
+            <span className="font-serif font-light italic tracking-[-0.01em]">Shipyard</span>
           </h1>
-          <p
-            style={{ fontFamily: 'var(--font-editorial-sans)' }}
-            className="mt-2 text-sm text-muted"
-          >
+          <p className="mt-2 text-sm text-muted leading-relaxed">
             Use your authorized GitHub account to access the deployment control plane.
           </p>
         </div>

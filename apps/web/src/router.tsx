@@ -11,6 +11,7 @@ import { ProjectLayout } from '@/components/layout/project-layout';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { HomePage } from '@/pages/home-page';
 import { LoginPage } from '@/pages/login-page';
+import { NotFoundPage } from '@/pages/not-found-page';
 
 // Route-level code splitting (vercel-react-best-practices: bundle-dynamic-imports)
 const AuthCallbackPage = lazy(() =>
@@ -56,6 +57,7 @@ function withSuspense(Component: React.ComponentType) {
 
 const rootRoute = createRootRoute({
   component: () => <Outlet />,
+  notFoundComponent: NotFoundPage,
 });
 
 const indexRoute = createRoute({
@@ -153,7 +155,11 @@ const routeTree = rootRoute.addChildren([
   ]),
 ]);
 
-export const router = createRouter({ routeTree });
+export const router = createRouter({
+  routeTree,
+  defaultNotFoundComponent: NotFoundPage,
+  notFoundMode: 'root',
+});
 
 declare module '@tanstack/react-router' {
   interface Register {

@@ -39,7 +39,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           <div className="w-full max-w-md rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-4">
             <div className="flex items-center gap-2.5 text-status-failed">
               <AlertTriangle className="h-5 w-5 shrink-0" />
-              <h2 className="font-serif text-xl font-light text-foreground">
+              <h2 className="font-sans text-lg font-semibold tracking-[-0.015em] text-foreground">
                 {this.props.fallbackTitle ?? 'Something went wrong'}
               </h2>
             </div>
