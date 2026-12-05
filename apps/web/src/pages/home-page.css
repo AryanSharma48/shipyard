@@ -259,9 +259,22 @@ body:has(.st-page)::-webkit-scrollbar {
   opacity: 0;
 }
 
-/* Intro & Logo Strip */
+/* Intro & Logo Strip: sticky scroll hold, no animation */
 .st-intro {
-  padding-top: clamp(110px, 14vw, 220px);
+  position: relative;
+  min-height: 145vh;
+  padding-top: clamp(72px, 9vw, 140px);
+}
+
+.st-intro-sticky {
+  position: sticky;
+  top: 0;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: clamp(28px, 4vw, 56px);
+  padding-bottom: clamp(32px, 4vw, 56px);
 }
 
 .st-intro-row {
@@ -307,7 +320,7 @@ body:has(.st-page)::-webkit-scrollbar {
 }
 
 .st-intro-headline {
-  margin: clamp(44px, 5.5vw, 76px) auto clamp(96px, 12vw, 180px);
+  margin: clamp(28px, 3.4vw, 48px) auto 0;
   padding: 0 20px;
   text-align: center;
   font-size: clamp(40px, 4.7vw, 68px);
@@ -367,16 +380,16 @@ body:has(.st-page)::-webkit-scrollbar {
 }
 
 .st-logo-cell {
-  width: 224.5px;
-  height: 67px;
+  width: 178px;
+  height: 46px;
   flex-shrink: 0;
   border-right: 1px solid var(--st-hairline);
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 9px;
+  gap: 7px;
   color: #14161c;
-  opacity: 0.78;
+  opacity: 0.62;
   user-select: none;
   transition: color 0.25s var(--st-ease), opacity 0.25s var(--st-ease), background-color 0.25s var(--st-ease);
 }
@@ -387,9 +400,19 @@ body:has(.st-page)::-webkit-scrollbar {
   background-color: #f6f7f9;
 }
 
+.st-logo-cell > svg {
+  width: 16px;
+  height: 16px;
+}
+
+.st-logo-cell > svg.st-brand-aws {
+  width: auto;
+  height: 19px;
+}
+
 .st-brand-github {
   font-family: "Mona Sans", "Inter Tight", sans-serif;
-  font-size: 18.5px;
+  font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1;
@@ -397,21 +420,21 @@ body:has(.st-page)::-webkit-scrollbar {
 
 .st-brand-rust {
   font-family: "Alfa Slab One", Georgia, serif;
-  font-size: 18.5px;
+  font-size: 15px;
   font-weight: 400;
   letter-spacing: 0.01em;
   line-height: 1;
 }
 
 .st-brand-aws {
-  height: 26px;
+  height: 19px;
   width: auto;
   display: block;
 }
 
 .st-brand-docker {
   font-family: "DM Sans", "Inter Tight", sans-serif;
-  font-size: 19px;
+  font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1;
@@ -419,7 +442,7 @@ body:has(.st-page)::-webkit-scrollbar {
 
 .st-brand-postgres {
   font-family: "Open Sans", "Inter Tight", sans-serif;
-  font-size: 17.5px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1;
@@ -427,7 +450,7 @@ body:has(.st-page)::-webkit-scrollbar {
 
 .st-brand-terraform {
   font-family: "Plus Jakarta Sans", "Inter Tight", sans-serif;
-  font-size: 17.5px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1;
@@ -435,10 +458,165 @@ body:has(.st-page)::-webkit-scrollbar {
 
 .st-brand-react {
   font-family: "Inter", "Inter Tight", sans-serif;
-  font-size: 18px;
+  font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1;
+}
+
+/* Deploy strip */
+.st-deploy-strip {
+  padding: 0 clamp(20px, 4.4vw, 68px);
+  margin-top: clamp(28px, 3.6vw, 52px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  max-width: 1400px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.st-deploy-form {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  max-width: 620px;
+  min-width: 0;
+}
+
+.st-deploy-row {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.st-deploy-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  border-bottom: 1px solid var(--st-ink);
+  padding-bottom: 18px;
+  transition: border-color 0.25s var(--st-ease);
+}
+
+.st-deploy-field:focus-within {
+  border-color: var(--st-blue);
+}
+
+.st-deploy-prefix {
+  font-family: var(--st-sans);
+  font-size: 17.5px;
+  line-height: 1.2;
+  color: var(--st-muted);
+  flex-shrink: 0;
+  transform: translateY(6px);
+  transition: transform 0.32s var(--st-ease), color 0.32s var(--st-ease);
+}
+
+.st-deploy-field:focus-within .st-deploy-prefix,
+.st-deploy-field.has-value .st-deploy-prefix {
+  transform: translateY(-3px);
+  color: var(--st-ink);
+}
+
+.st-deploy-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: var(--st-sans);
+  font-size: 17.5px;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--st-ink);
+  outline: none;
+  transform: translateY(6px);
+  transition: transform 0.32s var(--st-ease);
+}
+
+.st-deploy-field:focus-within .st-deploy-input,
+.st-deploy-field.has-value .st-deploy-input {
+  transform: translateY(-3px);
+}
+
+.st-deploy-input::placeholder {
+  color: var(--st-muted);
+  opacity: 0.6;
+}
+
+.st-deploy-submit {
+  flex-shrink: 0;
+  height: 52px;
+  padding: 0 32px;
+  background: var(--st-ink);
+  color: #ffffff;
+  font-family: var(--st-sans);
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+  transition: background-color 0.25s var(--st-ease), color 0.25s var(--st-ease);
+}
+
+.st-deploy-submit:hover {
+  background: #ffffff;
+  color: var(--st-ink);
+  box-shadow: inset 0 0 0 1px var(--st-ink);
+}
+
+.st-deploy-submit:focus-visible {
+  outline: 2px solid var(--st-blue);
+  outline-offset: 2px;
+}
+
+.st-deploy-error {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--st-ink);
+  border-left: 2px solid var(--st-blue);
+  padding-left: 10px;
+  text-align: left;
+  align-self: flex-start;
+}
+
+.st-deploy-result {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+  max-width: 620px;
+}
+
+.st-deploy-result-link {
+  align-self: center;
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--st-ink);
+  text-decoration: none;
+  border-bottom: 1px solid var(--st-ink);
+  padding-bottom: 2px;
+  transition: color 0.25s var(--st-ease), border-color 0.25s var(--st-ease);
+}
+
+.st-deploy-result-link:hover {
+  color: var(--st-blue);
+  border-color: var(--st-blue);
 }
 
 /* Features Section (Scroll-Pinned Sticky Track) */
@@ -781,7 +959,7 @@ body:has(.st-page)::-webkit-scrollbar {
   }
 
   .st-logo-cell {
-    width: 170px;
+    width: 148px;
   }
 
   .st-features-track {
@@ -808,11 +986,31 @@ body:has(.st-page)::-webkit-scrollbar {
     flex-direction: column;
     align-items: flex-start;
   }
+
+  .st-intro {
+    min-height: auto;
+    padding-top: 48px;
+  }
+
+  .st-intro-sticky {
+    position: static;
+    min-height: auto;
+    gap: 32px;
+    padding-bottom: 24px;
+  }
 }
 
 @media (max-width: 480px) {
   .st-feature-items {
     grid-template-columns: 1fr;
+  }
+
+  .st-deploy-row {
+    flex-direction: column;
+  }
+
+  .st-deploy-submit {
+    width: 100%;
   }
 
   .st-footer {
@@ -845,5 +1043,20 @@ body:has(.st-page)::-webkit-scrollbar {
     position: static;
     min-height: auto;
     display: block;
+  }
+
+  .st-intro {
+    min-height: auto;
+  }
+
+  .st-intro-sticky {
+    position: static;
+    min-height: auto;
+  }
+
+  .st-deploy-prefix,
+  .st-deploy-input {
+    transform: none;
+    transition: none;
   }
 }

@@ -97,6 +97,41 @@ const FEATURE_TABS: readonly FeatureTab[] = [
   },
 ];
 
+interface ParsedRepo {
+  owner: string;
+  repo: string;
+}
+
+/**
+ * Parses the same repository shapes the backend accepts in `parse_github_owner_repo`:
+ * `https://github.com/owner/repo`, `git@github.com:owner/repo`, or bare `owner/repo`.
+ */
+function parseRepoInput(raw: string): ParsedRepo | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let candidate = trimmed.replace(/\/+$/, '').replace(/\.git$/i, '');
+  const prefixes = ['https://github.com/', 'http://github.com/', 'git@github.com:'];
+  const matched = prefixes.find((prefix) => candidate.toLowerCase().startsWith(prefix));
+
+  if (matched) {
+    candidate = candidate.slice(matched.length);
+  } else if (candidate.includes('://') || candidate.includes(':')) {
+    return null;
+  }
+
+  const segments = candidate.split('/').filter(Boolean);
+  if (segments.length !== 2) return null;
+
+  const [owner, repo] = segments;
+  const isValidSegment = (value: string) =>
+    value !== '.' && value !== '..' && /^[A-Za-z0-9._-]+$/.test(value);
+
+  if (!isValidSegment(owner) || !isValidSegment(repo)) return null;
+
+  return { owner, repo };
+}
+
 export function HomePage() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -111,6 +146,10 @@ export function HomePage() {
   const [nightRevealed, setNightRevealed] = useState(false);
 
   const [visualTilt, setVisualTilt] = useState({ x: 0, y: 0 });
+
+  const [repoValue, setRepoValue] = useState('');
+  const [repoSubmitted, setRepoSubmitted] = useState<ParsedRepo | null>(null);
+  const [repoError, setRepoError] = useState<string | null>(null);
 
   const introRef = useRef<HTMLDivElement | null>(null);
   const featuresTrackRef = useRef<HTMLElement | null>(null);
@@ -259,6 +298,18 @@ export function HomePage() {
     }
   };
 
+  const handleRepoSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const parsed = parseRepoInput(repoValue);
+    if (!parsed) {
+      setRepoSubmitted(null);
+      setRepoError('Enter a GitHub repository, like github.com/owner/repo.');
+      return;
+    }
+    setRepoError(null);
+    setRepoSubmitted(parsed);
+  };
+
   const handleVisualMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -360,41 +411,93 @@ export function HomePage() {
 
         {/* Intro & Logo Strip */}
         <section className="st-intro">
-          <div
-            ref={introRef}
-            className={introRevealed ? 'is-revealed' : ''}
-          >
-            <div className="st-intro-row">
-              <span className="st-fade-line st-fade-line--left" aria-hidden="true" />
-              <div className="st-badge">
-                <span className="st-badge-text">Powered by Rust, AWS and the love of building</span>
+          <div className="st-intro-sticky">
+            <div
+              ref={introRef}
+              className={introRevealed ? 'is-revealed' : ''}
+            >
+              <div className="st-intro-row">
+                <span className="st-fade-line st-fade-line--left" aria-hidden="true" />
+                <div className="st-badge">
+                  <span className="st-badge-text">Powered by Rust, AWS and the love of building</span>
+                </div>
+                <span className="st-fade-line st-fade-line--right" aria-hidden="true" />
               </div>
-              <span className="st-fade-line st-fade-line--right" aria-hidden="true" />
+
+              <h1 className="st-serif-display st-intro-headline">
+                <span className="st-line-mask">
+                  <span className="st-line-inner">Deploy From GitHub</span>
+                </span>
+                <span className="st-line-mask">
+                  <span className="st-line-inner">to AWS in Seconds</span>
+                </span>
+              </h1>
             </div>
 
-            <h1 className="st-serif-display st-intro-headline">
-              <span className="st-line-mask">
-                <span className="st-line-inner">Deploy From GitHub</span>
-              </span>
-              <span className="st-line-mask">
-                <span className="st-line-inner">to AWS in Seconds</span>
-              </span>
-            </h1>
-          </div>
+            <div className="st-deploy-strip">
+              <form className="st-deploy-form" onSubmit={handleRepoSubmit} noValidate>
+                <label className="sr-only" htmlFor="st-repo-input">
+                  GitHub repository to deploy
+                </label>
 
-          <div className="st-marquee" aria-label="Core infrastructure stack">
-            <div className="st-marquee-track">
-              {[0, 1, 2].map((copyIdx) =>
-                STACK_LOGOS.map((logo) => (
-                  <div
-                    key={`${copyIdx}-${logo.id}`}
-                    className="st-logo-cell"
-                    aria-hidden={copyIdx > 0 ? true : undefined}
-                  >
-                    <StackLogoLockup logo={logo} />
+                <div className="st-deploy-row">
+                  <div className={repoValue ? 'st-deploy-field has-value' : 'st-deploy-field'}>
+                    <span className="st-deploy-prefix" aria-hidden="true">
+                      github.com/
+                    </span>
+                    <input
+                      id="st-repo-input"
+                      className="st-deploy-input"
+                      type="text"
+                      name="repo"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="owner/repo"
+                      value={repoValue}
+                      aria-invalid={repoError ? true : undefined}
+                      aria-describedby={repoError ? 'st-repo-error' : undefined}
+                      onChange={(e) => {
+                        setRepoValue(e.target.value);
+                        if (repoError) setRepoError(null);
+                      }}
+                    />
                   </div>
-                )),
-              )}
+
+                  <button type="submit" className="st-deploy-submit">
+                    Deploy Now
+                  </button>
+                </div>
+
+                {repoError ? (
+                  <p className="st-deploy-error" id="st-repo-error" role="alert">
+                    {repoError}
+                  </p>
+                ) : null}
+              </form>
+
+              <div className="st-deploy-result" aria-live="polite">
+                {repoSubmitted ? (
+                  <Link to={primaryHref} className="st-deploy-result-link">
+                    {isAuthenticated ? 'Open dashboard' : 'Sign in to deploy'} →
+                  </Link>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="st-marquee" aria-label="Core infrastructure stack">
+              <div className="st-marquee-track">
+                {[0, 1, 2].map((copyIdx) =>
+                  STACK_LOGOS.map((logo) => (
+                    <div
+                      key={`${copyIdx}-${logo.id}`}
+                      className="st-logo-cell"
+                      aria-hidden={copyIdx > 0 ? true : undefined}
+                    >
+                      <StackLogoLockup logo={logo} />
+                    </div>
+                  )),
+                )}
+              </div>
             </div>
           </div>
         </section>
