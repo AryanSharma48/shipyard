@@ -24,6 +24,7 @@ pub struct OAuthCallbackQuery {
 struct GitHubTokenResponse {
     access_token: Option<String>,
     error: Option<String>,
+    error_description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,12 +181,15 @@ pub async fn github_oauth_callback(
         .await
         .map_err(|e| ApiError::Internal(format!("Invalid GitHub token response: {e}")))?;
 
-    let access_token = token_resp.access_token.ok_or_else(|| {
-        ApiError::Unauthorized(format!(
-            "GitHub OAuth exchange error: {}",
-            token_resp.error.unwrap_or_else(|| "unknown".to_string())
-        ))
-    })?;
+    let access_token = token_resp
+        .access_token
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            let err = token_resp.error.unwrap_or_else(|| "unknown".to_string());
+            let desc = token_resp.error_description.unwrap_or_default();
+            eprintln!("GitHub OAuth token exchange failed: error={err} description={desc}");
+            ApiError::Unauthorized(format!("GitHub OAuth exchange error: {err}"))
+        })?;
 
     let profile_url = format!("{}/user", state.github_api_base);
     let profile_resp = client
@@ -193,14 +197,21 @@ pub async fn github_oauth_callback(
         .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
         .header(header::USER_AGENT, "shipyard-cloud")
         .header(header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to fetch GitHub profile: {e}")))?;
 
     if !profile_resp.status().is_success() {
-        return Err(ApiError::Unauthorized(
-            "Failed to verify GitHub profile".to_string(),
-        ));
+        let status = profile_resp.status();
+        let body = profile_resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        eprintln!(
+            "GitHub profile verification failed: status={status} url={profile_url} body={snippet}"
+        );
+        return Err(ApiError::Unauthorized(format!(
+            "Failed to verify GitHub profile (GitHub returned {status})"
+        )));
     }
 
     let profile: GitHubProfile = profile_resp
