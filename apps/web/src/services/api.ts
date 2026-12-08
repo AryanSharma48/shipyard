@@ -135,6 +135,8 @@ const isDemo = () => useAuthStore.getState().isDemoMode;
 
 export const api = {
   oauthGithubUrl: () => `${API_BASE_URL}/oauth/github`,
+  exchangeOAuthCode: async (code: string) =>
+    (await apiClient.post<{ token: string; user: GithubUser }>('/auth/exchange', { code })).data,
   health: async () => (isDemo() ? demoApi.health() : (await apiClient.get<HealthResponse>('/health')).data),
   me: async () => (await apiClient.get<GithubUser>('/auth/me')).data,
   logout: async () => {

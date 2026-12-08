@@ -6,6 +6,21 @@ import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { api } from '@/services/api';
 
+const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
+
+function resolvePostLoginTarget(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const repoUrl = params.get('repo_url')?.trim();
+  if (repoUrl) {
+    return `/projects/new?repo_url=${encodeURIComponent(repoUrl)}`;
+  }
+  const redirect = params.get('redirect')?.trim();
+  if (redirect && redirect.startsWith('/') && !redirect.startsWith('//')) {
+    return redirect;
+  }
+  return null;
+}
+
 const ERROR_MESSAGES: Record<string, string> = {
   forbidden: 'Your GitHub account is not authorized for this Shipyard instance.',
   access_denied: 'GitHub authorization was cancelled.',
@@ -17,8 +32,15 @@ export function LoginPage() {
   const enterDemoMode = useAuthStore((s) => s.enterDemoMode);
 
   useEffect(() => {
+    const target = resolvePostLoginTarget();
+    if (target) {
+      sessionStorage.setItem(POST_LOGIN_REDIRECT_KEY, target);
+    }
+
     if (isAuthenticated) {
-      navigate({ to: '/dashboard', replace: true });
+      const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+      if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+      navigate({ to: saved || '/dashboard', replace: true });
       return;
     }
 
@@ -31,13 +53,19 @@ export function LoginPage() {
   }, [isAuthenticated, navigate]);
 
   const handleGitHubLogin = () => {
+    const target = resolvePostLoginTarget();
+    if (target) {
+      sessionStorage.setItem(POST_LOGIN_REDIRECT_KEY, target);
+    }
     window.location.assign(api.oauthGithubUrl());
   };
 
   const handleDemoPass = () => {
     enterDemoMode();
     toast.success('Entered Demo Mode with sample projects & deployments.');
-    navigate({ to: '/dashboard' });
+    const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+    if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+    navigate({ to: saved || '/dashboard' });
   };
 
   return (

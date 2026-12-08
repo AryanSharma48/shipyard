@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::auth::{AuthUser, constant_time_eq, sign_jwt, verify_jwt};
+use crate::auth::{AuthUser, constant_time_eq, sign_jwt, verify_jwt_claims};
 use crate::error::ApiError;
 use axum::{
     Json,
@@ -7,11 +7,11 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const OAUTH_STATE_COOKIE: &str = "shipyard_oauth_state";
-const JWT_TTL_SECS: i64 = 60 * 60 * 24 * 7; // 7 days
+const JWT_TTL_SECS: i64 = 60 * 60 * 24; // 24 hours
 
 #[derive(Debug, Deserialize)]
 pub struct OAuthCallbackQuery {
@@ -34,6 +34,24 @@ struct GitHubProfile {
     email: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitHubEmail {
+    email: String,
+    primary: bool,
+    verified: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExchangeCodeRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExchangeCodeResponse {
+    pub token: String,
+    pub user: AuthUser,
+}
+
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie_header.split(';') {
@@ -47,8 +65,19 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn clear_state_cookie_header() -> HeaderValue {
-    HeaderValue::from_static("shipyard_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+fn state_cookie_attrs(frontend_base_url: &str) -> &'static str {
+    if frontend_base_url.starts_with("https://") {
+        "HttpOnly; Secure; SameSite=Lax; Path=/oauth/github"
+    } else {
+        "HttpOnly; SameSite=Lax; Path=/oauth/github"
+    }
+}
+
+fn clear_state_cookie_header(frontend_base_url: &str) -> HeaderValue {
+    let attrs = state_cookie_attrs(frontend_base_url);
+    HeaderValue::from_str(&format!("{OAUTH_STATE_COOKIE}=; {attrs}; Max-Age=0")).unwrap_or_else(
+        |_| HeaderValue::from_static("shipyard_oauth_state=; HttpOnly; SameSite=Lax; Path=/oauth/github; Max-Age=0"),
+    )
 }
 
 /// GET /oauth/github — Generate CSRF state cookie and redirect to GitHub OAuth authorize URL.
@@ -72,8 +101,8 @@ pub async fn github_oauth_redirect(State(state): State<AppState>) -> Result<Resp
         state.oauth.github_oauth_base, client_id, nonce
     );
 
-    let cookie =
-        format!("{OAUTH_STATE_COOKIE}={nonce}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600");
+    let attrs = state_cookie_attrs(&state.oauth.frontend_base_url);
+    let cookie = format!("{OAUTH_STATE_COOKIE}={nonce}; {attrs}; Max-Age=600");
     let mut response = Redirect::temporary(&authorize_url).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, val);
@@ -93,8 +122,10 @@ pub async fn github_oauth_callback(
     if let Some(err) = query.error {
         let mut resp =
             Redirect::temporary(&format!("{frontend}/login?error={err}")).into_response();
-        resp.headers_mut()
-            .insert(header::SET_COOKIE, clear_state_cookie_header());
+        resp.headers_mut().insert(
+            header::SET_COOKIE,
+            clear_state_cookie_header(&state.oauth.frontend_base_url),
+        );
         return Ok(resp);
     }
 
@@ -179,24 +210,67 @@ pub async fn github_oauth_callback(
     {
         let mut resp =
             Redirect::temporary(&format!("{frontend}/login?error=forbidden")).into_response();
-        resp.headers_mut()
-            .insert(header::SET_COOKIE, clear_state_cookie_header());
+        resp.headers_mut().insert(
+            header::SET_COOKIE,
+            clear_state_cookie_header(&state.oauth.frontend_base_url),
+        );
         return Ok(resp);
+    }
+
+    let mut email = profile.email;
+    if email.is_none() {
+        let emails_url = format!("{}/user/emails", state.github_api_base);
+        if let Ok(emails_resp) = client
+            .get(&emails_url)
+            .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+            .header(header::USER_AGENT, "shipyard-cloud")
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            && emails_resp.status().is_success()
+            && let Ok(emails) = emails_resp.json::<Vec<GitHubEmail>>().await
+        {
+            email = emails
+                .into_iter()
+                .find(|e| e.primary && e.verified)
+                .map(|e| e.email);
+        }
     }
 
     let user = AuthUser {
         github_id: profile.id,
         username: profile.login,
         avatar_url: profile.avatar_url,
-        email: profile.email,
+        email,
     };
 
     let jwt = sign_jwt(&user, jwt_secret, JWT_TTL_SECS)?;
-    let redirect_target = format!("{frontend}/auth/callback#token={jwt}");
+    let exchange_code = state.auth_sessions.issue_exchange_code(jwt, user);
+    let redirect_target = format!("{frontend}/auth/callback?code={exchange_code}");
     let mut resp = Redirect::temporary(&redirect_target).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, clear_state_cookie_header());
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        clear_state_cookie_header(&state.oauth.frontend_base_url),
+    );
     Ok(resp)
+}
+
+/// POST /auth/exchange — Exchange a single-use OAuth callback code for a JWT and user profile.
+pub async fn exchange_oauth_code(
+    State(state): State<AppState>,
+    Json(req): Json<ExchangeCodeRequest>,
+) -> Result<Json<ExchangeCodeResponse>, ApiError> {
+    let code = req.code.trim();
+    if code.is_empty() {
+        return Err(ApiError::BadRequest("Missing exchange code".to_string()));
+    }
+
+    let (token, user) = state
+        .auth_sessions
+        .consume_exchange_code(code)
+        .ok_or_else(|| ApiError::Unauthorized("Invalid or expired OAuth exchange code".to_string()))?;
+
+    Ok(Json(ExchangeCodeResponse { token, user }))
 }
 
 /// GET /auth/me — Return authenticated operator context.
@@ -211,9 +285,10 @@ pub async fn me(
 
     if let Some(token) = provided {
         if let Some(secret) = state.oauth.jwt_secret.as_deref()
-            && let Ok(user) = verify_jwt(token, secret)
+            && let Ok(verified) = verify_jwt_claims(token, secret)
+            && !state.auth_sessions.is_revoked(&verified.jti)
         {
-            return Ok(Json(user));
+            return Ok(Json(verified.user));
         }
 
         if let Some(api_key) = state.api_key.as_deref()
@@ -244,7 +319,18 @@ pub async fn me(
     ))
 }
 
-/// POST /auth/logout — Stateless JWT logout acknowledgement.
-pub async fn logout() -> StatusCode {
+/// POST /auth/logout — Revoke the caller's JWT jti until its expiration.
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
+    if let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        && let Some(secret) = state.oauth.jwt_secret.as_deref()
+        && let Ok(verified) = verify_jwt_claims(token, secret)
+    {
+        state
+            .auth_sessions
+            .revoke_jti(verified.jti, verified.exp);
+    }
     StatusCode::NO_CONTENT
 }

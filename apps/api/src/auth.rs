@@ -11,6 +11,10 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -69,9 +73,22 @@ pub struct AuthUser {
     pub email: Option<String>,
 }
 
+const JWT_ISSUER: &str = "shipyard-cloud";
+const JWT_AUDIENCE: &str = "shipyard-api";
+const OAUTH_EXCHANGE_TTL_SECS: i64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JwtHeader {
+    alg: String,
+    typ: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct JwtClaims {
     sub: String,
+    iss: String,
+    aud: String,
+    jti: String,
     github_id: i64,
     username: String,
     avatar_url: Option<String>,
@@ -80,14 +97,64 @@ struct JwtClaims {
     exp: i64,
 }
 
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+#[derive(Debug, Clone)]
+pub struct VerifiedJwt {
+    pub user: AuthUser,
+    pub jti: String,
+    pub exp: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct AuthSessionStore {
+    exchange_codes: Mutex<HashMap<String, (String, AuthUser, i64)>>,
+    revoked_jtis: Mutex<HashMap<String, i64>>,
+}
+
+impl AuthSessionStore {
+    pub fn new() -> Self {
+        Self::default()
     }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
+
+    pub fn issue_exchange_code(&self, token: String, user: AuthUser) -> String {
+        let code = Uuid::new_v4().to_string();
+        let expires_at = Utc::now().timestamp() + OAUTH_EXCHANGE_TTL_SECS;
+        if let Ok(mut map) = self.exchange_codes.lock() {
+            let now = Utc::now().timestamp();
+            map.retain(|_, (_, _, exp)| *exp > now);
+            map.insert(code.clone(), (token, user, expires_at));
+        }
+        code
+    }
+
+    pub fn consume_exchange_code(&self, code: &str) -> Option<(String, AuthUser)> {
+        let mut map = self.exchange_codes.lock().ok()?;
+        let now = Utc::now().timestamp();
+        map.retain(|_, (_, _, exp)| *exp > now);
+        map.remove(code).map(|(token, user, _)| (token, user))
+    }
+
+    pub fn revoke_jti(&self, jti: String, exp: i64) {
+        if let Ok(mut map) = self.revoked_jtis.lock() {
+            let now = Utc::now().timestamp();
+            map.retain(|_, entry_exp| *entry_exp > now);
+            if exp > now {
+                map.insert(jti, exp);
+            }
+        }
+    }
+
+    pub fn is_revoked(&self, jti: &str) -> bool {
+        let Ok(mut map) = self.revoked_jtis.lock() else {
+            return false;
+        };
+        let now = Utc::now().timestamp();
+        map.retain(|_, entry_exp| *entry_exp > now);
+        map.contains_key(jti)
+    }
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.ct_eq(b).into()
 }
 
 pub fn sign_jwt(user: &AuthUser, secret: &str, ttl_secs: i64) -> Result<String, ApiError> {
@@ -95,6 +162,9 @@ pub fn sign_jwt(user: &AuthUser, secret: &str, ttl_secs: i64) -> Result<String, 
     let now = Utc::now().timestamp();
     let claims = JwtClaims {
         sub: user.github_id.to_string(),
+        iss: JWT_ISSUER.to_string(),
+        aud: JWT_AUDIENCE.to_string(),
+        jti: Uuid::new_v4().to_string(),
         github_id: user.github_id,
         username: user.username.clone(),
         avatar_url: user.avatar_url.clone(),
@@ -116,13 +186,24 @@ pub fn sign_jwt(user: &AuthUser, secret: &str, ttl_secs: i64) -> Result<String, 
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
-pub fn verify_jwt(token: &str, secret: &str) -> Result<AuthUser, ApiError> {
+pub fn verify_jwt_claims(token: &str, secret: &str) -> Result<VerifiedJwt, ApiError> {
     let mut parts = token.split('.');
     let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return Err(ApiError::Unauthorized("Malformed JWT".to_string()));
     };
+
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .map_err(|_| ApiError::Unauthorized("Invalid JWT header encoding".to_string()))?;
+    let header: JwtHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| ApiError::Unauthorized("Invalid JWT header".to_string()))?;
+    if header.alg != "HS256" || header.typ != "JWT" {
+        return Err(ApiError::Unauthorized(
+            "Unsupported JWT algorithm or type".to_string(),
+        ));
+    }
 
     let signing_input = format!("{header_b64}.{payload_b64}");
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
@@ -140,16 +221,30 @@ pub fn verify_jwt(token: &str, secret: &str) -> Result<AuthUser, ApiError> {
     let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|_| ApiError::Unauthorized("Invalid JWT claims".to_string()))?;
 
+    if claims.iss != JWT_ISSUER || claims.aud != JWT_AUDIENCE {
+        return Err(ApiError::Unauthorized(
+            "Invalid JWT issuer or audience".to_string(),
+        ));
+    }
+
     if Utc::now().timestamp() >= claims.exp {
         return Err(ApiError::Unauthorized("JWT expired".to_string()));
     }
 
-    Ok(AuthUser {
-        github_id: claims.github_id,
-        username: claims.username,
-        avatar_url: claims.avatar_url,
-        email: claims.email,
+    Ok(VerifiedJwt {
+        user: AuthUser {
+            github_id: claims.github_id,
+            username: claims.username,
+            avatar_url: claims.avatar_url,
+            email: claims.email,
+        },
+        jti: claims.jti,
+        exp: claims.exp,
     })
+}
+
+pub fn verify_jwt(token: &str, secret: &str) -> Result<AuthUser, ApiError> {
+    verify_jwt_claims(token, secret).map(|verified| verified.user)
 }
 
 pub async fn require_api_key(
@@ -184,9 +279,10 @@ pub async fn require_api_key(
     }
 
     if let Some(secret) = jwt_secret
-        && let Ok(user) = verify_jwt(token, secret)
+        && let Ok(verified) = verify_jwt_claims(token, secret)
+        && !state.auth_sessions.is_revoked(&verified.jti)
     {
-        req.extensions_mut().insert(user);
+        req.extensions_mut().insert(verified.user);
         return Ok(next.run(req).await);
     }
 

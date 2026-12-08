@@ -5,38 +5,40 @@ import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { api } from '@/services/api';
 
+const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
+
 export function AuthCallbackPage() {
   const navigate = useNavigate();
-  const { setToken, setCredentials, clearCredentials } = useAuthStore();
+  const { setCredentials, clearCredentials } = useAuthStore();
 
   useEffect(() => {
-    const hash = window.location.hash.replace(/^#/, '');
-    const params = new URLSearchParams(hash);
-    const token = params.get('token');
+    const searchParams = new URLSearchParams(window.location.search);
+    const code = searchParams.get('code');
 
-    // Clear token from browser URL immediately
+    // Clear code from browser URL immediately
     window.history.replaceState(null, '', '/auth/callback');
 
-    if (!token) {
-      toast.error('Missing authentication token from OAuth callback.');
+    if (!code) {
+      toast.error('Missing authorization code from OAuth callback.');
       navigate({ to: '/login', replace: true });
       return;
     }
 
-    setToken(token);
-
     api
-      .me()
-      .then((user) => {
+      .exchangeOAuthCode(code)
+      .then(({ token, user }) => {
         setCredentials(token, user);
-        navigate({ to: '/dashboard', replace: true });
+        const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+        if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+        const target = saved && saved.startsWith('/') && !saved.startsWith('//') ? saved : '/dashboard';
+        navigate({ to: target, replace: true });
       })
       .catch(() => {
         clearCredentials();
-        toast.error('Could not verify your session. Please sign in again.');
+        toast.error('Could not complete GitHub sign-in. Please try again.');
         navigate({ to: '/login', replace: true });
       });
-  }, [clearCredentials, navigate, setCredentials, setToken]);
+  }, [clearCredentials, navigate, setCredentials]);
 
   return (
     <div className="min-h-screen bg-canvas flex flex-col items-center justify-center gap-4">

@@ -10,7 +10,7 @@ pub mod routes;
 pub mod store;
 
 use adapter::RuntimeAdapter;
-use auth::OAuthConfig;
+use auth::{AuthSessionStore, OAuthConfig};
 use aws::{AwsCredentials, non_empty_env};
 use axum::{
     Router,
@@ -33,6 +33,7 @@ pub struct AppState {
     pub github_api_base: String,
     pub github_token: Option<String>,
     pub oauth: OAuthConfig,
+    pub auth_sessions: Arc<AuthSessionStore>,
     pub ecs_log_group_name: String,
     pub cloudwatch_logs_endpoint: Option<String>,
     pub aws_credentials: Option<AwsCredentials>,
@@ -54,6 +55,7 @@ impl AppState {
             github_api_base: "https://api.github.com".to_string(),
             github_token: None,
             oauth: OAuthConfig::default(),
+            auth_sessions: Arc::new(AuthSessionStore::new()),
             ecs_log_group_name: non_empty_env("ECS_LOG_GROUP_NAME")
                 .unwrap_or_else(|| "/ecs/shipyard-apps".to_string()),
             cloudwatch_logs_endpoint: None,
@@ -248,6 +250,7 @@ pub fn create_app(state: AppState) -> Router {
             get(routes::auth::github_oauth_callback),
         )
         .route("/auth/me", get(routes::auth::me))
+        .route("/auth/exchange", post(routes::auth::exchange_oauth_code))
         .route("/auth/logout", post(routes::auth::logout))
         .route(
             "/webhooks/github",

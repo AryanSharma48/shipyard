@@ -51,6 +51,7 @@ async fn oauth_redirect_sets_state_cookie_and_redirects_to_github() {
         .unwrap();
     assert!(cookie.contains("shipyard_oauth_state="));
     assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("Path=/oauth/github"));
 }
 
 #[tokio::test]
@@ -145,4 +146,122 @@ async fn dual_auth_accepts_both_valid_jwt_and_api_key_and_rejects_invalid() {
             .unwrap(),
         "http://localhost:5173"
     );
+}
+
+#[tokio::test]
+async fn oauth_exchange_code_is_single_use() {
+    let state = oauth_state();
+    let user = AuthUser {
+        github_id: 42,
+        username: "octocat".to_string(),
+        avatar_url: None,
+        email: Some("octocat@github.com".to_string()),
+    };
+    let jwt = sign_jwt(&user, "super-secret-jwt-key", 3600).unwrap();
+    let code = state.auth_sessions.issue_exchange_code(jwt.clone(), user.clone());
+    let app = create_app(state);
+
+    // First exchange succeeds
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["token"], jwt);
+    assert_eq!(parsed["user"]["username"], "octocat");
+
+    // Reusing the same code fails
+    let replay = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn logout_revokes_jwt_jti() {
+    let state = oauth_state();
+    let user = AuthUser {
+        github_id: 42,
+        username: "octocat".to_string(),
+        avatar_url: None,
+        email: None,
+    };
+    let jwt = sign_jwt(&user, "super-secret-jwt-key", 3600).unwrap();
+    let app = create_app(state);
+
+    let logout_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/logout")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::NO_CONTENT);
+
+    let me_after_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    let projects_after_logout = app
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(projects_after_logout.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn verify_jwt_rejects_non_hs256_header() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let payload_b64 = URL_SAFE_NO_PAD.encode(
+        r#"{"sub":"42","iss":"shipyard-cloud","aud":"shipyard-api","jti":"j1","github_id":42,"username":"octocat","avatar_url":null,"email":null,"iat":1,"exp":9999999999}"#,
+    );
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"super-secret-jwt-key").unwrap();
+    mac.update(signing_input.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    let forged = format!("{signing_input}.{sig_b64}");
+
+    assert!(shipyard_api::auth::verify_jwt(&forged, "super-secret-jwt-key").is_err());
 }
