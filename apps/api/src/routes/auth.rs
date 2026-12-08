@@ -76,7 +76,11 @@ fn state_cookie_attrs(frontend_base_url: &str) -> &'static str {
 fn clear_state_cookie_header(frontend_base_url: &str) -> HeaderValue {
     let attrs = state_cookie_attrs(frontend_base_url);
     HeaderValue::from_str(&format!("{OAUTH_STATE_COOKIE}=; {attrs}; Max-Age=0")).unwrap_or_else(
-        |_| HeaderValue::from_static("shipyard_oauth_state=; HttpOnly; SameSite=Lax; Path=/oauth/github; Max-Age=0"),
+        |_| {
+            HeaderValue::from_static(
+                "shipyard_oauth_state=; HttpOnly; SameSite=Lax; Path=/oauth/github; Max-Age=0",
+            )
+        },
     )
 }
 
@@ -268,7 +272,9 @@ pub async fn exchange_oauth_code(
     let (token, user) = state
         .auth_sessions
         .consume_exchange_code(code)
-        .ok_or_else(|| ApiError::Unauthorized("Invalid or expired OAuth exchange code".to_string()))?;
+        .ok_or_else(|| {
+            ApiError::Unauthorized("Invalid or expired OAuth exchange code".to_string())
+        })?;
 
     Ok(Json(ExchangeCodeResponse { token, user }))
 }
@@ -328,9 +334,7 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Status
         && let Some(secret) = state.oauth.jwt_secret.as_deref()
         && let Ok(verified) = verify_jwt_claims(token, secret)
     {
-        state
-            .auth_sessions
-            .revoke_jti(verified.jti, verified.exp);
+        state.auth_sessions.revoke_jti(verified.jti, verified.exp);
     }
     StatusCode::NO_CONTENT
 }

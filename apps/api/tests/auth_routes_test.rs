@@ -158,7 +158,9 @@ async fn oauth_exchange_code_is_single_use() {
         email: Some("octocat@github.com".to_string()),
     };
     let jwt = sign_jwt(&user, "super-secret-jwt-key", 3600).unwrap();
-    let code = state.auth_sessions.issue_exchange_code(jwt.clone(), user.clone());
+    let code = state
+        .auth_sessions
+        .issue_exchange_code(jwt.clone(), user.clone());
     let app = create_app(state);
 
     // First exchange succeeds
