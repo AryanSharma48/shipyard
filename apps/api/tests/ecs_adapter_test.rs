@@ -493,6 +493,7 @@ fn build_adapter(
         security_group_id: "sg-12345".to_string(),
         log_group_name: "/ecs/shipyard-apps".to_string(),
         public_base_url: "https://shipyard-api.ddns.net".to_string(),
+        app_domain: None,
         ecs_endpoint: format!("{mock_endpoint}/"),
         ec2_endpoint: format!("{mock_endpoint}/ec2/"),
         ecr_endpoint: format!("{mock_endpoint}/ecr/"),

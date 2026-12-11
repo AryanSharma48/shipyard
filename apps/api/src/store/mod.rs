@@ -285,7 +285,11 @@ impl ProjectStore for MemoryProjectStore {
                 for deployment in deployments.values_mut() {
                     if let Some(url) = deployment.target_url.as_mut() {
                         *url = url
-                            .replace(&format!("/apps/{old_slug}/"), &format!("/apps/{new_slug}/"));
+                            .replace(&format!("/apps/{old_slug}/"), &format!("/apps/{new_slug}/"))
+                            .replace(
+                                &format!("https://{old_slug}."),
+                                &format!("https://{new_slug}."),
+                            );
                     }
                 }
             }

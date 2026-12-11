@@ -481,13 +481,15 @@ impl ProjectStore for PgProjectStore {
                 sqlx::query(
                     r#"
                     UPDATE deployments
-                    SET target_url = replace(target_url, $2, $3)
+                    SET target_url = replace(replace(target_url, $2, $3), $4, $5)
                     WHERE project_id = $1 AND target_url IS NOT NULL
                     "#,
                 )
                 .bind(id)
                 .bind(format!("/apps/{old_slug}/"))
                 .bind(format!("/apps/{next_slug}/"))
+                .bind(format!("https://{old_slug}."))
+                .bind(format!("https://{next_slug}."))
                 .execute(&self.pool)
                 .await
                 .map_err(map_sqlx_error)?;

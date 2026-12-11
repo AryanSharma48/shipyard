@@ -790,3 +790,80 @@ async fn test_duplicate_repository_is_rejected() {
         .unwrap();
     assert_eq!(second_res.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn test_reserved_project_slugs_rejected_and_subdomain_url_formatted() {
+    use shipyard_api::adapter::ecs::format_app_url;
+
+    assert_eq!(
+        format_app_url(
+            "https://api.shipyardcloud.site",
+            Some("shipyardcloud.site"),
+            "app1"
+        ),
+        "https://app1.shipyardcloud.site/"
+    );
+    assert_eq!(
+        format_app_url("http://127.0.0.1:3000", None, "app1"),
+        "http://127.0.0.1:3000/apps/app1/"
+    );
+
+    let app = create_app(AppState::in_memory());
+
+    // Reserved slug rejected on create
+    let create_reserved = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "API",
+                        "repo_url": "https://github.com/acme/api"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_reserved.status(), StatusCode::BAD_REQUEST);
+
+    // Reserved slug rejected on rename
+    let created_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "my-service",
+                        "repo_url": "https://github.com/acme/my-service"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_res.status(), StatusCode::CREATED);
+    let created = response_json(created_res.into_body()).await;
+    let id = created["id"].as_str().unwrap();
+
+    let rename_reserved = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{id}"))
+                .method("PATCH")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"www"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename_reserved.status(), StatusCode::BAD_REQUEST);
+}

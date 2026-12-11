@@ -17,8 +17,10 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 pub use config::EcsConfig;
-use naming::parse_region_from_ecr_url;
-pub use naming::{ecs_service_name, slugify_project_name};
+pub use naming::{
+    ecs_service_name, format_app_url, is_reserved_project_slug, slugify_project_name,
+};
+use naming::{normalize_app_domain, parse_region_from_ecr_url};
 
 #[derive(Debug, Clone)]
 struct ActiveRoute {
@@ -103,6 +105,7 @@ impl EcsFargateRuntimeAdapter {
         if config.public_base_url.is_empty() {
             config.public_base_url = "http://127.0.0.1:3000".to_string();
         }
+        config.app_domain = config.app_domain.as_deref().and_then(normalize_app_domain);
 
         config.ecr_endpoint = config.ecr_endpoint.trim().to_string();
         if config.ecr_endpoint.is_empty() {
@@ -164,6 +167,7 @@ impl EcsFargateRuntimeAdapter {
         if let Some(base_url) = non_empty_env("SHIPYARD_PUBLIC_BASE_URL") {
             config.public_base_url = base_url;
         }
+        config.app_domain = non_empty_env("SHIPYARD_APP_DOMAIN");
         if let Some(port_str) = non_empty_env("ECS_PORT") {
             config.port = port_str
                 .parse::<u16>()
@@ -281,9 +285,10 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                 None => deployment.project_id.to_string(),
             };
 
-            Ok(Some(format!(
-                "{}/apps/{project_slug}/",
-                adapter.config.public_base_url
+            Ok(Some(format_app_url(
+                &adapter.config.public_base_url,
+                adapter.config.app_domain.as_deref(),
+                &project_slug,
             )))
         })
     }

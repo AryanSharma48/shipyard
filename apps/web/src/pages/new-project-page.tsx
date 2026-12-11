@@ -234,7 +234,9 @@ export function NewProjectPage() {
           />
           <p className="text-xs text-muted">
             Used for the wake-on-request proxy URL:{' '}
-            <code className="font-mono text-foreground">/apps/{name.trim() || 'your-project'}/</code>
+            <code className="font-mono text-foreground">
+              {api.appUrl(name.trim() || 'your-project')}
+            </code>
           </p>
         </div>
 

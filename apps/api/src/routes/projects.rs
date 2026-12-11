@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::adapter::ecs::slugify_project_name;
+use crate::adapter::ecs::{is_reserved_project_slug, slugify_project_name};
 use crate::auth::AuthUser;
 use crate::builder::{RepoInspection, inspect_github_repo};
 use crate::error::ApiError;
@@ -61,6 +61,11 @@ pub async fn create_project(
         return Err(ApiError::BadRequest(
             "Project name must contain at least one letter or digit".to_string(),
         ));
+    }
+    if is_reserved_project_slug(&base_slug) {
+        return Err(ApiError::BadRequest(format!(
+            "Project name '{base_slug}' is reserved"
+        )));
     }
 
     let mut final_name = base_name.clone();
@@ -142,6 +147,11 @@ pub async fn update_project(
                 return Err(ApiError::BadRequest(
                     "Project name must contain at least one letter or digit".to_string(),
                 ));
+            }
+            if is_reserved_project_slug(&slug) {
+                return Err(ApiError::BadRequest(format!(
+                    "Project name '{slug}' is reserved"
+                )));
             }
             if state.store.slug_exists(&slug, Some(id)).await? {
                 return Err(ApiError::Conflict(format!(

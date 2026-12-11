@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { queryKeys } from '@/lib/queryKeys';
 import { hasValidSession, isTokenValid, useAuthStore } from '@/lib/store/auth.store';
 import { formatRelativeTime, shortSha } from '@/lib/utils';
-import { api } from '@/services/api';
+import { api, formatAppUrl } from '@/services/api';
 
 describe('auth store', () => {
   beforeEach(() => {
@@ -58,6 +58,12 @@ describe('auth store', () => {
 describe('api.appUrl', () => {
   it('slugifies project names consistently with the backend proxy', () => {
     expect(api.appUrl('My Cool API')).toMatch(/\/apps\/my-cool-api\/$/);
+  });
+
+  it('formats subdomain URLs when an app domain is configured', () => {
+    expect(formatAppUrl('My Cool API', 'shipyardcloud.site')).toBe(
+      'https://my-cool-api.shipyardcloud.site/',
+    );
   });
 });
 

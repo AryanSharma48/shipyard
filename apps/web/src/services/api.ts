@@ -132,6 +132,32 @@ const PUBLIC_BASE_URL = (
   import.meta.env.VITE_SHIPYARD_PUBLIC_BASE_URL ?? API_BASE_URL
 ).replace(/\/$/, '');
 
+const APP_DOMAIN = (import.meta.env.VITE_SHIPYARD_APP_DOMAIN ?? '')
+  .trim()
+  .replace(/^https?:\/\//i, '')
+  .replace(/^\.+/, '')
+  .replace(/\/+$/, '')
+  .toLowerCase();
+
+export function formatAppUrl(projectRef: string, appDomain = APP_DOMAIN): string {
+  const slug =
+    projectRef
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || projectRef;
+  const domain = appDomain
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^\.+/, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  if (domain) {
+    return `https://${slug}.${domain}/`;
+  }
+  return `${PUBLIC_BASE_URL}/apps/${slug}/`;
+}
+
 export const api = {
   oauthGithubUrl: () => `${API_BASE_URL}/oauth/github`,
   exchangeOAuthCode: async (code: string) =>
@@ -198,13 +224,5 @@ export const api = {
     });
   },
 
-  appUrl: (projectRef: string) => {
-    const slug =
-      projectRef
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '') || projectRef;
-    return `${PUBLIC_BASE_URL}/apps/${slug}/`;
-  },
+  appUrl: (projectRef: string) => formatAppUrl(projectRef),
 };
