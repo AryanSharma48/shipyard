@@ -116,6 +116,53 @@ async fn trigger_project_build_accepts_explicit_commit_sha() {
 }
 
 #[tokio::test]
+async fn list_builds_respects_limit() {
+    let app = create_app(AppState::in_memory());
+    let project = create_test_project(&app).await;
+
+    for sha in ["1111111111", "2222222222", "3333333333"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/projects/{}/builds", project.id))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "commit_sha": sha }).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    let limited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/projects/{}/builds?limit=2", project.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::OK);
+    let body = limited.into_body().collect().await.unwrap().to_bytes();
+    let builds: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(builds.as_array().unwrap().len(), 2);
+
+    let all = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/projects/{}/builds", project.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = all.into_body().collect().await.unwrap().to_bytes();
+    let builds: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(builds.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn project_logs_returns_unconfigured_gracefully_without_aws_creds() {
     let state = AppState::in_memory().with_cloudwatch_logs(
         "/ecs/shipyard-apps",

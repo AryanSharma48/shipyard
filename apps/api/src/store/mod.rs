@@ -20,9 +20,23 @@ pub use postgres::PgProjectStore;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type EnvVarScopeMap = HashMap<(Uuid, String), BTreeMap<String, ProjectEnvVar>>;
 
+/// Canonical `owner/repo` key: strips scheme/host, `git@`, `.git`, and trailing slashes.
+pub fn normalize_repo_full_name(raw: &str) -> String {
+    let mut s = raw.trim().trim_end_matches('/');
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest.split_once('/').map(|(_, path)| path).unwrap_or("");
+    } else if let Some(path) = s.strip_prefix("git@").and_then(|r| r.split_once(':')) {
+        s = path.1;
+    }
+    let s = s.trim_end_matches('/');
+    let s = s.strip_suffix(".git").unwrap_or(s);
+    s.to_ascii_lowercase()
+}
+
 pub trait ProjectStore: Send + Sync {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>>;
     fn get_project(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Project>, ApiError>>;
+    fn get_project_by_slug(&self, slug: &str) -> BoxFuture<'_, Result<Option<Project>, ApiError>>;
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Project>, ApiError>>;
     fn list_projects_by_owner(
         &self,
@@ -55,7 +69,13 @@ pub trait ProjectStore: Send + Sync {
     fn list_deployments_by_project(
         &self,
         project_id: Uuid,
+        limit: i64,
     ) -> BoxFuture<'_, Result<Vec<Deployment>, ApiError>>;
+    fn find_healthy_deployment(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+    ) -> BoxFuture<'_, Result<Option<Deployment>, ApiError>>;
     fn update_deployment_status(
         &self,
         id: Uuid,
@@ -73,7 +93,13 @@ pub trait ProjectStore: Send + Sync {
     fn list_builds_by_project(
         &self,
         project_id: Uuid,
+        limit: i64,
     ) -> BoxFuture<'_, Result<Vec<Build>, ApiError>>;
+    fn find_build_for_commit(
+        &self,
+        project_id: Uuid,
+        commit_sha: &str,
+    ) -> BoxFuture<'_, Result<Option<Build>, ApiError>>;
     fn update_build_status(
         &self,
         id: Uuid,
@@ -88,8 +114,9 @@ pub trait ProjectStore: Send + Sync {
     ) -> BoxFuture<'_, Result<BuildLog, ApiError>>;
     fn get_build_logs(&self, build_id: Uuid) -> BoxFuture<'_, Result<Option<BuildLog>, ApiError>>;
 
-    fn is_delivery_processed(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>>;
-    fn record_delivery(&self, delivery_id: String) -> BoxFuture<'_, Result<(), ApiError>>;
+    /// Atomically claim a webhook delivery. Returns `false` when it was already claimed.
+    fn claim_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>>;
+    fn release_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<(), ApiError>>;
 
     fn upsert_env_vars(
         &self,
@@ -131,21 +158,16 @@ impl MemoryProjectStore {
             env_vars: Arc::new(RwLock::new(HashMap::new())),
         }
     }
-
-    pub(crate) fn normalize_repo_url(url: &str) -> String {
-        let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
-        trimmed.to_lowercase()
-    }
 }
 
 impl ProjectStore for MemoryProjectStore {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
-            let target = Self::normalize_repo_url(&project.repo_url);
+            let target = normalize_repo_full_name(&project.repo_url);
             let mut lock = self.projects.write().await;
             if lock
                 .values()
-                .any(|p| Self::normalize_repo_url(&p.repo_url) == target)
+                .any(|p| normalize_repo_full_name(&p.repo_url) == target)
             {
                 return Err(ApiError::Conflict(
                     "Repository is already connected to a project".to_string(),
@@ -160,6 +182,17 @@ impl ProjectStore for MemoryProjectStore {
         Box::pin(async move {
             let lock = self.projects.read().await;
             Ok(lock.get(&id).cloned())
+        })
+    }
+
+    fn get_project_by_slug(&self, slug: &str) -> BoxFuture<'_, Result<Option<Project>, ApiError>> {
+        let slug = slug.to_ascii_lowercase();
+        Box::pin(async move {
+            let lock = self.projects.read().await;
+            Ok(lock
+                .values()
+                .find(|p| slugify_project_name(&p.name) == slug)
+                .cloned())
         })
     }
 
@@ -206,16 +239,13 @@ impl ProjectStore for MemoryProjectStore {
         &self,
         repo_identifier: &str,
     ) -> BoxFuture<'_, Result<Option<Project>, ApiError>> {
-        let target = Self::normalize_repo_url(repo_identifier);
+        let target = normalize_repo_full_name(repo_identifier);
         Box::pin(async move {
             let lock = self.projects.read().await;
-            for p in lock.values() {
-                let norm = Self::normalize_repo_url(&p.repo_url);
-                if norm == target || norm.ends_with(&format!("/{}", target)) {
-                    return Ok(Some(p.clone()));
-                }
-            }
-            Ok(None)
+            Ok(lock
+                .values()
+                .find(|p| normalize_repo_full_name(&p.repo_url) == target)
+                .cloned())
         })
     }
 
@@ -306,6 +336,17 @@ impl ProjectStore for MemoryProjectStore {
         deployment: Deployment,
     ) -> BoxFuture<'_, Result<Deployment, ApiError>> {
         Box::pin(async move {
+            if !self
+                .projects
+                .read()
+                .await
+                .contains_key(&deployment.project_id)
+            {
+                return Err(ApiError::NotFound(format!(
+                    "Project with ID '{}' not found",
+                    deployment.project_id
+                )));
+            }
             let mut lock = self.deployments.write().await;
             if lock.values().any(|d| {
                 d.project_id == deployment.project_id
@@ -332,6 +373,7 @@ impl ProjectStore for MemoryProjectStore {
     fn list_deployments_by_project(
         &self,
         project_id: Uuid,
+        limit: i64,
     ) -> BoxFuture<'_, Result<Vec<Deployment>, ApiError>> {
         Box::pin(async move {
             let lock = self.deployments.read().await;
@@ -341,7 +383,28 @@ impl ProjectStore for MemoryProjectStore {
                 .cloned()
                 .collect();
             list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            list.truncate(limit.max(0) as usize);
             Ok(list)
+        })
+    }
+
+    fn find_healthy_deployment(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+    ) -> BoxFuture<'_, Result<Option<Deployment>, ApiError>> {
+        let environment = environment.to_string();
+        Box::pin(async move {
+            let lock = self.deployments.read().await;
+            Ok(lock
+                .values()
+                .filter(|d| {
+                    d.project_id == project_id
+                        && d.environment == environment
+                        && d.status == DeploymentStatus::Healthy
+                })
+                .max_by_key(|d| d.created_at)
+                .cloned())
         })
     }
 
@@ -435,6 +498,7 @@ impl ProjectStore for MemoryProjectStore {
     fn list_builds_by_project(
         &self,
         project_id: Uuid,
+        limit: i64,
     ) -> BoxFuture<'_, Result<Vec<Build>, ApiError>> {
         Box::pin(async move {
             let lock = self.builds.read().await;
@@ -444,7 +508,29 @@ impl ProjectStore for MemoryProjectStore {
                 .cloned()
                 .collect();
             list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            list.truncate(limit.max(0) as usize);
             Ok(list)
+        })
+    }
+
+    fn find_build_for_commit(
+        &self,
+        project_id: Uuid,
+        commit_sha: &str,
+    ) -> BoxFuture<'_, Result<Option<Build>, ApiError>> {
+        let commit_sha = commit_sha.to_string();
+        Box::pin(async move {
+            let lock = self.builds.read().await;
+            Ok(lock
+                .values()
+                .filter(|b| {
+                    b.project_id == project_id
+                        && b.commit_sha == commit_sha
+                        && b.status == BuildStatus::Succeeded
+                        && b.image_digest.is_some()
+                })
+                .max_by_key(|b| b.created_at)
+                .cloned())
         })
     }
 
@@ -520,18 +606,19 @@ impl ProjectStore for MemoryProjectStore {
         })
     }
 
-    fn is_delivery_processed(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>> {
+    fn claim_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>> {
         let key = delivery_id.to_string();
         Box::pin(async move {
-            let lock = self.processed_deliveries.read().await;
-            Ok(lock.contains(&key))
+            let mut lock = self.processed_deliveries.write().await;
+            Ok(lock.insert(key))
         })
     }
 
-    fn record_delivery(&self, delivery_id: String) -> BoxFuture<'_, Result<(), ApiError>> {
+    fn release_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<(), ApiError>> {
+        let key = delivery_id.to_string();
         Box::pin(async move {
             let mut lock = self.processed_deliveries.write().await;
-            lock.insert(delivery_id);
+            lock.remove(&key);
             Ok(())
         })
     }
@@ -604,5 +691,23 @@ impl ProjectStore for MemoryProjectStore {
                 .is_some();
             Ok(removed)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_repo_full_name;
+
+    #[test]
+    fn normalizes_repo_identifiers() {
+        for input in [
+            "owner/repo",
+            "https://github.com/Owner/Repo.git",
+            "http://github.com/owner/repo/",
+            "git@github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo",
+        ] {
+            assert_eq!(normalize_repo_full_name(input), "owner/repo", "{input}");
+        }
     }
 }

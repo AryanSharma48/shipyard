@@ -5,9 +5,10 @@ use crate::models::{CreateDeploymentRequest, Deployment};
 use crate::routes::projects::get_owned_project;
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
 pub async fn create_deployment(
@@ -50,14 +51,24 @@ pub async fn get_deployment(
     Ok(Json(deployment))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ListLimitQuery {
+    pub limit: Option<i64>,
+}
+
 pub async fn list_project_deployments(
     State(state): State<AppState>,
     auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
+    Query(query): Query<ListLimitQuery>,
 ) -> Result<Json<Vec<Deployment>>, ApiError> {
     get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
-    let deployments = state.store.list_deployments_by_project(project_id).await?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let deployments = state
+        .store
+        .list_deployments_by_project(project_id, limit)
+        .await?;
     Ok(Json(deployments))
 }
 

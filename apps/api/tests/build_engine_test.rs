@@ -323,7 +323,10 @@ async fn test_build_worker_automated_deployment_success() {
     assert!(logs.content.contains("Reading Dockerfile"));
 
     // Verify store has the deployment persisted
-    let deployments = store.list_deployments_by_project(project_id).await.unwrap();
+    let deployments = store
+        .list_deployments_by_project(project_id, 10)
+        .await
+        .unwrap();
     assert_eq!(deployments.len(), 1);
     assert_eq!(deployments[0].status, DeploymentStatus::Healthy);
 }

@@ -1,7 +1,7 @@
 use super::EcsFargateRuntimeAdapter;
 use crate::aws::SigV4Request;
 use crate::error::ApiError;
-use crate::models::{BuildStatus, Deployment};
+use crate::models::Deployment;
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -55,14 +55,8 @@ impl EcsFargateRuntimeAdapter {
                 .ok_or_else(|| ApiError::NotFound(format!("Build '{build_id}' not found")))?
         } else {
             self.store
-                .list_builds_by_project(deployment.project_id)
+                .find_build_for_commit(deployment.project_id, &deployment.commit_sha)
                 .await?
-                .into_iter()
-                .find(|b| {
-                    b.status == BuildStatus::Succeeded
-                        && b.commit_sha == deployment.commit_sha
-                        && b.image_digest.is_some()
-                })
                 .ok_or_else(|| {
                     ApiError::BadRequest(format!(
                         "No succeeded build with ECR image digest found for commit '{}'",

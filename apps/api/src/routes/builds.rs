@@ -6,7 +6,7 @@ use crate::models::{Build, BuildLog, BuildStatus};
 use crate::routes::projects::get_owned_project;
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::Utc;
@@ -66,14 +66,24 @@ pub async fn get_build_logs(
     Ok(Json(logs))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ListLimitQuery {
+    pub limit: Option<i64>,
+}
+
 pub async fn list_project_builds(
     State(state): State<AppState>,
     auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
+    Query(query): Query<ListLimitQuery>,
 ) -> Result<Json<Vec<Build>>, ApiError> {
     get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
-    let builds = state.store.list_builds_by_project(project_id).await?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let builds = state
+        .store
+        .list_builds_by_project(project_id, limit)
+        .await?;
     Ok(Json(builds))
 }
 

@@ -20,12 +20,6 @@ pub async fn execute_deployment(
     build_id: Option<Uuid>,
     environment: Option<&str>,
 ) -> Result<Deployment, ApiError> {
-    // 1. Verify target project exists
-    store
-        .get_project(project_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{project_id}' not found")))?;
-
     if let Some(bid) = build_id {
         let build = store
             .get_build(bid)
@@ -45,11 +39,7 @@ pub async fn execute_deployment(
         .to_string();
 
     // Check if there is a previous Healthy release in this environment to revert to on failure
-    let previous_healthy = store
-        .list_deployments_by_project(project_id)
-        .await?
-        .into_iter()
-        .find(|d| d.environment == env_name && d.status == DeploymentStatus::Healthy);
+    let previous_healthy = store.find_healthy_deployment(project_id, &env_name).await?;
 
     // 2. Initialize Queued deployment record
     let now = Utc::now();
@@ -148,14 +138,9 @@ pub async fn execute_rollback(
 ) -> Result<Deployment, ApiError> {
     let deployment_id = deployment.id;
     let previous_healthy = store
-        .list_deployments_by_project(deployment.project_id)
+        .find_healthy_deployment(deployment.project_id, &deployment.environment)
         .await?
-        .into_iter()
-        .find(|d| {
-            d.id != deployment_id
-                && d.environment == deployment.environment
-                && d.status == DeploymentStatus::Healthy
-        });
+        .filter(|d| d.id != deployment_id);
 
     rollback_deployment_internal(store, adapter, deployment_id, previous_healthy.as_ref()).await
 }

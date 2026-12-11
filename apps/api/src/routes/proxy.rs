@@ -1,5 +1,4 @@
 use crate::AppState;
-use crate::adapter::ecs::slugify_project_name;
 use crate::error::ApiError;
 use crate::models::Project;
 use axum::{
@@ -43,10 +42,10 @@ async fn resolve_project(state: &AppState, project_ref: &str) -> Result<Project,
     }
 
     let needle = project_ref.trim().to_ascii_lowercase();
-    let projects = state.store.list_projects().await?;
-    projects
-        .into_iter()
-        .find(|p| p.name.to_ascii_lowercase() == needle || slugify_project_name(&p.name) == needle)
+    state
+        .store
+        .get_project_by_slug(&needle)
+        .await?
         .ok_or_else(|| ApiError::NotFound(format!("Project '{project_ref}' not found")))
 }
 

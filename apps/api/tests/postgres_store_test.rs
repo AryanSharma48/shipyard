@@ -160,7 +160,7 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
     );
     assert!(succeeded.finished_at.is_some());
 
-    let project_builds = store.list_builds_by_project(project_id).await.unwrap();
+    let project_builds = store.list_builds_by_project(project_id, 100).await.unwrap();
     assert_eq!(project_builds.len(), 1);
 
     let saved_logs = store
@@ -276,10 +276,7 @@ async fn test_pg_control_plane_restart_durability() {
             .await
             .unwrap();
 
-        store_instance_1
-            .record_delivery(delivery_id.clone())
-            .await
-            .unwrap();
+        assert!(store_instance_1.claim_delivery(&delivery_id).await.unwrap());
 
         store_instance_1
             .create_build(Build {
@@ -352,11 +349,8 @@ async fn test_pg_control_plane_restart_durability() {
         Some("https://durable.awsapprunner.com")
     );
 
-    let delivery_still_recorded = store_instance_2
-        .is_delivery_processed(&delivery_id)
-        .await
-        .unwrap();
-    assert!(delivery_still_recorded);
+    let claimed_again = store_instance_2.claim_delivery(&delivery_id).await.unwrap();
+    assert!(!claimed_again);
 
     cleanup_project(&store_instance_2, project_id).await;
     cleanup_delivery(&store_instance_2, &delivery_id).await;

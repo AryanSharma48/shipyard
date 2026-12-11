@@ -235,6 +235,54 @@ async fn test_webhook_idempotent_duplicate_delivery() {
 }
 
 #[tokio::test]
+async fn test_webhook_failed_delivery_can_be_retried() {
+    let app = create_app(AppState::in_memory_with_secret(TEST_SECRET.to_string()));
+    let _project_id =
+        create_test_project(&app, "https://github.com/octocat/hello-world", "main").await;
+
+    // Malformed payload with a delivery id: processing fails after the claim.
+    let bad_body = "not-json".to_string();
+    let bad_sig = compute_signature(TEST_SECRET, bad_body.as_bytes());
+    let bad_req = Request::builder()
+        .uri("/webhooks/github")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "retry-delivery-001")
+        .header("x-hub-signature-256", bad_sig)
+        .body(Body::from(bad_body))
+        .unwrap();
+
+    let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+    // Same delivery id retried with a valid payload must not be treated as a duplicate.
+    let push_body = serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "c0ffee1234567890abcdef",
+        "repository": { "full_name": "octocat/hello-world" }
+    })
+    .to_string();
+    let sig = compute_signature(TEST_SECRET, push_body.as_bytes());
+    let retry_req = Request::builder()
+        .uri("/webhooks/github")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "retry-delivery-001")
+        .header("x-hub-signature-256", sig)
+        .body(Body::from(push_body))
+        .unwrap();
+
+    let retry_res = app.oneshot(retry_req).await.unwrap();
+    assert_eq!(retry_res.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        response_json(retry_res.into_body()).await["status"],
+        "queued"
+    );
+}
+
+#[tokio::test]
 async fn test_webhook_push_ignored_conditions() {
     let app = create_app(AppState::in_memory_with_secret(TEST_SECRET.to_string()));
     let _project_id =

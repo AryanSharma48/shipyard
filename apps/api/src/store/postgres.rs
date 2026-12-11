@@ -5,7 +5,7 @@ use crate::models::{
     Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
     ProjectEnvVar, TargetType, format_bounded_logs,
 };
-use crate::store::{BoxFuture, MemoryProjectStore, ProjectStore};
+use crate::store::{BoxFuture, ProjectStore, normalize_repo_full_name};
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{FromRow, PgPool};
@@ -319,6 +319,25 @@ impl ProjectStore for PgProjectStore {
         })
     }
 
+    fn get_project_by_slug(&self, slug: &str) -> BoxFuture<'_, Result<Option<Project>, ApiError>> {
+        let slug = slug.to_string();
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, ProjectRow>(
+                r#"
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                FROM projects
+                WHERE LOWER(slug) = LOWER($1)
+                "#,
+            )
+            .bind(&slug)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.map(Into::into))
+        })
+    }
+
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Project>, ApiError>> {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
@@ -388,27 +407,24 @@ impl ProjectStore for PgProjectStore {
         &self,
         repo_identifier: &str,
     ) -> BoxFuture<'_, Result<Option<Project>, ApiError>> {
-        let target = MemoryProjectStore::normalize_repo_url(repo_identifier);
+        let target = normalize_repo_full_name(repo_identifier);
+        let raw = repo_identifier.trim().trim_end_matches('/').to_string();
         Box::pin(async move {
-            let rows = sqlx::query_as::<_, ProjectRow>(
+            let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
                 SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 FROM projects
-                ORDER BY created_at DESC
+                WHERE repo_full_name = $1 OR LOWER(repo_url) = LOWER($2)
+                LIMIT 1
                 "#,
             )
-            .fetch_all(&self.pool)
+            .bind(&target)
+            .bind(&raw)
+            .fetch_optional(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
 
-            for row in rows {
-                let norm = MemoryProjectStore::normalize_repo_url(&row.repo_url);
-                if norm == target || norm.ends_with(&format!("/{target}")) {
-                    return Ok(Some(row.into()));
-                }
-            }
-
-            Ok(None)
+            Ok(row.map(Into::into))
         })
     }
 
@@ -610,6 +626,7 @@ impl ProjectStore for PgProjectStore {
     fn list_deployments_by_project(
         &self,
         project_id: Uuid,
+        limit: i64,
     ) -> BoxFuture<'_, Result<Vec<Deployment>, ApiError>> {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, DeploymentRow>(
@@ -619,14 +636,43 @@ impl ProjectStore for PgProjectStore {
                 FROM deployments
                 WHERE project_id = $1
                 ORDER BY created_at DESC
+                LIMIT $2
                 "#,
             )
             .bind(project_id)
+            .bind(limit)
             .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
 
             rows.into_iter().map(DeploymentRow::into_domain).collect()
+        })
+    }
+
+    fn find_healthy_deployment(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+    ) -> BoxFuture<'_, Result<Option<Deployment>, ApiError>> {
+        let environment = environment.to_string();
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, DeploymentRow>(
+                r#"
+                SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
+                       target_url, created_at, started_at, finished_at, failure_reason
+                FROM deployments
+                WHERE project_id = $1 AND environment = $2 AND status = 'healthy'
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(project_id)
+            .bind(&environment)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            row.map(DeploymentRow::into_domain).transpose()
         })
     }
 
@@ -810,6 +856,7 @@ impl ProjectStore for PgProjectStore {
     fn list_builds_by_project(
         &self,
         project_id: Uuid,
+        limit: i64,
     ) -> BoxFuture<'_, Result<Vec<Build>, ApiError>> {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, BuildRow>(
@@ -819,14 +866,44 @@ impl ProjectStore for PgProjectStore {
                 FROM builds
                 WHERE project_id = $1
                 ORDER BY created_at DESC
+                LIMIT $2
                 "#,
             )
             .bind(project_id)
+            .bind(limit)
             .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
 
             rows.into_iter().map(BuildRow::into_domain).collect()
+        })
+    }
+
+    fn find_build_for_commit(
+        &self,
+        project_id: Uuid,
+        commit_sha: &str,
+    ) -> BoxFuture<'_, Result<Option<Build>, ApiError>> {
+        let commit_sha = commit_sha.to_string();
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, BuildRow>(
+                r#"
+                SELECT id, project_id, commit_sha, branch, status, image_digest,
+                       created_at, started_at, finished_at, failure_reason
+                FROM builds
+                WHERE project_id = $1 AND commit_sha = $2
+                  AND status = 'succeeded' AND image_digest IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(project_id)
+            .bind(&commit_sha)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            row.map(BuildRow::into_domain).transpose()
         })
     }
 
@@ -968,39 +1045,33 @@ impl ProjectStore for PgProjectStore {
         })
     }
 
-    fn is_delivery_processed(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>> {
+    fn claim_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>> {
         let key = delivery_id.to_string();
         Box::pin(async move {
-            let exists: bool = sqlx::query_scalar(
-                r#"
-                SELECT EXISTS(
-                    SELECT 1 FROM webhook_deliveries WHERE delivery_id = $1
-                )
-                "#,
-            )
-            .bind(key)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
-
-            Ok(exists)
-        })
-    }
-
-    fn record_delivery(&self, delivery_id: String) -> BoxFuture<'_, Result<(), ApiError>> {
-        Box::pin(async move {
-            sqlx::query(
+            let result = sqlx::query(
                 r#"
                 INSERT INTO webhook_deliveries (delivery_id, processed_at)
                 VALUES ($1, NOW())
                 ON CONFLICT (delivery_id) DO NOTHING
                 "#,
             )
-            .bind(delivery_id)
+            .bind(key)
             .execute(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
 
+            Ok(result.rows_affected() > 0)
+        })
+    }
+
+    fn release_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<(), ApiError>> {
+        let key = delivery_id.to_string();
+        Box::pin(async move {
+            sqlx::query("DELETE FROM webhook_deliveries WHERE delivery_id = $1")
+                .bind(key)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
             Ok(())
         })
     }

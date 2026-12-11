@@ -48,33 +48,46 @@ pub async fn handle_github_webhook(
         .and_then(|h| h.to_str().ok());
     verify_signature(state.webhook_secret.as_bytes(), &body, sig_header)?;
 
-    // 2. Check for duplicate delivery (idempotency)
-    if let Some(delivery_id) = headers
+    // 2. Atomically claim the delivery (idempotency)
+    let delivery_id = headers
         .get("x-github-delivery")
         .and_then(|h| h.to_str().ok())
+        .map(str::to_string);
+    if let Some(id) = &delivery_id
+        && !state.store.claim_delivery(id).await?
     {
-        if state.store.is_delivery_processed(delivery_id).await? {
-            return Ok((
-                StatusCode::OK,
-                Json(serde_json::json!({ "status": "already_processed" })),
-            ));
-        }
-        state.store.record_delivery(delivery_id.to_string()).await?;
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "already_processed" })),
+        ));
     }
 
-    // 3. Inspect GitHub event type
+    // 3. Process; release the claim on failure so a GitHub retry is not dropped.
     let event_type = headers
         .get("x-github-event")
         .and_then(|h| h.to_str().ok())
         .unwrap_or("unknown");
+    let result = process_event(&state, event_type, &body).await;
+    if result.is_err()
+        && let Some(id) = &delivery_id
+    {
+        let _ = state.store.release_delivery(id).await;
+    }
+    result
+}
 
+async fn process_event(
+    state: &AppState,
+    event_type: &str,
+    body: &[u8],
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     match event_type {
         "ping" => Ok((
             StatusCode::OK,
             Json(serde_json::json!({ "status": "pong" })),
         )),
         "push" => {
-            let push_event: GitHubPushEvent = serde_json::from_slice(&body).map_err(|err| {
+            let push_event: GitHubPushEvent = serde_json::from_slice(body).map_err(|err| {
                 ApiError::BadRequest(format!("Failed to parse push event: {err}"))
             })?;
 
