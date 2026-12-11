@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { queryKeys } from '@/lib/queryKeys';
 import { hasValidSession, isTokenValid, useAuthStore } from '@/lib/store/auth.store';
 import { formatRelativeTime, shortSha } from '@/lib/utils';
+import { formatDuration } from '@/pages/project-builds-page';
 import { api, formatAppUrl } from '@/services/api';
 
 describe('auth store', () => {
@@ -89,5 +90,15 @@ describe('queryKeys and utils', () => {
     expect(shortSha('a94f21c8e3b04d1f')).toBe('a94f21c');
     const twoMinsAgo = new Date(Date.now() - 125_000).toISOString();
     expect(formatRelativeTime(twoMinsAgo)).toBe('2m ago');
+  });
+
+  it('formats live build durations in minutes and seconds past 1 minute', () => {
+    const start = '2026-01-01T00:00:00.000Z';
+    const startMs = new Date(start).getTime();
+    expect(formatDuration(start, startMs - 3_000)).toBe('0s');
+    expect(formatDuration(start, startMs + 58_000)).toBe('58s');
+    expect(formatDuration(start, startMs + 60_000)).toBe('1m 0s');
+    expect(formatDuration(start, startMs + 125_000)).toBe('2m 5s');
+    expect(formatDuration(start, startMs + 3_912_000)).toBe('65m 12s');
   });
 });
