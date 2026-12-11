@@ -572,6 +572,36 @@ fn test_dockerfile_generator_yarn() {
     assert!(dockerfile.contains("RUN yarn install --frozen-lockfile"));
 }
 
+#[test]
+fn test_dockerfile_generator_monorepo_root_dir_node_and_python() {
+    let node_cfg = NodeProjectConfig {
+        package_manager: PackageManager::Npm,
+        install_command: "npm install".to_string(),
+        build_command: Some("npm run build".to_string()),
+        start_command: "npm start".to_string(),
+    };
+    let node_df =
+        DockerfileGenerator::resolve_for_root(&DetectedRuntime::Node(node_cfg), Some("website"));
+    assert!(node_df.contains("WORKDIR /app/website"));
+    assert!(node_df.contains("COPY website/package.json website/package-lock.json* ./"));
+    assert!(node_df.contains(
+        "COPY . .\nWORKDIR /app/website\nCOPY --from=deps /app/website/node_modules ./node_modules"
+    ));
+    assert!(
+        node_df.contains("COPY --from=builder --chown=node:node /app ./\nWORKDIR /app/website")
+    );
+
+    let py_cfg = PythonProjectConfig {
+        package_manager: PythonPackageManager::Pip,
+        install_command: "pip install --no-cache-dir -r requirements.txt".to_string(),
+        start_command: "gunicorn app:app --bind 0.0.0.0:3000".to_string(),
+    };
+    let py_df =
+        DockerfileGenerator::resolve_for_root(&DetectedRuntime::Python(py_cfg), Some("backend"));
+    assert!(py_df.contains("COPY backend/requirements.txt ./backend/requirements.txt"));
+    assert!(py_df.contains("WORKDIR /app/backend"));
+}
+
 #[tokio::test]
 async fn test_container_runner_mock_build_and_logs() {
     let runner = MockContainerRunner::new();
@@ -1860,6 +1890,10 @@ async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
     assert!(buildspec.contains("CODEBUILD_SRC_DIR/src"));
     assert!(buildspec.contains("CODEBUILD_BUILD_SUCCEEDING"));
     assert!(!buildspec.contains("- cd src"));
+    assert!(
+        buildspec.find("SHIPYARD_DOCKERFILE_HEX").unwrap()
+            < buildspec.find("cd \"$ROOT_DIR\"").unwrap()
+    );
 
     #[derive(Clone, Default)]
     struct MockState {
@@ -2047,6 +2081,8 @@ async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
     let generated_df =
         String::from_utf8(hex::decode(envs[0].get("SHIPYARD_DOCKERFILE_HEX").unwrap()).unwrap())
             .unwrap();
+    assert!(generated_df.contains("COPY backend/requirements.txt ./backend/requirements.txt"));
+    assert!(generated_df.contains("WORKDIR /app/backend"));
     assert!(generated_df.contains("CMD [\"gunicorn\", \"app:app\", \"--bind\", \"0.0.0.0:3000\"]"));
 
     let logs = store.get_build_logs(b_ok_id).await.unwrap().unwrap();

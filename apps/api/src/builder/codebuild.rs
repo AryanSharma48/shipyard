@@ -407,21 +407,23 @@ phases:
         elif [ -d src ]; then
           cd src
         fi
-        if [ -n "${ROOT_DIR:-}" ]; then
-          if [ ! -d "$ROOT_DIR" ]; then
-            echo "[shipyard] Configured ROOT_DIR '$ROOT_DIR' not found in checked out commit" >&2
-            exit 1
-          fi
-          cd "$ROOT_DIR"
+        if [ -n "${ROOT_DIR:-}" ] && [ ! -d "$ROOT_DIR" ]; then
+          echo "[shipyard] Configured ROOT_DIR '$ROOT_DIR' not found in checked out commit" >&2
+          exit 1
         fi
         if [ -n "${SHIPYARD_DOCKERFILE_HEX:-}" ]; then
           python3 -c 'import os; open(".shipyard.Dockerfile", "wb").write(bytes.fromhex(os.environ["SHIPYARD_DOCKERFILE_HEX"]))'
           docker build -f .shipyard.Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
-        elif [ -f Dockerfile ]; then
-          docker build -f Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
         else
-          echo "[shipyard] No Dockerfile found in build root" >&2
-          exit 1
+          if [ -n "${ROOT_DIR:-}" ]; then
+            cd "$ROOT_DIR"
+          fi
+          if [ -f Dockerfile ]; then
+            docker build -f Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
+          else
+            echo "[shipyard] No Dockerfile found in build root" >&2
+            exit 1
+          fi
         fi
   post_build:
     commands:

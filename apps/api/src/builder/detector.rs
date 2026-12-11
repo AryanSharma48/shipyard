@@ -839,7 +839,10 @@ pub async fn detect_runtime_from_github(
         let runtime = DetectedRuntime::Node(cfg);
         return Ok((
             runtime.clone(),
-            Some(DockerfileGenerator::resolve(&runtime)),
+            Some(DockerfileGenerator::resolve_for_root(
+                &runtime,
+                normalized_root.as_deref(),
+            )),
         ));
     }
 
@@ -883,7 +886,10 @@ pub async fn detect_runtime_from_github(
         )?);
         return Ok((
             runtime.clone(),
-            Some(DockerfileGenerator::resolve(&runtime)),
+            Some(DockerfileGenerator::resolve_for_root(
+                &runtime,
+                normalized_root.as_deref(),
+            )),
         ));
     }
 
