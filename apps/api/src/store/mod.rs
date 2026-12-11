@@ -87,6 +87,7 @@ pub trait ProjectStore: Send + Sync {
         id: Uuid,
         target_url: String,
     ) -> BoxFuture<'_, Result<Deployment, ApiError>>;
+    fn fail_stale_active_deployments(&self, reason: &str) -> BoxFuture<'_, Result<u64, ApiError>>;
 
     fn create_build(&self, build: Build) -> BoxFuture<'_, Result<Build, ApiError>>;
     fn get_build(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Build>, ApiError>>;
@@ -493,6 +494,32 @@ impl ProjectStore for MemoryProjectStore {
             })?;
             deployment.target_url = Some(target_url);
             Ok(deployment.clone())
+        })
+    }
+
+    fn fail_stale_active_deployments(&self, reason: &str) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let mut lock = self.deployments.write().await;
+            let now = Utc::now();
+            let mut recovered = 0u64;
+            for deployment in lock.values_mut() {
+                if matches!(
+                    deployment.status,
+                    DeploymentStatus::Queued
+                        | DeploymentStatus::Deploying
+                        | DeploymentStatus::Verifying
+                        | DeploymentStatus::RollingBack
+                ) {
+                    deployment.status = DeploymentStatus::Failed;
+                    deployment.finished_at = Some(now);
+                    if deployment.failure_reason.is_none() {
+                        deployment.failure_reason = Some(reason.clone());
+                    }
+                    recovered += 1;
+                }
+            }
+            Ok(recovered)
         })
     }
 

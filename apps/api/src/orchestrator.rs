@@ -61,9 +61,13 @@ pub async fn execute_deployment(
     let saved = store.create_deployment(deployment).await?;
 
     // 3. Transition: Queued -> Deploying
-    let deploying = store
+    let deploying = match store
         .update_deployment_status(saved.id, DeploymentStatus::Deploying, None)
-        .await?;
+        .await
+    {
+        Ok(dep) => dep,
+        Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
+    };
 
     // 4. Trigger runtime adapter deploy and persist live target_url if returned
     let target_url = match adapter.deploy(&deploying).await {
@@ -80,20 +84,30 @@ pub async fn execute_deployment(
         }
     };
 
-    if let Some(url) = target_url {
-        store.set_deployment_target_url(saved.id, url).await?;
+    if let Some(url) = target_url
+        && let Err(err) = store.set_deployment_target_url(saved.id, url).await
+    {
+        return Err(fail_on_db_error(store, saved.id, err).await);
     }
 
     // 5. Transition: Deploying -> Verifying and run health gate
-    let verifying = store
+    let verifying = match store
         .update_deployment_status(saved.id, DeploymentStatus::Verifying, None)
-        .await?;
+        .await
+    {
+        Ok(dep) => dep,
+        Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
+    };
 
     match adapter.check_health(&verifying).await {
         Ok(true) => {
-            let healthy = store
+            let healthy = match store
                 .update_deployment_status(saved.id, DeploymentStatus::Healthy, None)
-                .await?;
+                .await
+            {
+                Ok(dep) => dep,
+                Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
+            };
             if let Err(err) = adapter.promote_release(&healthy).await {
                 eprintln!(
                     "Warning: failed to promote/prune ECR image for healthy deployment '{}': {err}",
@@ -193,4 +207,19 @@ async fn rollback_deployment_internal(
             Err(err)
         }
     }
+}
+
+async fn fail_on_db_error(
+    store: &Arc<dyn ProjectStore>,
+    deployment_id: Uuid,
+    err: ApiError,
+) -> ApiError {
+    let _ = store
+        .update_deployment_status(
+            deployment_id,
+            DeploymentStatus::Failed,
+            Some(format!("Deployment interrupted by store error: {err}")),
+        )
+        .await;
+    err
 }

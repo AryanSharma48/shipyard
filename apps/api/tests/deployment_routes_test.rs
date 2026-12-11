@@ -585,3 +585,164 @@ async fn test_api_key_guard_protects_control_plane_but_allows_health_and_webhook
         .unwrap();
     assert_eq!(hook.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_fail_stale_active_deployments_unblocks_new_deployments() {
+    use chrono::Utc;
+    use shipyard_api::models::{Deployment, DeploymentStatus, Project, TargetType};
+    use shipyard_api::store::{MemoryProjectStore, ProjectStore};
+
+    let store = MemoryProjectStore::new();
+    let project_id = Uuid::new_v4();
+    let now = Utc::now();
+    store
+        .create_project(Project {
+            id: project_id,
+            name: "Stuck Project".to_string(),
+            repo_url: "https://github.com/org/stuck".to_string(),
+            default_branch: "main".to_string(),
+            root_dir: None,
+            owner_github_id: None,
+            owner_username: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let stuck = Deployment {
+        id: Uuid::new_v4(),
+        project_id,
+        build_id: None,
+        environment: "production".to_string(),
+        commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        target_type: TargetType::default(),
+        status: DeploymentStatus::Deploying,
+        target_url: None,
+        created_at: now,
+        started_at: Some(now),
+        finished_at: None,
+        failure_reason: None,
+    };
+    store.create_deployment(stuck.clone()).await.unwrap();
+
+    // Overlapping deploy is blocked while stuck row is active
+    let blocked = Deployment {
+        id: Uuid::new_v4(),
+        status: DeploymentStatus::Queued,
+        ..stuck.clone()
+    };
+    assert!(store.create_deployment(blocked.clone()).await.is_err());
+
+    // Startup recovery marks stuck row failed and unblocks future deploys
+    let recovered = store
+        .fail_stale_active_deployments("Control plane restarted")
+        .await
+        .unwrap();
+    assert_eq!(recovered, 1);
+
+    let after = store.get_deployment(stuck.id).await.unwrap().unwrap();
+    assert_eq!(after.status, DeploymentStatus::Failed);
+    assert_eq!(
+        after.failure_reason.as_deref(),
+        Some("Control plane restarted")
+    );
+    assert!(store.create_deployment(blocked).await.is_ok());
+}
+
+#[tokio::test]
+async fn test_proxy_does_not_follow_redirects_and_caps_response_size() {
+    use axum::{Router, response::Redirect, routing::get};
+    use shipyard_api::adapter::RuntimeAdapter;
+    use shipyard_api::error::ApiError;
+    use shipyard_api::models::Deployment;
+    use shipyard_api::store::{BoxFuture, MemoryProjectStore};
+    use tokio::net::TcpListener;
+
+    struct StaticUpstreamAdapter(String);
+    impl RuntimeAdapter for StaticUpstreamAdapter {
+        fn deploy(
+            &self,
+            _deployment: &Deployment,
+        ) -> BoxFuture<'_, Result<Option<String>, ApiError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn check_health(&self, _deployment: &Deployment) -> BoxFuture<'_, Result<bool, ApiError>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn rollback(
+            &self,
+            _failed: &Deployment,
+            _previous: Option<&Deployment>,
+        ) -> BoxFuture<'_, Result<(), ApiError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn resolve_upstream(
+            &self,
+            _project_id: Uuid,
+            _environment: &str,
+        ) -> BoxFuture<'_, Result<Option<String>, ApiError>> {
+            let url = self.0.clone();
+            Box::pin(async move { Ok(Some(url)) })
+        }
+    }
+
+    let upstream_app = Router::new()
+        .route(
+            "/redir",
+            get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data/") }),
+        )
+        .route("/huge", get(|| async { vec![b'x'; 11 * 1024 * 1024] }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream_app).await;
+    });
+
+    let store = Arc::new(MemoryProjectStore::new());
+    let state = AppState::with_store(store)
+        .with_adapter(Arc::new(StaticUpstreamAdapter(format!("http://{addr}"))));
+    let app = create_app(state);
+    let project_id = create_test_project(&app).await;
+
+    // 1. Redirect is returned verbatim (307) instead of being followed server-side
+    let redir_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/apps/{project_id}/redir"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let redir_status = redir_res.status();
+    let redir_location = redir_res
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let redir_body = redir_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        redir_status,
+        StatusCode::TEMPORARY_REDIRECT,
+        "unexpected body: {}",
+        String::from_utf8_lossy(&redir_body)
+    );
+    assert_eq!(
+        redir_location.as_deref(),
+        Some("http://169.254.169.254/latest/meta-data/")
+    );
+
+    // 2. Oversized (>10 MiB) upstream response is rejected with 502 Bad Gateway
+    let huge_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/apps/{project_id}/huge"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge_res.status(), StatusCode::BAD_GATEWAY);
+}

@@ -66,6 +66,20 @@ async fn main() {
     .iter()
     .all(|key| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()));
 
+    match state
+        .store
+        .fail_stale_active_deployments("Control plane restarted while deployment was in progress")
+        .await
+    {
+        Ok(count) if count > 0 => {
+            println!("Recovered {count} stale in-progress deployment(s) on startup");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("Warning: failed to recover stale deployments on startup: {err}");
+        }
+    }
+
     if ecs_configured {
         let ecs_adapter: Arc<dyn RuntimeAdapter> = Arc::new(
             EcsFargateRuntimeAdapter::from_env(state.store.clone())

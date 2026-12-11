@@ -9,8 +9,25 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use std::sync::OnceLock;
 use std::time::Duration;
 use uuid::Uuid;
+
+// shortcut: 10 MiB buffered cap, switch to streaming if apps need large files or SSE
+const MAX_PROXY_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
+fn proxy_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("failed to build proxy HTTP client")
+    })
+}
 
 pub async fn proxy_app_root(
     State(state): State<AppState>,
@@ -88,7 +105,7 @@ async fn forward_to_app(
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .map_err(|err| ApiError::BadRequest(format!("Unsupported HTTP method: {err}")))?;
 
-    let client = crate::aws::default_http_client();
+    let client = proxy_http_client();
     let mut builder = client
         .request(req_method, &target_url)
         .timeout(Duration::from_secs(30));
@@ -103,7 +120,7 @@ async fn forward_to_app(
         builder = builder.body(body.to_vec());
     }
 
-    let upstream_resp = match builder.send().await {
+    let mut upstream_resp = match builder.send().await {
         Ok(resp) => resp,
         Err(err) => {
             return Ok((
@@ -113,6 +130,19 @@ async fn forward_to_app(
                 .into_response());
         }
     };
+
+    if upstream_resp
+        .content_length()
+        .is_some_and(|len| len > MAX_PROXY_RESPONSE_BYTES as u64)
+    {
+        return Ok((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": "Upstream container response exceeded maximum allowed size"
+            })),
+        )
+            .into_response());
+    }
 
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -129,8 +159,9 @@ async fn forward_to_app(
         }
     }
 
-    let resp_bytes = match upstream_resp.bytes().await {
-        Ok(bytes) => bytes,
+    let mut resp_bytes = Vec::new();
+    while let Some(chunk) = match upstream_resp.chunk().await {
+        Ok(chunk) => chunk,
         Err(err) => {
             return Ok((
                 StatusCode::BAD_GATEWAY,
@@ -140,7 +171,18 @@ async fn forward_to_app(
             )
                 .into_response());
         }
-    };
+    } {
+        if resp_bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
+            return Ok((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": "Upstream container response exceeded maximum allowed size"
+                })),
+            )
+                .into_response());
+        }
+        resp_bytes.extend_from_slice(&chunk);
+    }
 
     Ok((status, resp_headers, resp_bytes).into_response())
 }

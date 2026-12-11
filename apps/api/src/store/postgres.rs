@@ -805,6 +805,27 @@ impl ProjectStore for PgProjectStore {
         })
     }
 
+    fn fail_stale_active_deployments(&self, reason: &str) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let result = sqlx::query(
+                r#"
+                UPDATE deployments
+                SET status = 'failed',
+                    finished_at = NOW(),
+                    failure_reason = COALESCE(failure_reason, $1)
+                WHERE status IN ('queued', 'deploying', 'verifying', 'rolling_back')
+                "#,
+            )
+            .bind(reason)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(result.rows_affected())
+        })
+    }
+
     fn create_build(&self, build: Build) -> BoxFuture<'_, Result<Build, ApiError>> {
         Box::pin(async move {
             let row = sqlx::query_as::<_, BuildRow>(

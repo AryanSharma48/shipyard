@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { toast } from 'sonner';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
@@ -10,8 +10,12 @@ const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
 export function AuthCallbackPage() {
   const navigate = useNavigate();
   const { setCredentials, clearCredentials } = useAuthStore();
+  const exchangedRef = useRef(false);
 
   useEffect(() => {
+    if (exchangedRef.current) return;
+    exchangedRef.current = true;
+
     const searchParams = new URLSearchParams(window.location.search);
     const code = searchParams.get('code');
 
