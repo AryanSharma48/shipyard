@@ -144,12 +144,9 @@ pub async fn execute_deployment(
 pub async fn execute_rollback(
     store: &Arc<dyn ProjectStore>,
     adapter: &Arc<dyn RuntimeAdapter>,
-    deployment_id: Uuid,
+    deployment: Deployment,
 ) -> Result<Deployment, ApiError> {
-    let deployment = store.get_deployment(deployment_id).await?.ok_or_else(|| {
-        ApiError::NotFound(format!("Deployment with ID '{deployment_id}' not found"))
-    })?;
-
+    let deployment_id = deployment.id;
     let previous_healthy = store
         .list_deployments_by_project(deployment.project_id)
         .await?

@@ -75,6 +75,6 @@ pub async fn rollback_deployment(
     get_owned_project(&state, existing.project_id, auth_user.as_deref()).await?;
 
     let rolled_back =
-        crate::orchestrator::execute_rollback(&state.store, &state.adapter, id).await?;
+        crate::orchestrator::execute_rollback(&state.store, &state.adapter, existing).await?;
     Ok(Json(rolled_back))
 }

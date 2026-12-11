@@ -54,6 +54,8 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+pub const MAX_PROJECT_NAME_LEN: usize = 63;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     pub id: Uuid,
@@ -61,7 +63,7 @@ pub struct Project {
     pub repo_url: String,
     pub default_branch: String,
     pub root_dir: Option<String>,
-    #[serde(default)]
+    pub owner_github_id: Option<i64>,
     pub owner_username: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -83,6 +85,11 @@ impl CreateProjectRequest {
                 "Project name cannot be empty".to_string(),
             ));
         }
+        if self.name.trim().chars().count() > MAX_PROJECT_NAME_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "Project name cannot exceed {MAX_PROJECT_NAME_LEN} characters"
+            )));
+        }
 
         if self.repo_url.trim().is_empty() {
             return Err(ApiError::BadRequest(
@@ -98,7 +105,6 @@ impl CreateProjectRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateProjectRequest {
-    #[serde(default)]
     pub name: Option<String>,
     pub default_branch: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_root_dir")]
@@ -107,12 +113,17 @@ pub struct UpdateProjectRequest {
 
 impl UpdateProjectRequest {
     pub fn validate(&self) -> Result<(), ApiError> {
-        if let Some(name) = &self.name
-            && name.trim().is_empty()
-        {
-            return Err(ApiError::BadRequest(
-                "Project name cannot be empty".to_string(),
-            ));
+        if let Some(name) = &self.name {
+            if name.trim().is_empty() {
+                return Err(ApiError::BadRequest(
+                    "Project name cannot be empty".to_string(),
+                ));
+            }
+            if name.trim().chars().count() > MAX_PROJECT_NAME_LEN {
+                return Err(ApiError::BadRequest(format!(
+                    "Project name cannot exceed {MAX_PROJECT_NAME_LEN} characters"
+                )));
+            }
         }
 
         if let Some(branch) = &self.default_branch

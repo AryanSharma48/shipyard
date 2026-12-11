@@ -259,12 +259,7 @@ pub async fn github_oauth_callback(
         email,
     };
 
-    if let Err(err) = state.store.upsert_user(&user).await {
-        eprintln!(
-            "Warning: failed to persist GitHub user {}: {err}",
-            user.username
-        );
-    }
+    state.store.upsert_user(&user).await?;
 
     let jwt = sign_jwt(&user, jwt_secret, JWT_TTL_SECS)?;
     let exchange_code = state.auth_sessions.issue_exchange_code(jwt, user);

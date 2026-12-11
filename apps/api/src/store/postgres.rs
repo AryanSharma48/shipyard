@@ -1,3 +1,4 @@
+use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
@@ -26,6 +27,7 @@ struct ProjectRow {
     repo_url: String,
     default_branch: String,
     root_dir: Option<String>,
+    owner_github_id: Option<i64>,
     owner_username: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -39,6 +41,7 @@ impl From<ProjectRow> for Project {
             repo_url: row.repo_url,
             default_branch: row.default_branch,
             root_dir: row.root_dir,
+            owner_github_id: row.owner_github_id,
             owner_username: row.owner_username,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -272,18 +275,21 @@ fn map_sqlx_error(err: sqlx::Error) -> ApiError {
 impl ProjectStore for PgProjectStore {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
+            let slug = slugify_project_name(&project.name);
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                INSERT INTO projects (id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                RETURNING id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at
+                INSERT INTO projects (id, name, slug, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 "#,
             )
             .bind(project.id)
             .bind(&project.name)
+            .bind(&slug)
             .bind(&project.repo_url)
             .bind(&project.default_branch)
             .bind(&project.root_dir)
+            .bind(project.owner_github_id)
             .bind(&project.owner_username)
             .bind(project.created_at)
             .bind(project.updated_at)
@@ -299,7 +305,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 FROM projects
                 WHERE id = $1
                 "#,
@@ -317,7 +323,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 FROM projects
                 ORDER BY created_at DESC
                 "#,
@@ -332,24 +338,49 @@ impl ProjectStore for PgProjectStore {
 
     fn list_projects_by_owner(
         &self,
-        owner_username: &str,
+        owner_github_id: i64,
     ) -> BoxFuture<'_, Result<Vec<Project>, ApiError>> {
-        let owner = owner_username.to_string();
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 FROM projects
-                WHERE LOWER(owner_username) = LOWER($1)
+                WHERE owner_github_id = $1
                 ORDER BY created_at DESC
                 "#,
             )
-            .bind(&owner)
+            .bind(owner_github_id)
             .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
 
             Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    fn slug_exists(
+        &self,
+        slug: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let slug = slug.to_string();
+        Box::pin(async move {
+            let exists = sqlx::query_scalar::<_, bool>(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM projects
+                    WHERE LOWER(slug) = LOWER($1)
+                      AND ($2::uuid IS NULL OR id <> $2)
+                )
+                "#,
+            )
+            .bind(&slug)
+            .bind(exclude_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(exists)
         })
     }
 
@@ -361,7 +392,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 FROM projects
                 ORDER BY created_at DESC
                 "#,
@@ -391,7 +422,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let existing = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 FROM projects
                 WHERE id = $1
                 "#,
@@ -402,7 +433,9 @@ impl ProjectStore for PgProjectStore {
             .map_err(map_sqlx_error)?
             .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{id}' not found")))?;
 
+            let old_slug = slugify_project_name(&existing.name);
             let next_name = name.unwrap_or(existing.name);
+            let next_slug = slugify_project_name(&next_name);
             let next_branch = default_branch.unwrap_or(existing.default_branch);
             let next_root_dir = match root_dir {
                 Some(new_root) => new_root,
@@ -413,19 +446,36 @@ impl ProjectStore for PgProjectStore {
             let updated = sqlx::query_as::<_, ProjectRow>(
                 r#"
                 UPDATE projects
-                SET name = $2, default_branch = $3, root_dir = $4, updated_at = $5
+                SET name = $2, slug = $3, default_branch = $4, root_dir = $5, updated_at = $6
                 WHERE id = $1
-                RETURNING id, name, repo_url, default_branch, root_dir, owner_username, created_at, updated_at
+                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
                 "#,
             )
             .bind(id)
             .bind(&next_name)
+            .bind(&next_slug)
             .bind(&next_branch)
             .bind(&next_root_dir)
             .bind(now)
             .fetch_one(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
+
+            if old_slug != next_slug {
+                sqlx::query(
+                    r#"
+                    UPDATE deployments
+                    SET target_url = replace(target_url, $2, $3)
+                    WHERE project_id = $1 AND target_url IS NOT NULL
+                    "#,
+                )
+                .bind(id)
+                .bind(format!("/apps/{old_slug}/"))
+                .bind(format!("/apps/{next_slug}/"))
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+            }
 
             Ok(updated.into())
         })

@@ -4,7 +4,8 @@ use crate::auth::AuthUser;
 use crate::builder::{RepoInspection, inspect_github_repo};
 use crate::error::ApiError;
 use crate::models::{
-    CreateProjectRequest, InspectRepoRequest, Project, UpdateProjectRequest, normalize_root_dir,
+    CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, UpdateProjectRequest,
+    normalize_root_dir,
 };
 use axum::{
     Extension, Json,
@@ -24,30 +25,15 @@ pub(crate) async fn get_owned_project(
             ApiError::NotFound(format!("Project with ID '{project_id}' not found"))
         })?;
 
-    if let Some(auth_user) = user {
-        let is_owner = project
-            .owner_username
-            .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case(&auth_user.username));
-        if !is_owner {
-            return Err(ApiError::NotFound(format!(
-                "Project with ID '{project_id}' not found"
-            )));
-        }
+    if let Some(auth_user) = user
+        && project.owner_github_id != Some(auth_user.github_id)
+    {
+        return Err(ApiError::NotFound(format!(
+            "Project with ID '{project_id}' not found"
+        )));
     }
 
     Ok(project)
-}
-
-async fn is_slug_taken(
-    state: &AppState,
-    slug: &str,
-    exclude_id: Option<Uuid>,
-) -> Result<bool, ApiError> {
-    let projects = state.store.list_projects().await?;
-    Ok(projects
-        .iter()
-        .any(|p| Some(p.id) != exclude_id && slugify_project_name(&p.name) == slug))
 }
 
 pub async fn create_project(
@@ -58,6 +44,17 @@ pub async fn create_project(
     payload.validate()?;
     let root_dir = normalize_root_dir(payload.root_dir.as_deref())?;
 
+    if state
+        .store
+        .find_project_by_repo(&payload.repo_url)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Conflict(
+            "Repository is already connected to a project".to_string(),
+        ));
+    }
+
     let base_name = payload.name.trim().to_string();
     let base_slug = slugify_project_name(&base_name);
     if base_slug.is_empty() {
@@ -67,13 +64,17 @@ pub async fn create_project(
     }
 
     let mut final_name = base_name.clone();
-    if is_slug_taken(&state, &base_slug, None).await? {
+    if state.store.slug_exists(&base_slug, None).await? {
         let mut resolved = None;
         for _ in 0..5 {
             let suffix = &Uuid::new_v4().simple().to_string()[..4];
-            let candidate = format!("{base_name}-{suffix}");
+            let suffix_base: String = base_name
+                .chars()
+                .take(MAX_PROJECT_NAME_LEN - suffix.len() - 1)
+                .collect();
+            let candidate = format!("{suffix_base}-{suffix}");
             let candidate_slug = slugify_project_name(&candidate);
-            if !is_slug_taken(&state, &candidate_slug, None).await? {
+            if !state.store.slug_exists(&candidate_slug, None).await? {
                 resolved = Some(candidate);
                 break;
             }
@@ -94,6 +95,7 @@ pub async fn create_project(
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| "main".to_string()),
         root_dir,
+        owner_github_id: auth_user.as_ref().map(|Extension(u)| u.github_id),
         owner_username: auth_user.map(|Extension(u)| u.username),
         created_at: now,
         updated_at: now,
@@ -108,7 +110,7 @@ pub async fn list_projects(
     auth_user: Option<Extension<AuthUser>>,
 ) -> Result<Json<Vec<Project>>, ApiError> {
     let projects = match auth_user {
-        Some(Extension(user)) => state.store.list_projects_by_owner(&user.username).await?,
+        Some(Extension(user)) => state.store.list_projects_by_owner(user.github_id).await?,
         None => state.store.list_projects().await?,
     };
     Ok(Json(projects))
@@ -141,7 +143,7 @@ pub async fn update_project(
                     "Project name must contain at least one letter or digit".to_string(),
                 ));
             }
-            if is_slug_taken(&state, &slug, Some(id)).await? {
+            if state.store.slug_exists(&slug, Some(id)).await? {
                 return Err(ApiError::Conflict(format!(
                     "Project URL '/apps/{slug}' is not available"
                 )));
@@ -170,12 +172,7 @@ pub async fn delete_project(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     get_owned_project(&state, id, auth_user.as_deref()).await?;
-    let deleted = state.store.delete_project(id).await?;
-    if !deleted {
-        return Err(ApiError::NotFound(format!(
-            "Project with ID '{id}' not found"
-        )));
-    }
+    state.store.delete_project(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

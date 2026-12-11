@@ -15,5 +15,6 @@ pub use env_var::{
 };
 pub use environment::Environment;
 pub use project::{
-    CreateProjectRequest, InspectRepoRequest, Project, UpdateProjectRequest, normalize_root_dir,
+    CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, UpdateProjectRequest,
+    normalize_root_dir,
 };

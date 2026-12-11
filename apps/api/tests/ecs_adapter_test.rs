@@ -520,6 +520,7 @@ async fn seed_project_and_build(
         repo_url: format!("https://github.com/acme/{name}"),
         default_branch: "main".to_string(),
         root_dir: None,
+        owner_github_id: None,
         owner_username: None,
         created_at: now,
         updated_at: now,

@@ -672,3 +672,121 @@ async fn test_delete_project_removes_project() {
         .unwrap();
     assert_eq!(get_res.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn test_ownership_follows_github_id_not_username() {
+    let (app, secret) = jwt_app();
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", jwt_for_user("alice", 101, secret)),
+                )
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "owned-app",
+                        "repo_url": "https://github.com/alice/owned-app"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let project_id = response_json(create_res.into_body()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A GitHub rename keeps the same immutable id, so the project stays accessible.
+    let renamed_jwt = jwt_for_user("alice-renamed", 101, secret);
+    let renamed_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .header(header::AUTHORIZATION, format!("Bearer {renamed_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed_list.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(renamed_list.into_body())
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Somebody who later takes the old username must not inherit the project.
+    let impostor_jwt = jwt_for_user("alice", 202, secret);
+    let impostor_get = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{project_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {impostor_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(impostor_get.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_duplicate_repository_is_rejected() {
+    let (app, secret) = jwt_app();
+    let alice_jwt = jwt_for_user("alice", 101, secret);
+    let bob_jwt = jwt_for_user("bob", 202, secret);
+
+    let first_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "shared-api",
+                        "repo_url": "https://github.com/alice/shared-api"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_res.status(), StatusCode::CREATED);
+
+    let second_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "shared-api-copy",
+                        "repo_url": "https://github.com/alice/shared-api.git"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_res.status(), StatusCode::CONFLICT);
+}

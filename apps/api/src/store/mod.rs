@@ -1,5 +1,6 @@
 pub mod postgres;
 
+use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
@@ -25,8 +26,13 @@ pub trait ProjectStore: Send + Sync {
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Project>, ApiError>>;
     fn list_projects_by_owner(
         &self,
-        owner_username: &str,
+        owner_github_id: i64,
     ) -> BoxFuture<'_, Result<Vec<Project>, ApiError>>;
+    fn slug_exists(
+        &self,
+        slug: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>>;
     fn find_project_by_repo(
         &self,
         repo_identifier: &str,
@@ -135,7 +141,16 @@ impl MemoryProjectStore {
 impl ProjectStore for MemoryProjectStore {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
+            let target = Self::normalize_repo_url(&project.repo_url);
             let mut lock = self.projects.write().await;
+            if lock
+                .values()
+                .any(|p| Self::normalize_repo_url(&p.repo_url) == target)
+            {
+                return Err(ApiError::Conflict(
+                    "Repository is already connected to a project".to_string(),
+                ));
+            }
             lock.insert(project.id, project.clone());
             Ok(project)
         })
@@ -159,22 +174,31 @@ impl ProjectStore for MemoryProjectStore {
 
     fn list_projects_by_owner(
         &self,
-        owner_username: &str,
+        owner_github_id: i64,
     ) -> BoxFuture<'_, Result<Vec<Project>, ApiError>> {
-        let owner = owner_username.to_string();
         Box::pin(async move {
             let lock = self.projects.read().await;
             let mut list: Vec<Project> = lock
                 .values()
-                .filter(|p| {
-                    p.owner_username
-                        .as_deref()
-                        .is_some_and(|o| o.eq_ignore_ascii_case(&owner))
-                })
+                .filter(|p| p.owner_github_id == Some(owner_github_id))
                 .cloned()
                 .collect();
             list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
             Ok(list)
+        })
+    }
+
+    fn slug_exists(
+        &self,
+        slug: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let slug = slug.to_string();
+        Box::pin(async move {
+            let lock = self.projects.read().await;
+            Ok(lock
+                .values()
+                .any(|p| Some(p.id) != exclude_id && slugify_project_name(&p.name) == slug))
         })
     }
 
@@ -203,23 +227,40 @@ impl ProjectStore for MemoryProjectStore {
         root_dir: Option<Option<String>>,
     ) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
-            let mut lock = self.projects.write().await;
-            let project = lock
-                .get_mut(&id)
-                .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{id}' not found")))?;
+            let (updated, renamed) = {
+                let mut lock = self.projects.write().await;
+                let project = lock.get_mut(&id).ok_or_else(|| {
+                    ApiError::NotFound(format!("Project with ID '{id}' not found"))
+                })?;
 
-            if let Some(new_name) = name {
-                project.name = new_name;
-            }
-            if let Some(branch) = default_branch {
-                project.default_branch = branch;
-            }
-            if let Some(new_root) = root_dir {
-                project.root_dir = new_root;
-            }
-            project.updated_at = Utc::now();
+                let old_slug = slugify_project_name(&project.name);
+                if let Some(new_name) = name {
+                    project.name = new_name;
+                }
+                if let Some(branch) = default_branch {
+                    project.default_branch = branch;
+                }
+                if let Some(new_root) = root_dir {
+                    project.root_dir = new_root;
+                }
+                project.updated_at = Utc::now();
 
-            Ok(project.clone())
+                let new_slug = slugify_project_name(&project.name);
+                let renamed = (old_slug != new_slug).then_some((old_slug, new_slug));
+                (project.clone(), renamed)
+            };
+
+            if let Some((old_slug, new_slug)) = renamed {
+                let mut deployments = self.deployments.write().await;
+                for deployment in deployments.values_mut() {
+                    if let Some(url) = deployment.target_url.as_mut() {
+                        *url = url
+                            .replace(&format!("/apps/{old_slug}/"), &format!("/apps/{new_slug}/"));
+                    }
+                }
+            }
+
+            Ok(updated)
         })
     }
 
