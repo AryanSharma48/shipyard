@@ -100,6 +100,7 @@ impl NodeDetector {
 
     pub fn detect_with_lockfiles(
         content: &str,
+        has_package_lock: bool,
         has_pnpm_lock: bool,
         has_yarn_lock: bool,
     ) -> Result<NodeProjectConfig, ApiError> {
@@ -122,11 +123,6 @@ impl NodeDetector {
 
             if let Some(pm) = lock_pm {
                 cfg.package_manager = pm;
-                cfg.install_command = match pm {
-                    PackageManager::Npm => "npm ci".to_string(),
-                    PackageManager::Pnpm => "pnpm install --frozen-lockfile".to_string(),
-                    PackageManager::Yarn => "yarn install --frozen-lockfile".to_string(),
-                };
                 if cfg.build_command.is_some() {
                     cfg.build_command = Some(format!("{} run build", pm.as_str()));
                 }
@@ -140,6 +136,15 @@ impl NodeDetector {
                 }
             }
         }
+
+        cfg.install_command = match cfg.package_manager {
+            PackageManager::Npm if has_package_lock => "npm ci".to_string(),
+            PackageManager::Npm => "npm install".to_string(),
+            PackageManager::Pnpm if has_pnpm_lock => "pnpm install --frozen-lockfile".to_string(),
+            PackageManager::Pnpm => "pnpm install".to_string(),
+            PackageManager::Yarn if has_yarn_lock => "yarn install --frozen-lockfile".to_string(),
+            PackageManager::Yarn => "yarn install".to_string(),
+        };
 
         Ok(cfg)
     }
@@ -481,6 +486,7 @@ pub fn detect_from_dir_with_root(
             .map_err(|err| ApiError::Internal(format!("Failed to read package.json: {err}")))?;
         let cfg = NodeDetector::detect_with_lockfiles(
             &pkg_json,
+            target_dir.join("package-lock.json").is_file(),
             target_dir.join("pnpm-lock.yaml").is_file(),
             target_dir.join("yarn.lock").is_file(),
         )?;
@@ -826,6 +832,7 @@ pub async fn detect_runtime_from_github(
         .await?;
         let cfg = NodeDetector::detect_with_lockfiles(
             &pkg,
+            blob_set.contains("package-lock.json"),
             blob_set.contains("pnpm-lock.yaml"),
             blob_set.contains("yarn.lock"),
         )?;

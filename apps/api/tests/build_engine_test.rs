@@ -92,6 +92,40 @@ fn test_node_detector_invalid_json() {
     assert!(err.is_err());
 }
 
+#[test]
+fn test_node_detector_lockfile_install_fallbacks() {
+    let plain_npm = r#"{"name":"site","scripts":{"build":"next build","start":"next start"}}"#;
+
+    let with_lock = NodeDetector::detect_with_lockfiles(plain_npm, true, false, false).unwrap();
+    assert_eq!(with_lock.package_manager, PackageManager::Npm);
+    assert_eq!(with_lock.install_command, "npm ci");
+
+    let without_lock = NodeDetector::detect_with_lockfiles(plain_npm, false, false, false).unwrap();
+    assert_eq!(without_lock.package_manager, PackageManager::Npm);
+    assert_eq!(without_lock.install_command, "npm install");
+    assert!(DockerfileGenerator::generate(&without_lock, None).contains("RUN npm install"));
+
+    let pnpm_no_lock = r#"{"name":"site","packageManager":"pnpm@9.0.0"}"#;
+    let pnpm_cfg = NodeDetector::detect_with_lockfiles(pnpm_no_lock, false, false, false).unwrap();
+    assert_eq!(pnpm_cfg.package_manager, PackageManager::Pnpm);
+    assert_eq!(pnpm_cfg.install_command, "pnpm install");
+
+    let yarn_no_lock = r#"{"name":"site","packageManager":"yarn@4.0.0"}"#;
+    let yarn_cfg = NodeDetector::detect_with_lockfiles(yarn_no_lock, false, false, false).unwrap();
+    assert_eq!(yarn_cfg.package_manager, PackageManager::Yarn);
+    assert_eq!(yarn_cfg.install_command, "yarn install");
+
+    let dir = std::env::temp_dir().join(format!("shipyard-no-lock-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), plain_npm).unwrap();
+    let detected = detect_from_dir(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    match detected {
+        DetectedRuntime::Node(cfg) => assert_eq!(cfg.install_command, "npm install"),
+        other => panic!("Expected Node runtime, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn test_build_worker_end_to_end_success() {
     let store = Arc::new(MemoryProjectStore::new());
