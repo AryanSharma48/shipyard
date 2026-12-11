@@ -13,13 +13,17 @@ function suggestNameFromRepoUrl(url: string): string {
   return parts[parts.length - 1] || '';
 }
 
+function initialRepoUrlFromSearch(): string {
+  return new URLSearchParams(window.location.search).get('repo_url')?.trim() ?? '';
+}
+
 export function NewProjectPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const [repoUrl, setRepoUrl] = useState('');
+  const [repoUrl, setRepoUrl] = useState(initialRepoUrlFromSearch);
   const [branch, setBranch] = useState('main');
-  const [name, setName] = useState('');
+  const [name, setName] = useState(() => suggestNameFromRepoUrl(initialRepoUrlFromSearch()));
   const [rootDir, setRootDir] = useState<string>('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
 

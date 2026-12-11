@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { formatRelativeTime, shortSha } from '@/lib/utils';
+import { api } from '@/services/api';
 
 describe('auth store', () => {
   beforeEach(() => {
@@ -17,7 +18,6 @@ describe('auth store', () => {
     });
 
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
-    expect(useAuthStore.getState().isDemoMode).toBe(false);
     expect(useAuthStore.getState().accessToken).toBe('jwt-token-123');
     expect(useAuthStore.getState().user?.username).toBe('aryan');
 
@@ -26,12 +26,11 @@ describe('auth store', () => {
     expect(useAuthStore.getState().accessToken).toBeNull();
     expect(useAuthStore.getState().user).toBeNull();
   });
+});
 
-  it('activates demo mode with demo operator identity', () => {
-    useAuthStore.getState().enterDemoMode();
-    expect(useAuthStore.getState().isAuthenticated).toBe(true);
-    expect(useAuthStore.getState().isDemoMode).toBe(true);
-    expect(useAuthStore.getState().user?.username).toBe('shipyard-demo');
+describe('api.appUrl', () => {
+  it('slugifies project names consistently with the backend proxy', () => {
+    expect(api.appUrl('My Cool API')).toMatch(/\/apps\/my-cool-api\/$/);
   });
 });
 

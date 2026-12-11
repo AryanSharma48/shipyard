@@ -1,6 +1,5 @@
 import { API_BASE_URL, apiClient } from '@/lib/axios';
-import { demoApi } from '@/lib/demo-data';
-import { useAuthStore, type GithubUser } from '@/lib/store/auth.store';
+import type { GithubUser } from '@/lib/store/auth.store';
 
 export interface HealthResponse {
   status: string;
@@ -12,6 +11,7 @@ export interface Project {
   repo_url: string;
   default_branch: string;
   root_dir: string | null;
+  owner_username: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -24,6 +24,7 @@ export interface CreateProjectRequest {
 }
 
 export interface UpdateProjectRequest {
+  name?: string;
   default_branch?: string;
   root_dir?: string | null;
 }
@@ -131,95 +132,79 @@ const PUBLIC_BASE_URL = (
   import.meta.env.VITE_SHIPYARD_PUBLIC_BASE_URL ?? API_BASE_URL
 ).replace(/\/$/, '');
 
-const isDemo = () => useAuthStore.getState().isDemoMode;
-
 export const api = {
   oauthGithubUrl: () => `${API_BASE_URL}/oauth/github`,
   exchangeOAuthCode: async (code: string) =>
     (await apiClient.post<{ token: string; user: GithubUser }>('/auth/exchange', { code })).data,
-  health: async () => (isDemo() ? demoApi.health() : (await apiClient.get<HealthResponse>('/health')).data),
+  health: async () => (await apiClient.get<HealthResponse>('/health')).data,
   me: async () => (await apiClient.get<GithubUser>('/auth/me')).data,
   logout: async () => {
-    if (isDemo()) return;
     await apiClient.post('/auth/logout');
   },
 
   // Projects
-  listProjects: async () =>
-    isDemo() ? demoApi.listProjects() : (await apiClient.get<Project[]>('/projects')).data,
-  getProject: async (id: string) =>
-    isDemo() ? demoApi.getProject(id) : (await apiClient.get<Project>(`/projects/${id}`)).data,
+  listProjects: async () => (await apiClient.get<Project[]>('/projects')).data,
+  getProject: async (id: string) => (await apiClient.get<Project>(`/projects/${id}`)).data,
   createProject: async (data: CreateProjectRequest) =>
-    isDemo() ? demoApi.createProject(data) : (await apiClient.post<Project>('/projects', data)).data,
+    (await apiClient.post<Project>('/projects', data)).data,
   updateProject: async (id: string, data: UpdateProjectRequest) =>
-    isDemo()
-      ? demoApi.updateProject(id, data)
-      : (await apiClient.patch<Project>(`/projects/${id}`, data)).data,
+    (await apiClient.patch<Project>(`/projects/${id}`, data)).data,
+  deleteProject: async (id: string) => {
+    await apiClient.delete(`/projects/${id}`);
+  },
   inspectRepo: async (data: InspectRepoRequest) =>
-    isDemo()
-      ? demoApi.inspectRepo(data)
-      : (await apiClient.post<RepoInspection>('/projects/inspect', data)).data,
+    (await apiClient.post<RepoInspection>('/projects/inspect', data)).data,
 
   // Deployments
   listProjectDeployments: async (projectId: string) =>
-    isDemo()
-      ? demoApi.listProjectDeployments(projectId)
-      : (await apiClient.get<Deployment[]>(`/projects/${projectId}/deployments`)).data,
+    (await apiClient.get<Deployment[]>(`/projects/${projectId}/deployments`)).data,
   getDeployment: async (id: string) =>
     (await apiClient.get<Deployment>(`/deployments/${id}`)).data,
   rollbackDeployment: async (id: string) =>
-    isDemo()
-      ? demoApi.rollbackDeployment(id)
-      : (await apiClient.post<Deployment>(`/deployments/${id}/rollback`, {})).data,
+    (await apiClient.post<Deployment>(`/deployments/${id}/rollback`, {})).data,
 
   // Builds & Build Logs
   listProjectBuilds: async (projectId: string) =>
-    isDemo()
-      ? demoApi.listProjectBuilds(projectId)
-      : (await apiClient.get<Build[]>(`/projects/${projectId}/builds`)).data,
+    (await apiClient.get<Build[]>(`/projects/${projectId}/builds`)).data,
   triggerProjectBuild: async (projectId: string, data: TriggerBuildRequest = {}) =>
-    isDemo()
-      ? demoApi.triggerProjectBuild(projectId, data)
-      : (await apiClient.post<Build>(`/projects/${projectId}/builds`, data)).data,
+    (await apiClient.post<Build>(`/projects/${projectId}/builds`, data)).data,
   getBuild: async (id: string) => (await apiClient.get<Build>(`/builds/${id}`)).data,
   getBuildLogs: async (id: string) =>
-    isDemo() ? demoApi.getBuildLogs(id) : (await apiClient.get<BuildLog>(`/builds/${id}/logs`)).data,
+    (await apiClient.get<BuildLog>(`/builds/${id}/logs`)).data,
 
   // Runtime Logs (CloudWatch)
   getProjectRuntimeLogs: async (
     projectId: string,
     params: { environment?: string; limit?: number; filter?: string } = {},
   ) =>
-    isDemo()
-      ? demoApi.getProjectRuntimeLogs(projectId, params.environment ?? 'production')
-      : (
-          await apiClient.get<ProjectRuntimeLogsResponse>(`/projects/${projectId}/logs`, {
-            params,
-          })
-        ).data,
+    (
+      await apiClient.get<ProjectRuntimeLogsResponse>(`/projects/${projectId}/logs`, {
+        params,
+      })
+    ).data,
 
   // Environment Variables
   listEnvVars: async (projectId: string, environment = 'production') =>
-    isDemo()
-      ? demoApi.listEnvVars(projectId, environment)
-      : (
-          await apiClient.get<ProjectEnvVarsResponse>(`/projects/${projectId}/env`, {
-            params: { environment },
-          })
-        ).data,
+    (
+      await apiClient.get<ProjectEnvVarsResponse>(`/projects/${projectId}/env`, {
+        params: { environment },
+      })
+    ).data,
   upsertEnvVars: async (projectId: string, data: UpsertEnvVarsRequest) =>
-    isDemo()
-      ? demoApi.upsertEnvVars(projectId, data)
-      : (await apiClient.put<ProjectEnvVarsResponse>(`/projects/${projectId}/env`, data)).data,
+    (await apiClient.put<ProjectEnvVarsResponse>(`/projects/${projectId}/env`, data)).data,
   deleteEnvVar: async (projectId: string, key: string, environment = 'production') => {
-    if (isDemo()) {
-      await demoApi.deleteEnvVar(projectId, key, environment);
-      return;
-    }
     await apiClient.delete(`/projects/${projectId}/env/${encodeURIComponent(key)}`, {
       params: { environment },
     });
   },
 
-  appUrl: (projectRef: string) => `${PUBLIC_BASE_URL}/apps/${projectRef}/`,
+  appUrl: (projectRef: string) => {
+    const slug =
+      projectRef
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || projectRef;
+    return `${PUBLIC_BASE_URL}/apps/${slug}/`;
+  },
 };

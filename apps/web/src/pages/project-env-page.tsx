@@ -14,11 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { Skeleton } from '@/components/common/skeleton';
 import { queryKeys } from '@/lib/queryKeys';
 import { formatRelativeTime } from '@/lib/utils';
 import { api } from '@/services/api';
 
 const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ENV_SKELETONS = [1, 2, 3];
 
 interface DraftRow {
   id: string;
@@ -210,8 +212,8 @@ export function ProjectEnvPage() {
       <div className="rounded-lg border border-border bg-panel overflow-hidden">
         {envQuery.isLoading ? (
           <div className="p-6 space-y-3">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="h-9 rounded bg-border/50" />
+            {ENV_SKELETONS.map((i) => (
+              <Skeleton key={i} className="h-9 w-full" />
             ))}
           </div>
         ) : envQuery.isError ? (
@@ -319,7 +321,7 @@ export function ProjectEnvPage() {
                           type="button"
                           onClick={() => deleteMutation.mutate(item.key)}
                           disabled={deleteMutation.isPending}
-                          className="inline-flex items-center gap-1 rounded bg-accent px-2 py-1 text-xs font-medium text-white hover:opacity-90 cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded bg-status-failed px-2 py-1 text-xs font-medium text-white hover:opacity-90 cursor-pointer"
                         >
                           <Check className="h-3 w-3" />
                           <span>Confirm</span>
@@ -333,11 +335,11 @@ export function ProjectEnvPage() {
                         </button>
                       </div>
                     ) : (
-                      <button
+                        <button
                         type="button"
                         onClick={() => setConfirmDeleteKey(item.key)}
                         title={`Delete ${item.key}`}
-                        className="rounded border border-border p-1.5 text-muted hover:border-accent/40 hover:text-accent cursor-pointer"
+                        className="rounded border border-border p-1.5 text-muted hover:border-status-failed/40 hover:text-status-failed cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

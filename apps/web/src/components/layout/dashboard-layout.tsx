@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
-import { FolderGit2, LayoutGrid, LogOut, Plus } from 'lucide-react';
+import { FolderGit2, Home, LayoutGrid, LogOut, Plus } from 'lucide-react';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
+import { Skeleton } from '@/components/common/skeleton';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { cn } from '@/lib/utils';
@@ -10,7 +11,7 @@ import { api } from '@/services/api';
 export function DashboardLayout() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const { user, isDemoMode, clearCredentials } = useAuthStore();
+  const { user, clearCredentials } = useAuthStore();
 
   const healthQuery = useQuery({
     queryKey: queryKeys.health(),
@@ -59,14 +60,17 @@ export function DashboardLayout() {
             />
             <span>{healthQuery.isLoading ? 'Checking API' : apiHealthy ? 'API Online' : 'API Offline'}</span>
           </div>
-          {isDemoMode && (
-            <span className="rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">
-              Demo Mode
-            </span>
-          )}
         </div>
 
         <div className="flex items-center gap-3">
+          <Link
+            to="/"
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:text-foreground hover:border-foreground/30 transition-opacity"
+            title="Back to landing page"
+          >
+            <Home className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Home</span>
+          </Link>
           {user && (
             <div className="flex items-center gap-2 text-sm">
               {user.avatar_url ? (
@@ -133,8 +137,8 @@ export function DashboardLayout() {
               <div className="space-y-1">
                 {projectsQuery.isLoading ? (
                   <div className="space-y-2 px-2.5">
-                    <div className="h-4 w-28 rounded bg-border/60" />
-                    <div className="h-4 w-24 rounded bg-border/60" />
+                    <Skeleton className="h-4 w-28" />
+                    <Skeleton className="h-4 w-24" />
                   </div>
                 ) : projectsQuery.data && projectsQuery.data.length > 0 ? (
                   projectsQuery.data.map((project) => (

@@ -5,6 +5,7 @@ import { ExternalLink, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
+import { LogViewer, rawContentToLogLines } from '@/components/logs/log-viewer';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
 import { api, type Deployment } from '@/services/api';
@@ -181,7 +182,7 @@ export function ProjectDeploymentsPage() {
                     type="button"
                     disabled={rollbackMutation.isPending}
                     onClick={() => rollbackMutation.mutate(selected.id)}
-                    className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
+                    className="rounded-md bg-status-failed px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
                   >
                     {rollbackMutation.isPending ? 'Rolling back...' : 'Confirm Rollback'}
                   </button>
@@ -200,7 +201,7 @@ export function ProjectDeploymentsPage() {
           </div>
 
           {selected.failure_reason && (
-            <div className="rounded-md border border-accent/30 bg-accent/5 p-3 text-xs text-accent font-mono">
+            <div className="rounded-md border border-status-failed/30 bg-status-failed/5 p-3 text-xs text-status-failed font-mono">
               {selected.failure_reason}
             </div>
           )}
@@ -233,21 +234,20 @@ export function ProjectDeploymentsPage() {
           </dl>
 
           {/* Linked Build Log Preview */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-foreground">Build Logs</span>
-              {logsQuery.data?.truncated && (
-                <span className="text-status-deploying">Truncated at 128 KB</span>
-              )}
-            </div>
-            <pre className="rounded-md border border-border bg-[#0d0d0f] text-[#f5f5f4] p-4 text-xs font-mono overflow-x-auto max-h-80 leading-relaxed whitespace-pre-wrap">
-              {!selected.build_id
+          <LogViewer
+            title="Build Logs"
+            subtitle={selected.build_id ? shortSha(selected.commit_sha) : undefined}
+            lines={rawContentToLogLines(logsQuery.data?.content ?? '')}
+            truncated={logsQuery.data?.truncated ?? false}
+            isLoading={Boolean(selected.build_id) && logsQuery.isLoading}
+            emptyMessage={
+              !selected.build_id
                 ? 'No build attached to this deployment.'
-                : logsQuery.isLoading
-                  ? 'Loading build logs...'
-                  : logsQuery.data?.content || 'No build log output recorded yet.'}
-            </pre>
-          </div>
+                : 'No build log output recorded yet.'
+            }
+            maxHeightClass="max-h-80"
+            downloadFilename={`shipyard-deploy-${shortSha(selected.commit_sha)}.log`}
+          />
         </div>
       )}
     </div>

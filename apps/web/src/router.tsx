@@ -82,8 +82,8 @@ const authLayoutRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: '_auth',
   beforeLoad: () => {
-    const { isAuthenticated } = useAuthStore.getState();
-    if (!isAuthenticated) {
+    const { isAuthenticated, accessToken } = useAuthStore.getState();
+    if (!isAuthenticated || !accessToken) {
       throw redirect({ to: '/login' });
     }
   },

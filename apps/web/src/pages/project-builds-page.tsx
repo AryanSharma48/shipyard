@@ -10,13 +10,15 @@ import {
   Play,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
 import { LogViewer, rawContentToLogLines } from '@/components/logs/log-viewer';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
 import { api, type Build } from '@/services/api';
 
-const ACTIVE_BUILD_STATUSES = new Set(['Queued', 'Building']);
+const ACTIVE_BUILD_STATUSES = new Set(['queued', 'building']);
+const BUILD_SKELETONS = [1, 2, 3];
 
 function formatDuration(start?: string | null, end?: string | null): string | null {
   if (!start || !end) return null;
@@ -40,7 +42,7 @@ export function ProjectBuildsPage() {
     queryFn: () => api.listProjectBuilds(projectId),
     refetchInterval: (query) => {
       const items = query.state.data ?? [];
-      return items.some((b) => ACTIVE_BUILD_STATUSES.has(b.status)) ? 5000 : false;
+      return items.some((b) => ACTIVE_BUILD_STATUSES.has(b.status.toLowerCase())) ? 5000 : false;
     },
   });
 
@@ -52,7 +54,7 @@ export function ProjectBuildsPage() {
     queryFn: () => api.getBuildLogs(selected!.id),
     enabled: Boolean(selected?.id),
     refetchInterval: () =>
-      selected && ACTIVE_BUILD_STATUSES.has(selected.status) ? 5000 : false,
+      selected && ACTIVE_BUILD_STATUSES.has(selected.status.toLowerCase()) ? 5000 : false,
   });
 
   const triggerBuildMutation = useMutation({
@@ -72,11 +74,14 @@ export function ProjectBuildsPage() {
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-5 space-y-2">
-          {[1, 2, 3].map((i) => (
-            <div key={i} className="h-20 rounded-lg border border-border bg-panel p-4" />
+          {BUILD_SKELETONS.map((i) => (
+            <div key={i} className="h-20 rounded-lg border border-border bg-panel p-4 space-y-2.5">
+              <Skeleton className="h-4 w-24" />
+              <Skeleton className="h-3 w-36" />
+            </div>
           ))}
         </div>
-        <div className="lg:col-span-7 h-96 rounded-lg border border-border bg-panel p-6" />
+        <Skeleton className="lg:col-span-7 h-96 rounded-lg border border-border" />
       </div>
     );
   }

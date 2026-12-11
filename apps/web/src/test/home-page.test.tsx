@@ -75,7 +75,12 @@ describe('HomePage (Sky Tear Shipyard revamp)', () => {
   });
 
   it('links to /dashboard when authenticated', () => {
-    useAuthStore.getState().enterDemoMode();
+    useAuthStore.getState().setCredentials('test-jwt', {
+      github_id: 42,
+      username: 'aryan',
+      avatar_url: null,
+      email: null,
+    });
     render(<HomePage />);
 
     expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/dashboard');
