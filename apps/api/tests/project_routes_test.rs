@@ -357,3 +357,318 @@ async fn test_inspect_project_repo_endpoint() {
     assert_eq!(body2["root_deployable"], true);
     assert_eq!(body2["suggested_root_dir"], ".");
 }
+
+fn jwt_for_user(username: &str, github_id: i64, secret: &str) -> String {
+    use shipyard_api::auth::{AuthUser, sign_jwt};
+    let user = AuthUser {
+        github_id,
+        username: username.to_string(),
+        avatar_url: None,
+        email: None,
+    };
+    sign_jwt(&user, secret, 3600).unwrap()
+}
+
+fn jwt_app() -> (axum::Router, &'static str) {
+    use shipyard_api::auth::OAuthConfig;
+    let secret = "phase1-test-jwt-secret";
+    let state = AppState::in_memory().with_oauth_config(OAuthConfig {
+        jwt_secret: Some(secret.to_string()),
+        ..OAuthConfig::default()
+    });
+    (create_app(state), secret)
+}
+
+#[tokio::test]
+async fn test_project_ownership_isolation_across_users() {
+    let (app, secret) = jwt_app();
+    let alice_jwt = jwt_for_user("alice", 101, secret);
+    let bob_jwt = jwt_for_user("bob", 202, secret);
+
+    // Alice creates a project
+    let create_req = Request::builder()
+        .uri("/projects")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+        .body(Body::from(
+            serde_json::json!({
+                "name": "alice-service",
+                "repo_url": "https://github.com/alice/service"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = response_json(create_res.into_body()).await;
+    assert_eq!(created["owner_username"], "alice");
+    let project_id = created["id"].as_str().unwrap();
+
+    // Alice sees it in GET /projects; Bob sees an empty list
+    let alice_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_list.status(), StatusCode::OK);
+    let alice_items = response_json(alice_list.into_body()).await;
+    assert_eq!(alice_items.as_array().unwrap().len(), 1);
+
+    let bob_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_list.status(), StatusCode::OK);
+    let bob_items = response_json(bob_list.into_body()).await;
+    assert_eq!(bob_items.as_array().unwrap().len(), 0);
+
+    // Bob cannot GET, PATCH, DELETE, or inspect builds/env/logs on Alice's project
+    for (method, uri, body) in [
+        ("GET", format!("/projects/{project_id}"), None),
+        (
+            "PATCH",
+            format!("/projects/{project_id}"),
+            Some(r#"{"default_branch":"dev"}"#),
+        ),
+        ("DELETE", format!("/projects/{project_id}"), None),
+        ("GET", format!("/projects/{project_id}/builds"), None),
+        ("GET", format!("/projects/{project_id}/env"), None),
+        ("GET", format!("/projects/{project_id}/logs"), None),
+    ] {
+        let mut builder = Request::builder()
+            .uri(uri)
+            .method(method)
+            .header(header::AUTHORIZATION, format!("Bearer {bob_jwt}"));
+        let req = if let Some(json_body) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            builder.body(Body::from(json_body)).unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "{method} should return 404 for non-owner"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_create_project_auto_suffixes_duplicate_url_slug() {
+    let (app, secret) = jwt_app();
+    let alice_jwt = jwt_for_user("alice", 101, secret);
+    let bob_jwt = jwt_for_user("bob", 202, secret);
+
+    let first_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "my-api",
+                        "repo_url": "https://github.com/alice/my-api"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_res.status(), StatusCode::CREATED);
+    let first = response_json(first_res.into_body()).await;
+    assert_eq!(first["name"], "my-api");
+
+    // Bob creates a project with the same name -> auto-suffixed to avoid /apps/my-api collision
+    let second_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "my-api",
+                        "repo_url": "https://github.com/bob/my-api"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_res.status(), StatusCode::CREATED);
+    let second = response_json(second_res.into_body()).await;
+    let second_name = second["name"].as_str().unwrap();
+    assert_ne!(second_name, "my-api");
+    assert!(second_name.starts_with("my-api-"));
+    assert_eq!(second_name.len(), "my-api-".len() + 4);
+}
+
+#[tokio::test]
+async fn test_rename_project_rejects_url_collision_and_allows_unique_rename() {
+    let (app, secret) = jwt_app();
+    let alice_jwt = jwt_for_user("alice", 101, secret);
+
+    let res_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "my-api",
+                        "repo_url": "https://github.com/alice/api-a"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_a.status(), StatusCode::CREATED);
+
+    let res_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "other-api",
+                        "repo_url": "https://github.com/alice/api-b"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_b.status(), StatusCode::CREATED);
+    let proj_b = response_json(res_b.into_body()).await;
+    let id_b = proj_b["id"].as_str().unwrap();
+
+    // Renaming Project B to "My Api" collides with /apps/my-api -> 409 Conflict
+    let collide_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{id_b}"))
+                .method("PATCH")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({ "name": "My Api" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(collide_res.status(), StatusCode::CONFLICT);
+    let collide_body = response_json(collide_res.into_body()).await;
+    assert!(
+        collide_body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not available")
+    );
+
+    // Renaming Project B to a unique name succeeds
+    let rename_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{id_b}"))
+                .method("PATCH")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({ "name": "my-api-v2" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename_res.status(), StatusCode::OK);
+    let renamed = response_json(rename_res.into_body()).await;
+    assert_eq!(renamed["name"], "my-api-v2");
+}
+
+#[tokio::test]
+async fn test_delete_project_removes_project() {
+    let (app, secret) = jwt_app();
+    let alice_jwt = jwt_for_user("alice", 101, secret);
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "temp-app",
+                        "repo_url": "https://github.com/alice/temp-app"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = response_json(create_res.into_body()).await;
+    let id = created["id"].as_str().unwrap();
+
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{id}"))
+                .method("DELETE")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+    let get_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::NOT_FOUND);
+}

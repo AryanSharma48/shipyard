@@ -1,11 +1,13 @@
 use crate::AppState;
+use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
     EnvScopeQuery, MaskedEnvVar, ProjectEnvVarsResponse, UpsertEnvVarsRequest,
     normalize_environment, validate_env_key,
 };
+use crate::routes::projects::get_owned_project;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -13,6 +15,7 @@ use uuid::Uuid;
 
 pub async fn upsert_project_env_vars(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
     Query(query): Query<EnvScopeQuery>,
     Json(payload): Json<UpsertEnvVarsRequest>,
@@ -26,11 +29,7 @@ pub async fn upsert_project_env_vars(
             .or(query.environment.as_deref()),
     )?;
 
-    state
-        .store
-        .get_project(project_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{project_id}' not found")))?;
+    get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
     let saved = state
         .store
@@ -48,16 +47,13 @@ pub async fn upsert_project_env_vars(
 
 pub async fn list_project_env_vars(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
     Query(query): Query<EnvScopeQuery>,
 ) -> Result<Json<ProjectEnvVarsResponse>, ApiError> {
     let env = normalize_environment(query.environment.as_deref())?;
 
-    state
-        .store
-        .get_project(project_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{project_id}' not found")))?;
+    get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
     let vars = state.store.list_env_vars(project_id, &env).await?;
     let variables = vars.iter().map(MaskedEnvVar::from_env_var).collect();
@@ -71,17 +67,14 @@ pub async fn list_project_env_vars(
 
 pub async fn delete_project_env_var(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path((project_id, key)): Path<(Uuid, String)>,
     Query(query): Query<EnvScopeQuery>,
 ) -> Result<StatusCode, ApiError> {
     let env = normalize_environment(query.environment.as_deref())?;
     validate_env_key(&key)?;
 
-    state
-        .store
-        .get_project(project_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{project_id}' not found")))?;
+    get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
     let deleted = state.store.delete_env_var(project_id, &env, &key).await?;
 

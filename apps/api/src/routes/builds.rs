@@ -1,9 +1,11 @@
 use crate::AppState;
+use crate::auth::AuthUser;
 use crate::builder::{parse_github_owner_repo, validate_commit_sha, validate_git_ref};
 use crate::error::ApiError;
 use crate::models::{Build, BuildLog, BuildStatus};
+use crate::routes::projects::get_owned_project;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
@@ -19,6 +21,7 @@ pub struct TriggerBuildRequest {
 
 pub async fn get_build(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Build>, ApiError> {
     let build = state
@@ -27,18 +30,27 @@ pub async fn get_build(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Build with ID '{id}' not found")))?;
 
+    if let Some(user) = auth_user.as_deref() {
+        get_owned_project(&state, build.project_id, Some(user)).await?;
+    }
+
     Ok(Json(build))
 }
 
 pub async fn get_build_logs(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<BuildLog>, ApiError> {
-    state
+    let build = state
         .store
         .get_build(id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Build with ID '{id}' not found")))?;
+
+    if let Some(user) = auth_user.as_deref() {
+        get_owned_project(&state, build.project_id, Some(user)).await?;
+    }
 
     let logs = state
         .store
@@ -56,14 +68,10 @@ pub async fn get_build_logs(
 
 pub async fn list_project_builds(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
 ) -> Result<Json<Vec<Build>>, ApiError> {
-    // Verify project exists
-    state
-        .store
-        .get_project(project_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{project_id}' not found")))?;
+    get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
     let builds = state.store.list_builds_by_project(project_id).await?;
     Ok(Json(builds))
@@ -71,13 +79,11 @@ pub async fn list_project_builds(
 
 pub async fn trigger_project_build(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
     payload: Option<Json<TriggerBuildRequest>>,
 ) -> Result<(StatusCode, Json<Build>), ApiError> {
-    let project =
-        state.store.get_project(project_id).await?.ok_or_else(|| {
-            ApiError::NotFound(format!("Project with ID '{project_id}' not found"))
-        })?;
+    let project = get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
     let req = payload.map(|Json(p)| p).unwrap_or_default();
 

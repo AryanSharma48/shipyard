@@ -267,6 +267,7 @@ async fn test_build_worker_automated_deployment_success() {
         repo_url: "https://github.com/org/auto-deploy-app".to_string(),
         default_branch: "main".to_string(),
         root_dir: None,
+        owner_username: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -340,6 +341,7 @@ async fn test_build_worker_automated_deployment_adapter_failure() {
         repo_url: "https://github.com/org/failing-deploy-app".to_string(),
         default_branch: "main".to_string(),
         root_dir: None,
+        owner_username: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };

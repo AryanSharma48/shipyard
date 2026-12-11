@@ -1,5 +1,6 @@
 pub mod postgres;
 
+use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
     Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
@@ -22,6 +23,10 @@ pub trait ProjectStore: Send + Sync {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>>;
     fn get_project(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Project>, ApiError>>;
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Project>, ApiError>>;
+    fn list_projects_by_owner(
+        &self,
+        owner_username: &str,
+    ) -> BoxFuture<'_, Result<Vec<Project>, ApiError>>;
     fn find_project_by_repo(
         &self,
         repo_identifier: &str,
@@ -29,9 +34,12 @@ pub trait ProjectStore: Send + Sync {
     fn update_project(
         &self,
         id: Uuid,
+        name: Option<String>,
         default_branch: Option<String>,
         root_dir: Option<Option<String>>,
     ) -> BoxFuture<'_, Result<Project, ApiError>>;
+    fn delete_project(&self, id: Uuid) -> BoxFuture<'_, Result<bool, ApiError>>;
+    fn upsert_user(&self, user: &AuthUser) -> BoxFuture<'_, Result<(), ApiError>>;
 
     fn create_deployment(
         &self,
@@ -149,6 +157,27 @@ impl ProjectStore for MemoryProjectStore {
         })
     }
 
+    fn list_projects_by_owner(
+        &self,
+        owner_username: &str,
+    ) -> BoxFuture<'_, Result<Vec<Project>, ApiError>> {
+        let owner = owner_username.to_string();
+        Box::pin(async move {
+            let lock = self.projects.read().await;
+            let mut list: Vec<Project> = lock
+                .values()
+                .filter(|p| {
+                    p.owner_username
+                        .as_deref()
+                        .is_some_and(|o| o.eq_ignore_ascii_case(&owner))
+                })
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            Ok(list)
+        })
+    }
+
     fn find_project_by_repo(
         &self,
         repo_identifier: &str,
@@ -169,6 +198,7 @@ impl ProjectStore for MemoryProjectStore {
     fn update_project(
         &self,
         id: Uuid,
+        name: Option<String>,
         default_branch: Option<String>,
         root_dir: Option<Option<String>>,
     ) -> BoxFuture<'_, Result<Project, ApiError>> {
@@ -178,6 +208,9 @@ impl ProjectStore for MemoryProjectStore {
                 .get_mut(&id)
                 .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{id}' not found")))?;
 
+            if let Some(new_name) = name {
+                project.name = new_name;
+            }
             if let Some(branch) = default_branch {
                 project.default_branch = branch;
             }
@@ -188,6 +221,43 @@ impl ProjectStore for MemoryProjectStore {
 
             Ok(project.clone())
         })
+    }
+
+    fn delete_project(&self, id: Uuid) -> BoxFuture<'_, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let removed = {
+                let mut lock = self.projects.write().await;
+                lock.remove(&id).is_some()
+            };
+            if removed {
+                self.deployments
+                    .write()
+                    .await
+                    .retain(|_, d| d.project_id != id);
+                let removed_build_ids: Vec<Uuid> = {
+                    let mut builds = self.builds.write().await;
+                    let ids: Vec<Uuid> = builds
+                        .iter()
+                        .filter(|(_, b)| b.project_id == id)
+                        .map(|(bid, _)| *bid)
+                        .collect();
+                    builds.retain(|_, b| b.project_id != id);
+                    ids
+                };
+                if !removed_build_ids.is_empty() {
+                    let mut logs = self.build_logs.write().await;
+                    for bid in removed_build_ids {
+                        logs.remove(&bid);
+                    }
+                }
+                self.env_vars.write().await.retain(|(pid, _), _| *pid != id);
+            }
+            Ok(removed)
+        })
+    }
+
+    fn upsert_user(&self, _user: &AuthUser) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     fn create_deployment(

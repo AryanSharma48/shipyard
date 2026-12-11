@@ -187,7 +187,9 @@ pub fn create_app(state: AppState) -> Router {
         )
         .route(
             "/projects/{id}",
-            get(routes::projects::get_project).patch(routes::projects::update_project),
+            get(routes::projects::get_project)
+                .patch(routes::projects::update_project)
+                .delete(routes::projects::delete_project),
         )
         .route(
             "/projects/{id}/env",

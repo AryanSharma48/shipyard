@@ -67,6 +67,7 @@ async fn test_pg_migrations_and_project_crud_and_repo_lookup() {
         repo_url: format!("https://github.com/{repo_slug}.git"),
         default_branch: "main".to_string(),
         root_dir: None,
+        owner_username: None,
         created_at: now,
         updated_at: now,
     };
@@ -112,6 +113,7 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
         ),
         default_branch: "main".to_string(),
         root_dir: None,
+        owner_username: None,
         created_at: now,
         updated_at: now,
     };
@@ -264,6 +266,7 @@ async fn test_pg_control_plane_restart_durability() {
                 ),
                 default_branch: "main".to_string(),
                 root_dir: None,
+                owner_username: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -374,6 +377,7 @@ async fn test_pg_project_env_vars_crud_and_isolation() {
             ),
             default_branch: "main".to_string(),
             root_dir: None,
+            owner_username: None,
             created_at: now,
             updated_at: now,
         })

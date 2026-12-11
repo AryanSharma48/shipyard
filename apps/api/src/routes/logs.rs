@@ -1,9 +1,11 @@
 use crate::AppState;
 use crate::adapter::ecs::ecs_service_name;
+use crate::auth::AuthUser;
 use crate::aws::{AwsCredentials, AwsSigV4Client};
 use crate::error::ApiError;
+use crate::routes::projects::get_owned_project;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
@@ -40,14 +42,11 @@ pub struct ProjectRuntimeLogsResponse {
 
 pub async fn get_project_logs(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
     Query(query): Query<ProjectLogsQuery>,
 ) -> Result<Json<ProjectRuntimeLogsResponse>, ApiError> {
-    state
-        .store
-        .get_project(project_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{project_id}' not found")))?;
+    get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 
     let environment = query
         .environment

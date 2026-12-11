@@ -61,6 +61,8 @@ pub struct Project {
     pub repo_url: String,
     pub default_branch: String,
     pub root_dir: Option<String>,
+    #[serde(default)]
+    pub owner_username: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -96,6 +98,8 @@ impl CreateProjectRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateProjectRequest {
+    #[serde(default)]
+    pub name: Option<String>,
     pub default_branch: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_root_dir")]
     pub root_dir: Option<Option<String>>,
@@ -103,6 +107,14 @@ pub struct UpdateProjectRequest {
 
 impl UpdateProjectRequest {
     pub fn validate(&self) -> Result<(), ApiError> {
+        if let Some(name) = &self.name
+            && name.trim().is_empty()
+        {
+            return Err(ApiError::BadRequest(
+                "Project name cannot be empty".to_string(),
+            ));
+        }
+
         if let Some(branch) = &self.default_branch
             && branch.trim().is_empty()
         {

@@ -307,6 +307,7 @@ async fn test_env_vars_protected_by_api_key_guard() {
             repo_url: "https://github.com/example/guarded-app".to_string(),
             default_branch: "main".to_string(),
             root_dir: None,
+            owner_username: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         })
