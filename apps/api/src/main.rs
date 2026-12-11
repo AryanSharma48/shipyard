@@ -111,7 +111,8 @@ async fn main() {
         && !ecr_url.trim().is_empty()
     {
         let runner = CodeBuildContainerRunner::from_env(ecr_url.trim())
-            .expect("Failed to configure CodeBuildContainerRunner");
+            .expect("Failed to configure CodeBuildContainerRunner")
+            .with_store(state.store.clone());
         println!("Configured AWS CodeBuild -> ECR container runner");
         BuildWorker::with_runner(
             state.store.clone(),

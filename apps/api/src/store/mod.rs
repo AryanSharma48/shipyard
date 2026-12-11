@@ -113,6 +113,16 @@ pub trait ProjectStore: Send + Sync {
         lines: &[String],
     ) -> BoxFuture<'_, Result<BuildLog, ApiError>>;
     fn get_build_logs(&self, build_id: Uuid) -> BoxFuture<'_, Result<Option<BuildLog>, ApiError>>;
+    fn set_build_log_stream(
+        &self,
+        build_id: Uuid,
+        log_group: String,
+        log_stream: String,
+    ) -> BoxFuture<'_, Result<(), ApiError>>;
+    fn get_build_log_stream(
+        &self,
+        build_id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<(String, String)>, ApiError>>;
 
     /// Atomically claim a webhook delivery. Returns `false` when it was already claimed.
     fn claim_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>>;
@@ -143,6 +153,7 @@ pub struct MemoryProjectStore {
     deployments: Arc<RwLock<HashMap<Uuid, Deployment>>>,
     builds: Arc<RwLock<HashMap<Uuid, Build>>>,
     build_logs: Arc<RwLock<HashMap<Uuid, BuildLog>>>,
+    build_log_streams: Arc<RwLock<HashMap<Uuid, (String, String)>>>,
     processed_deliveries: Arc<RwLock<HashSet<String>>>,
     env_vars: Arc<RwLock<EnvVarScopeMap>>,
 }
@@ -154,6 +165,7 @@ impl MemoryProjectStore {
             deployments: Arc::new(RwLock::new(HashMap::new())),
             builds: Arc::new(RwLock::new(HashMap::new())),
             build_logs: Arc::new(RwLock::new(HashMap::new())),
+            build_log_streams: Arc::new(RwLock::new(HashMap::new())),
             processed_deliveries: Arc::new(RwLock::new(HashSet::new())),
             env_vars: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -606,6 +618,29 @@ impl ProjectStore for MemoryProjectStore {
     fn get_build_logs(&self, build_id: Uuid) -> BoxFuture<'_, Result<Option<BuildLog>, ApiError>> {
         Box::pin(async move {
             let lock = self.build_logs.read().await;
+            Ok(lock.get(&build_id).cloned())
+        })
+    }
+
+    fn set_build_log_stream(
+        &self,
+        build_id: Uuid,
+        log_group: String,
+        log_stream: String,
+    ) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            let mut lock = self.build_log_streams.write().await;
+            lock.insert(build_id, (log_group, log_stream));
+            Ok(())
+        })
+    }
+
+    fn get_build_log_stream(
+        &self,
+        build_id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<(String, String)>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.build_log_streams.read().await;
             Ok(lock.get(&build_id).cloned())
         })
     }

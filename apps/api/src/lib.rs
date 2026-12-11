@@ -19,6 +19,7 @@ use axum::{
     routing::{any, delete, get, post, put},
 };
 use queue::JobQueue;
+use routes::builds::LiveBuildLogCache;
 use std::sync::Arc;
 use store::ProjectStore;
 use tower_http::cors::CorsLayer;
@@ -37,6 +38,7 @@ pub struct AppState {
     pub ecs_log_group_name: String,
     pub cloudwatch_logs_endpoint: Option<String>,
     pub aws_credentials: Option<AwsCredentials>,
+    pub live_build_logs: Arc<LiveBuildLogCache>,
 }
 
 impl AppState {
@@ -60,6 +62,7 @@ impl AppState {
                 .unwrap_or_else(|| "/ecs/shipyard-apps".to_string()),
             cloudwatch_logs_endpoint: None,
             aws_credentials: None,
+            live_build_logs: Arc::new(LiveBuildLogCache::new()),
         }
     }
 

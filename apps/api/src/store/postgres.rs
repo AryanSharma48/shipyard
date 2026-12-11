@@ -1047,6 +1047,57 @@ impl ProjectStore for PgProjectStore {
         })
     }
 
+    fn set_build_log_stream(
+        &self,
+        build_id: Uuid,
+        log_group: String,
+        log_stream: String,
+    ) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                UPDATE builds
+                SET log_group = $2, log_stream = $3
+                WHERE id = $1
+                "#,
+            )
+            .bind(build_id)
+            .bind(log_group)
+            .bind(log_stream)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(())
+        })
+    }
+
+    fn get_build_log_stream(
+        &self,
+        build_id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<(String, String)>, ApiError>> {
+        Box::pin(async move {
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                r#"
+                SELECT log_group, log_stream
+                FROM builds
+                WHERE id = $1
+                "#,
+            )
+            .bind(build_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.and_then(|(g, s)| match (g, s) {
+                (Some(group), Some(stream)) if !group.is_empty() && !stream.is_empty() => {
+                    Some((group, stream))
+                }
+                _ => None,
+            }))
+        })
+    }
+
     fn claim_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>> {
         let key = delivery_id.to_string();
         Box::pin(async move {

@@ -339,6 +339,59 @@ impl AwsSigV4Client {
 
         Ok(lines)
     }
+
+    /// Fetches a single page of new CloudWatch log events starting from `next_token` (or head).
+    /// Returns `(new_lines, next_forward_token)` so live pollers only transfer deltas.
+    pub async fn fetch_cloudwatch_log_chunk(
+        &self,
+        logs_endpoint: &str,
+        log_group: &str,
+        log_stream: &str,
+        next_token: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), ApiError> {
+        if log_group.trim().is_empty() || log_stream.trim().is_empty() {
+            return Ok((Vec::new(), next_token.map(str::to_string)));
+        }
+
+        let mut payload = serde_json::json!({
+            "logGroupName": log_group,
+            "logStreamName": log_stream,
+            "startFromHead": true,
+        });
+        if let Some(token) = next_token.filter(|t| !t.trim().is_empty()) {
+            payload["nextToken"] = serde_json::Value::String(token.to_string());
+        }
+
+        let response = self
+            .post_json_rpc(
+                logs_endpoint,
+                "logs",
+                "application/x-amz-json-1.1",
+                "Logs_20140328.GetLogEvents",
+                &payload,
+            )
+            .await?;
+
+        let lines = response
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(|events| {
+                events
+                    .iter()
+                    .filter_map(|ev| ev.get("message").and_then(|v| v.as_str()))
+                    .map(|msg| msg.trim_end_matches(['\r', '\n']).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let next_forward_token = response
+            .get("nextForwardToken")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| next_token.map(str::to_string));
+
+        Ok((lines, next_forward_token))
+    }
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, ApiError> {

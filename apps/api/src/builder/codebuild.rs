@@ -4,7 +4,8 @@ use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
 use crate::error::ApiError;
 use crate::models::normalize_root_dir;
 use crate::queue::BuildJob;
-use crate::store::BoxFuture;
+use crate::store::{BoxFuture, ProjectStore};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -51,6 +52,7 @@ pub struct CodeBuildContainerRunner {
     config: CodeBuildConfig,
     ecr_registry: String,
     ecr_repository_name: String,
+    store: Option<Arc<dyn ProjectStore>>,
 }
 
 impl CodeBuildContainerRunner {
@@ -80,7 +82,13 @@ impl CodeBuildContainerRunner {
             config,
             ecr_registry,
             ecr_repository_name,
+            store: None,
         })
+    }
+
+    pub fn with_store(mut self, store: Arc<dyn ProjectStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 
     pub fn from_env(ecr_repository_url: impl Into<String>) -> Result<Self, ApiError> {
@@ -147,7 +155,8 @@ impl CodeBuildContainerRunner {
             "[shipyard] Started AWS CodeBuild execution '{codebuild_id}'"
         ));
 
-        let (status, log_group, log_stream) = self.wait_for_build(&codebuild_id).await?;
+        let (status, log_group, log_stream) =
+            self.wait_for_build(job.build_id, &codebuild_id).await?;
         match self
             .aws
             .fetch_cloudwatch_logs(
@@ -237,9 +246,11 @@ impl CodeBuildContainerRunner {
 
     async fn wait_for_build(
         &self,
+        build_id: Uuid,
         codebuild_id: &str,
     ) -> Result<(String, Option<String>, Option<String>), ApiError> {
         let deadline = Instant::now() + self.config.build_timeout;
+        let mut log_stream_recorded = false;
         loop {
             let resp = self
                 .aws
@@ -257,6 +268,28 @@ impl CodeBuildContainerRunner {
                 ))
             })?;
 
+            let group = build
+                .pointer("/logs/groupName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let stream = build
+                .pointer("/logs/streamName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+
+            // Persist the CloudWatch stream coordinates once so active build logs can stream live.
+            if !log_stream_recorded
+                && let (Some(store), Some(g), Some(s)) = (&self.store, &group, &stream)
+                && store
+                    .set_build_log_stream(build_id, g.clone(), s.clone())
+                    .await
+                    .is_ok()
+            {
+                log_stream_recorded = true;
+            }
+
             let status = build
                 .pointer("/buildStatus")
                 .and_then(|v| v.as_str())
@@ -266,14 +299,6 @@ impl CodeBuildContainerRunner {
                 status.as_str(),
                 "SUCCEEDED" | "FAILED" | "FAULT" | "TIMED_OUT" | "STOPPED"
             ) {
-                let group = build
-                    .pointer("/logs/groupName")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let stream = build
-                    .pointer("/logs/streamName")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
                 return Ok((status, group, stream));
             }
             if Instant::now() >= deadline {

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useParams } from '@tanstack/react-router';
 import {
@@ -20,12 +20,13 @@ import { api, type Build } from '@/services/api';
 const ACTIVE_BUILD_STATUSES = new Set(['queued', 'building']);
 const BUILD_SKELETONS = [1, 2, 3];
 
-function formatDuration(start?: string | null, end?: string | null): string | null {
-  if (!start || !end) return null;
-  const diffSec = Math.max(
-    0,
-    Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000),
-  );
+export function formatDuration(
+  start?: string | null,
+  end?: string | number | null,
+): string | null {
+  if (!start || end == null) return null;
+  const endMs = typeof end === 'number' ? end : new Date(end).getTime();
+  const diffSec = Math.max(0, Math.floor((endMs - new Date(start).getTime()) / 1000));
   if (diffSec < 60) return `${diffSec}s`;
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
@@ -47,14 +48,69 @@ export function ProjectBuildsPage() {
   });
 
   const builds = buildsQuery.data ?? [];
+  const hasActiveBuild = builds.some((b) => ACTIVE_BUILD_STATUSES.has(b.status.toLowerCase()));
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasActiveBuild) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasActiveBuild]);
+
   const selected: Build | undefined = builds.find((b) => b.id === selectedId) ?? builds[0];
+  const isSelectedActive = Boolean(
+    selected && ACTIVE_BUILD_STATUSES.has(selected.status.toLowerCase()),
+  );
+
+  // Tracks incremental line cursor for the currently viewed live build so 5s polls only fetch deltas.
+  const liveCursorRef = useRef<{
+    buildId: string;
+    content: string;
+    offset: number;
+    isLive: boolean;
+  } | null>(null);
 
   const buildLogsQuery = useQuery({
     queryKey: queryKeys.builds.logs(selected?.id ?? ''),
-    queryFn: () => api.getBuildLogs(selected!.id),
+    queryFn: async () => {
+      const id = selected!.id;
+      const cursor = liveCursorRef.current;
+      const useOffset =
+        isSelectedActive && cursor && cursor.buildId === id && cursor.isLive ? cursor.offset : 0;
+
+      const res = await api.getBuildLogs(id, useOffset);
+
+      if (res.is_live) {
+        const mergedContent =
+          useOffset > 0 && cursor
+            ? res.content
+              ? cursor.content
+                ? `${cursor.content}\n${res.content}`
+                : res.content
+              : cursor.content
+            : res.content;
+        liveCursorRef.current = {
+          buildId: id,
+          content: mergedContent,
+          offset: res.next_offset ?? useOffset,
+          isLive: true,
+        };
+        return { ...res, content: mergedContent };
+      }
+
+      // Build just transitioned to finished while we were tailing: fetch full archived snapshot once.
+      const finalLog = useOffset > 0 ? await api.getBuildLogs(id, 0) : res;
+      liveCursorRef.current = {
+        buildId: id,
+        content: finalLog.content,
+        offset: finalLog.next_offset ?? 0,
+        isLive: false,
+      };
+      return finalLog;
+    },
     enabled: Boolean(selected?.id),
-    refetchInterval: () =>
-      selected && ACTIVE_BUILD_STATUSES.has(selected.status.toLowerCase()) ? 5000 : false,
+    refetchInterval: () => (isSelectedActive ? 5000 : false),
   });
 
   const triggerBuildMutation = useMutation({
@@ -120,7 +176,9 @@ export function ProjectBuildsPage() {
     );
   }
 
-  const duration = formatDuration(selected?.started_at, selected?.finished_at);
+  const duration = isSelectedActive
+    ? formatDuration(selected?.started_at ?? selected?.created_at, now)
+    : formatDuration(selected?.started_at, selected?.finished_at);
   const logLines = rawContentToLogLines(buildLogsQuery.data?.content ?? '');
 
   return (
@@ -144,6 +202,10 @@ export function ProjectBuildsPage() {
 
         {builds.map((b) => {
           const isSelected = selected?.id === b.id;
+          const isActive = ACTIVE_BUILD_STATUSES.has(b.status.toLowerCase());
+          const timeLabel = isActive
+            ? (formatDuration(b.started_at ?? b.created_at, now) ?? '0s')
+            : formatRelativeTime(b.created_at);
           return (
             <button
               key={b.id}
@@ -158,7 +220,9 @@ export function ProjectBuildsPage() {
             >
               <div className="flex items-center justify-between gap-2">
                 <StatusBadge status={b.status} />
-                <span className="text-xs text-muted">{formatRelativeTime(b.created_at)}</span>
+                <span className={cn('text-xs text-muted', isActive && 'font-mono tabular-nums')}>
+                  {timeLabel}
+                </span>
               </div>
               <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 font-mono text-foreground">
@@ -184,7 +248,7 @@ export function ProjectBuildsPage() {
                 <div className="flex items-center gap-2">
                   <StatusBadge status={selected.status} />
                   {duration && (
-                    <span className="text-xs font-mono text-muted">{duration}</span>
+                    <span className="text-xs font-mono tabular-nums text-muted">{duration}</span>
                   )}
                 </div>
                 <p className="text-xs text-muted font-mono">Build {selected.id}</p>
@@ -233,11 +297,15 @@ export function ProjectBuildsPage() {
 
           <LogViewer
             title="Build Logs"
-            subtitle={`PostgreSQL · ${shortSha(selected.commit_sha)}`}
+            subtitle={`${buildLogsQuery.data?.is_live ? 'CloudWatch · Live' : 'PostgreSQL'} · ${shortSha(selected.commit_sha)}`}
             lines={logLines}
             truncated={buildLogsQuery.data?.truncated ?? false}
             isLoading={buildLogsQuery.isLoading}
-            emptyMessage="No build logs recorded yet."
+            emptyMessage={
+              isSelectedActive
+                ? 'Waiting for build logs to start streaming...'
+                : 'No build logs recorded yet.'
+            }
             downloadFilename={`shipyard-build-${shortSha(selected.commit_sha)}.log`}
           />
         </div>

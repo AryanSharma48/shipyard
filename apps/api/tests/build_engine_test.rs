@@ -2052,3 +2052,239 @@ async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
     let logs = store.get_build_logs(b_ok_id).await.unwrap().unwrap();
     assert!(logs.content.contains("(root_dir: backend)"));
 }
+
+#[tokio::test]
+async fn test_live_build_logs_cache_offset_and_cold_archive_transition() {
+    use axum::{Json, Router, extract::State, routing::post};
+    use http_body_util::BodyExt;
+    use shipyard_api::aws::AwsCredentials;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    struct MockCwState {
+        calls: Arc<AtomicUsize>,
+        mode: Arc<tokio::sync::Mutex<&'static str>>,
+    }
+
+    async fn mock_cw_handler(
+        State(state): State<MockCwState>,
+        _body: String,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        let mode = *state.mode.lock().await;
+        match mode {
+            "not_found" => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "__type": "ResourceNotFoundException",
+                    "message": "The specified log stream does not exist."
+                })),
+            ),
+            "throttled" => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "__type": "ThrottlingException",
+                    "message": "Rate exceeded"
+                })),
+            ),
+            _ => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "events": [
+                        { "timestamp": 1, "message": "step 1: clone\n" },
+                        { "timestamp": 2, "message": "step 2: docker build\n" }
+                    ],
+                    "nextForwardToken": "tok-2"
+                })),
+            ),
+        }
+    }
+
+    let cw_state = MockCwState {
+        calls: Arc::new(AtomicUsize::new(0)),
+        mode: Arc::new(tokio::sync::Mutex::new("ok")),
+    };
+    let cw_app = Router::new()
+        .route("/", post(mock_cw_handler))
+        .with_state(cw_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, cw_app).await.unwrap();
+    });
+
+    let store = Arc::new(MemoryProjectStore::new());
+    let queue = Arc::new(MemoryJobQueue::new());
+    let creds = AwsCredentials {
+        access_key_id: "AKIA_TEST".to_string(),
+        secret_access_key: "SECRET_TEST".to_string(),
+        session_token: None,
+        region: "us-east-1".to_string(),
+    };
+    let state = AppState::new(
+        store.clone(),
+        Arc::new(MockRuntimeAdapter::new()),
+        queue,
+        "secret".to_string(),
+    )
+    .with_cloudwatch_logs(
+        "/ecs/shipyard-apps",
+        Some(format!("http://{addr}/")),
+        Some(creds),
+    );
+    let app = create_app(state);
+
+    let project_id = Uuid::new_v4();
+    let build_id = Uuid::new_v4();
+    store
+        .create_build(Build {
+            id: build_id,
+            project_id,
+            commit_sha: "live-sha".to_string(),
+            branch: "main".to_string(),
+            status: BuildStatus::Building,
+            image_digest: None,
+            created_at: chrono::Utc::now(),
+            started_at: Some(chrono::Utc::now()),
+            finished_at: None,
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_build_log_stream(
+            build_id,
+            "/aws/codebuild/shipyard".to_string(),
+            "stream-1".to_string(),
+        )
+        .await
+        .unwrap();
+
+    // 1. First live poll fetches from CloudWatch
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/builds/{build_id}/logs"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["is_live"], true);
+    assert_eq!(body["next_offset"], 2);
+    assert_eq!(body["content"], "step 1: clone\nstep 2: docker build");
+    assert_eq!(cw_state.calls.load(Ordering::SeqCst), 1);
+
+    // 2. Immediate second poll with ?offset=1 hits 3s RAM cache (no extra CloudWatch call)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/builds/{build_id}/logs?offset=1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["is_live"], true);
+    assert_eq!(body["next_offset"], 2);
+    assert_eq!(body["content"], "step 2: docker build");
+    assert_eq!(cw_state.calls.load(Ordering::SeqCst), 1);
+
+    // 3. Build finishes -> serves archived Postgres snapshot (no CloudWatch call)
+    store
+        .save_build_logs(
+            build_id,
+            &[
+                "[shipyard] Detected Node.js".to_string(),
+                "step 1: clone".to_string(),
+                "step 2: docker build".to_string(),
+                "[shipyard] Published ECR image".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .update_build_status(
+            build_id,
+            BuildStatus::Succeeded,
+            Some("sha256:abc".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/builds/{build_id}/logs"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["is_live"], false);
+    assert_eq!(body["next_offset"], 4);
+    assert!(
+        body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Published ECR image")
+    );
+    assert_eq!(cw_state.calls.load(Ordering::SeqCst), 1);
+
+    // 4. ResourceNotFoundException / ThrottlingException on a fresh active build degrade softly
+    let build2_id = Uuid::new_v4();
+    store
+        .create_build(Build {
+            id: build2_id,
+            project_id,
+            commit_sha: "live-sha-2".to_string(),
+            branch: "main".to_string(),
+            status: BuildStatus::Building,
+            image_digest: None,
+            created_at: chrono::Utc::now(),
+            started_at: Some(chrono::Utc::now()),
+            finished_at: None,
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_build_log_stream(
+            build2_id,
+            "/aws/codebuild/shipyard".to_string(),
+            "stream-2".to_string(),
+        )
+        .await
+        .unwrap();
+
+    *cw_state.mode.lock().await = "throttled";
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/builds/{build2_id}/logs"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["is_live"], true);
+    assert_eq!(body["content"], "");
+    assert_eq!(body["next_offset"], 0);
+}

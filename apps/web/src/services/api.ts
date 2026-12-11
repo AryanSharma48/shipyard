@@ -87,6 +87,8 @@ export interface BuildLog {
   content: string;
   truncated: boolean;
   updated_at: string;
+  is_live?: boolean;
+  next_offset?: number;
 }
 
 export interface TriggerBuildRequest {
@@ -195,8 +197,12 @@ export const api = {
   triggerProjectBuild: async (projectId: string, data: TriggerBuildRequest = {}) =>
     (await apiClient.post<Build>(`/projects/${projectId}/builds`, data)).data,
   getBuild: async (id: string) => (await apiClient.get<Build>(`/builds/${id}`)).data,
-  getBuildLogs: async (id: string) =>
-    (await apiClient.get<BuildLog>(`/builds/${id}/logs`)).data,
+  getBuildLogs: async (id: string, offset?: number) =>
+    (
+      await apiClient.get<BuildLog>(`/builds/${id}/logs`, {
+        params: offset && offset > 0 ? { offset } : undefined,
+      })
+    ).data,
 
   // Runtime Logs (CloudWatch)
   getProjectRuntimeLogs: async (
