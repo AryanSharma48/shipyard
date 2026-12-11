@@ -1701,8 +1701,18 @@ fn test_inspect_repo_paths_and_local_dir() {
         ]
     );
     // Excluded paths and intermediate container dirs ("apps", "services") should not appear
-    assert!(nested.directories.iter().all(|d| !d.path.contains("node_modules")));
-    assert!(nested.directories.iter().all(|d| d.path != "apps" && d.path != "services"));
+    assert!(
+        nested
+            .directories
+            .iter()
+            .all(|d| !d.path.contains("node_modules"))
+    );
+    assert!(
+        nested
+            .directories
+            .iter()
+            .all(|d| d.path != "apps" && d.path != "services")
+    );
     // Non-deployable top-level dir ("docs") still appears after deployable dirs
     assert_eq!(nested.directories.last().unwrap().path, "docs");
     assert!(!nested.directories.last().unwrap().deployable);
