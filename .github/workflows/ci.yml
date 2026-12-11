@@ -17,6 +17,11 @@ on:
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
   workflow_call:
+    inputs:
+      build_release:
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -41,13 +46,14 @@ jobs:
         run: cargo test --locked
 
       - name: Build Linux release binary
-        if: github.event_name == 'workflow_call'
+        if: inputs.build_release
         run: cargo build --release --locked
 
       - name: Upload release candidate
-        if: github.event_name == 'workflow_call'
+        if: inputs.build_release
         uses: actions/upload-artifact@v4
         with:
           name: shipyard-api-${{ github.sha }}
           path: target/release/shipyard-api
           retention-days: 7
+          if-no-files-found: error
