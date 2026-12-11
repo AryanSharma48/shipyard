@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
 import Lenis from 'lenis';
 import 'lenis/dist/lenis.css';
 import {
@@ -133,6 +133,7 @@ function parseRepoInput(raw: string): ParsedRepo | null {
 }
 
 export function HomePage() {
+  const navigate = useNavigate();
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const [menuOpen, setMenuOpen] = useState(false);
   const [hintHidden, setHintHidden] = useState(false);
@@ -308,6 +309,11 @@ export function HomePage() {
     }
     setRepoError(null);
     setRepoSubmitted(parsed);
+    const canonicalRepoUrl = `https://github.com/${parsed.owner}/${parsed.repo}`;
+    navigate({
+      to: isAuthenticated ? '/projects/new' : '/login',
+      search: { repo_url: canonicalRepoUrl },
+    });
   };
 
   const handleVisualMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -477,8 +483,14 @@ export function HomePage() {
 
               <div className="st-deploy-result" aria-live="polite">
                 {repoSubmitted ? (
-                  <Link to={primaryHref} className="st-deploy-result-link">
-                    {isAuthenticated ? 'Open dashboard' : 'Sign in to deploy'} →
+                  <Link
+                    to={isAuthenticated ? '/projects/new' : '/login'}
+                    search={{
+                      repo_url: `https://github.com/${repoSubmitted.owner}/${repoSubmitted.repo}`,
+                    }}
+                    className="st-deploy-result-link"
+                  >
+                    {isAuthenticated ? 'Continue to New Project' : 'Sign in to deploy'} →
                   </Link>
                 ) : null}
               </div>

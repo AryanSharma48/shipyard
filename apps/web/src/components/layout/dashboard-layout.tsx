@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
-import { FolderGit2, Home, LayoutGrid, LogOut, Plus } from 'lucide-react';
+import { FolderGit2, LayoutGrid, LogOut, Plus } from 'lucide-react';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { Skeleton } from '@/components/common/skeleton';
 import { queryKeys } from '@/lib/queryKeys';
@@ -63,14 +63,6 @@ export function DashboardLayout() {
         </div>
 
         <div className="flex items-center gap-3">
-          <Link
-            to="/"
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:text-foreground hover:border-foreground/30 transition-opacity"
-            title="Back to landing page"
-          >
-            <Home className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Home</span>
-          </Link>
           {user && (
             <div className="flex items-center gap-2 text-sm">
               {user.avatar_url ? (

@@ -8,7 +8,7 @@ import {
 } from '@tanstack/react-router';
 import { DashboardLayout } from '@/components/layout/dashboard-layout';
 import { ProjectLayout } from '@/components/layout/project-layout';
-import { useAuthStore } from '@/lib/store/auth.store';
+import { hasValidSession } from '@/lib/store/auth.store';
 import { HomePage } from '@/pages/home-page';
 import { LoginPage } from '@/pages/login-page';
 import { NotFoundPage } from '@/pages/not-found-page';
@@ -63,12 +63,24 @@ const rootRoute = createRootRoute({
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/',
+  beforeLoad: () => {
+    if (hasValidSession()) {
+      throw redirect({ to: '/dashboard', replace: true });
+    }
+  },
   component: HomePage,
 });
 
 const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/login',
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { repo_url?: string; redirect?: string; error?: string } => ({
+    ...(typeof search.repo_url === 'string' ? { repo_url: search.repo_url } : {}),
+    ...(typeof search.redirect === 'string' ? { redirect: search.redirect } : {}),
+    ...(typeof search.error === 'string' ? { error: search.error } : {}),
+  }),
   component: LoginPage,
 });
 
@@ -81,10 +93,14 @@ const authCallbackRoute = createRoute({
 const authLayoutRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: '_auth',
-  beforeLoad: () => {
-    const { isAuthenticated, accessToken } = useAuthStore.getState();
-    if (!isAuthenticated || !accessToken) {
-      throw redirect({ to: '/login' });
+  beforeLoad: ({ location }) => {
+    if (!hasValidSession()) {
+      const search = new URLSearchParams(location.searchStr);
+      const repoUrl = search.get('repo_url')?.trim();
+      throw redirect({
+        to: '/login',
+        search: repoUrl ? { repo_url: repoUrl } : { redirect: location.href },
+      });
     }
   },
   component: DashboardLayout,
@@ -99,6 +115,9 @@ const dashboardRoute = createRoute({
 const newProjectRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/projects/new',
+  validateSearch: (search: Record<string, unknown>): { repo_url?: string } => ({
+    ...(typeof search.repo_url === 'string' ? { repo_url: search.repo_url } : {}),
+  }),
   component: withSuspense(NewProjectPage),
 });
 

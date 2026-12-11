@@ -226,7 +226,14 @@ export function ProjectSettingsPage() {
               <span className="inline-flex items-center gap-1.5 font-mono">
                 <Folder className="h-3.5 w-3.5" />/{dir.path}
               </span>
-              {rootDir === dir.path && <Check className="h-3.5 w-3.5 text-accent" />}
+              <span className="inline-flex items-center gap-2">
+                <span className="text-muted">
+                  {dir.manifests.length > 0
+                    ? dir.manifests.join(', ')
+                    : dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest')}
+                </span>
+                {rootDir === dir.path && <Check className="h-3.5 w-3.5 text-accent" />}
+              </span>
             </button>
           ))}
         </div>

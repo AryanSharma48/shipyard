@@ -31,7 +31,7 @@ export function AuthCallbackPage() {
         const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
         if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
         const target = saved && saved.startsWith('/') && !saved.startsWith('//') ? saved : '/dashboard';
-        navigate({ to: target, replace: true });
+        navigate({ href: target, replace: true });
       })
       .catch(() => {
         clearCredentials();

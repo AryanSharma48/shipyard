@@ -8,6 +8,20 @@ export interface GithubUser {
   email: string | null;
 }
 
+export function isTokenValid(token: string | null): boolean {
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+    return typeof payload.exp === 'number' && payload.exp * 1000 > Date.now();
+  } catch {
+    return false;
+  }
+}
+
 interface AuthState {
   accessToken: string | null;
   user: GithubUser | null;
@@ -58,3 +72,14 @@ export const useAuthStore = create<AuthState>()(
     },
   ),
 );
+
+export function hasValidSession(): boolean {
+  const { isAuthenticated, accessToken, clearCredentials } = useAuthStore.getState();
+  if (isAuthenticated && isTokenValid(accessToken)) {
+    return true;
+  }
+  if (isAuthenticated || accessToken) {
+    clearCredentials();
+  }
+  return false;
+}

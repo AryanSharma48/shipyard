@@ -287,7 +287,7 @@ const KNOWN_LOCKFILES: &[&str] = &[
     "Pipfile.lock",
 ];
 
-fn is_excluded_top_dir(name: &str) -> bool {
+fn is_excluded_dir(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
             name,
@@ -329,37 +329,66 @@ fn inspect_dir_files(path: &str, file_names: &BTreeSet<String>) -> DetectedDirec
     }
 }
 
-/// Inspects normalized repository blob paths for root manifests/lockfiles and top-level subdirectories.
+/// Inspects normalized repository blob paths recursively for root and nested deployable directories.
 pub fn inspect_repo_paths(repo_url: &str, branch: &str, blob_paths: &[String]) -> RepoInspection {
     let mut root_files = BTreeSet::new();
-    let mut top_dir_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut dir_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut top_dirs: BTreeSet<String> = BTreeSet::new();
 
     for raw in blob_paths {
         let trimmed = raw.trim_start_matches("./").trim_start_matches('/');
         if trimmed.is_empty() {
             continue;
         }
-        match trimmed.split_once('/') {
+        match trimmed.rsplit_once('/') {
             None => {
                 root_files.insert(trimmed.to_string());
             }
-            Some((dir, rest)) => {
-                if is_excluded_top_dir(dir) {
+            Some((dir_path, file_name)) => {
+                let mut segments = dir_path.split('/');
+                let Some(first) = segments.next() else {
+                    continue;
+                };
+                if first.is_empty() || is_excluded_dir(first) {
                     continue;
                 }
-                let entry = top_dir_files.entry(dir.to_string()).or_default();
-                if !rest.is_empty() && !rest.contains('/') {
-                    entry.insert(rest.to_string());
+                if segments.any(|seg| seg.is_empty() || is_excluded_dir(seg)) {
+                    continue;
+                }
+                top_dirs.insert(first.to_string());
+                let entry = dir_files.entry(dir_path.to_string()).or_default();
+                if !file_name.is_empty() {
+                    entry.insert(file_name.to_string());
                 }
             }
         }
     }
 
     let root = inspect_dir_files(".", &root_files);
-    let directories: Vec<DetectedDirectory> = top_dir_files
+    let mut deployable_dirs: Vec<DetectedDirectory> = dir_files
         .iter()
         .map(|(dir, files)| inspect_dir_files(dir, files))
+        .filter(|d| d.deployable)
         .collect();
+
+    let mut non_deployable_top_dirs: Vec<DetectedDirectory> = top_dirs
+        .iter()
+        .filter(|top| {
+            let prefix = format!("{top}/");
+            !deployable_dirs
+                .iter()
+                .any(|d| d.path == **top || d.path.starts_with(&prefix))
+        })
+        .map(|top| {
+            let empty = BTreeSet::new();
+            let files = dir_files.get(top).unwrap_or(&empty);
+            inspect_dir_files(top, files)
+        })
+        .collect();
+
+    let mut directories = Vec::with_capacity(deployable_dirs.len() + non_deployable_top_dirs.len());
+    directories.append(&mut deployable_dirs);
+    directories.append(&mut non_deployable_top_dirs);
 
     let deployable_subdirs: Vec<&DetectedDirectory> =
         directories.iter().filter(|d| d.deployable).collect();
@@ -489,35 +518,46 @@ pub fn detect_from_dir_with_root(
     Err(format_unsupported_root_error(&inspection))
 }
 
-pub fn inspect_local_dir(repo_dir: &Path) -> Result<RepoInspection, ApiError> {
-    let mut blob_paths = Vec::new();
-    let entries = fs::read_dir(repo_dir)
+fn collect_local_blob_paths(
+    dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<String>,
+) -> Result<(), ApiError> {
+    let entries = fs::read_dir(dir)
         .map_err(|err| ApiError::Internal(format!("Failed to read repository directory: {err}")))?;
 
+    let mut had_child = false;
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path();
-        if path.is_file() {
-            blob_paths.push(name);
-        } else if path.is_dir()
-            && !is_excluded_top_dir(&name)
-            && let Ok(sub_entries) = fs::read_dir(&path)
-        {
-            let mut had_child = false;
-            for sub in sub_entries.flatten() {
-                had_child = true;
-                let sub_name = sub.file_name().to_string_lossy().to_string();
-                if sub.path().is_file() {
-                    blob_paths.push(format!("{name}/{sub_name}"));
-                } else if sub.path().is_dir() {
-                    blob_paths.push(format!("{name}/{sub_name}/_"));
-                }
-            }
-            if !had_child {
-                blob_paths.push(format!("{name}/"));
-            }
+        let rel_path = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if file_type.is_file() {
+            had_child = true;
+            out.push(rel_path);
+        } else if file_type.is_dir() && !is_excluded_dir(&name) {
+            had_child = true;
+            let _ = collect_local_blob_paths(&entry.path(), &rel_path, out);
         }
     }
+
+    if !had_child && !rel_prefix.is_empty() {
+        out.push(format!("{rel_prefix}/"));
+    }
+    Ok(())
+}
+
+pub fn inspect_local_dir(repo_dir: &Path) -> Result<RepoInspection, ApiError> {
+    let mut blob_paths = Vec::new();
+    collect_local_blob_paths(repo_dir, "", &mut blob_paths)?;
 
     Ok(inspect_repo_paths(
         &repo_dir.display().to_string(),

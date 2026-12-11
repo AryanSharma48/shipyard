@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { ArrowLeft, Check, Folder, GitBranch, Search } from 'lucide-react';
@@ -21,9 +21,12 @@ export function NewProjectPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const [repoUrl, setRepoUrl] = useState(initialRepoUrlFromSearch);
+  const initialRepoUrl = useRef(initialRepoUrlFromSearch());
+  const autoInspected = useRef(false);
+
+  const [repoUrl, setRepoUrl] = useState(() => initialRepoUrl.current);
   const [branch, setBranch] = useState('main');
-  const [name, setName] = useState(() => suggestNameFromRepoUrl(initialRepoUrlFromSearch()));
+  const [name, setName] = useState(() => suggestNameFromRepoUrl(initialRepoUrl.current));
   const [rootDir, setRootDir] = useState<string>('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
 
@@ -36,7 +39,7 @@ export function NewProjectPage() {
         setName(suggestNameFromRepoUrl(data.repo_url));
       }
       if (data.suggested_root_dir) {
-        setRootDir(data.suggested_root_dir);
+        setRootDir(data.suggested_root_dir === '.' ? '' : data.suggested_root_dir);
       } else if (data.root_deployable) {
         setRootDir('');
       }
@@ -46,6 +49,13 @@ export function NewProjectPage() {
       toast.error(err.response?.data?.error ?? 'Failed to inspect repository.');
     },
   });
+
+  useEffect(() => {
+    if (initialRepoUrl.current && !autoInspected.current) {
+      autoInspected.current = true;
+      inspectMutation.mutate({ repo_url: initialRepoUrl.current });
+    }
+  }, [inspectMutation]);
 
   const createMutation = useMutation({
     mutationFn: api.createProject,
@@ -196,8 +206,8 @@ export function NewProjectPage() {
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-muted">
-                      {dir.has_dockerfile
-                        ? 'Dockerfile'
+                      {dir.manifests.length > 0
+                        ? dir.manifests.join(', ')
                         : dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest')}
                     </span>
                     {rootDir === dir.path && <Check className="h-3.5 w-3.5 text-accent" />}

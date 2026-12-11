@@ -3,7 +3,7 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import { Github } from 'lucide-react';
 import { toast } from 'sonner';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
-import { useAuthStore } from '@/lib/store/auth.store';
+import { hasValidSession, useAuthStore } from '@/lib/store/auth.store';
 import { api } from '@/services/api';
 
 const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
@@ -36,10 +36,10 @@ export function LoginPage() {
       sessionStorage.setItem(POST_LOGIN_REDIRECT_KEY, target);
     }
 
-    if (isAuthenticated) {
+    if (isAuthenticated && hasValidSession()) {
       const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
       if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
-      navigate({ to: saved || '/dashboard', replace: true });
+      navigate({ href: saved || '/dashboard', replace: true });
       return;
     }
 

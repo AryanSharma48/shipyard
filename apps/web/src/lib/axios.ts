@@ -28,7 +28,7 @@ apiClient.interceptors.response.use(
       const isLogout = Boolean(error.config?.url?.includes('/auth/logout'));
       const path = window.location.pathname;
       if (!isLogout && path !== '/login' && path !== '/' && path !== '/auth/callback') {
-        window.location.assign('/login');
+        window.location.assign('/');
       }
     }
     return Promise.reject(error);

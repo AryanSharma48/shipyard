@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { queryKeys } from '@/lib/queryKeys';
-import { useAuthStore } from '@/lib/store/auth.store';
+import { hasValidSession, isTokenValid, useAuthStore } from '@/lib/store/auth.store';
 import { formatRelativeTime, shortSha } from '@/lib/utils';
 import { api } from '@/services/api';
 
@@ -25,6 +25,33 @@ describe('auth store', () => {
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
     expect(useAuthStore.getState().accessToken).toBeNull();
     expect(useAuthStore.getState().user).toBeNull();
+  });
+
+  it('validates JWT expiration and clears expired or malformed sessions', () => {
+    const makeJwt = (payload: Record<string, unknown>) => {
+      const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+      const body = btoa(JSON.stringify(payload));
+      return `${header}.${body}.sig`;
+    };
+    const user = { github_id: 42, username: 'aryan', avatar_url: null, email: null };
+
+    expect(hasValidSession()).toBe(false);
+
+    const futureJwt = makeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 });
+    expect(isTokenValid(futureJwt)).toBe(true);
+    useAuthStore.getState().setCredentials(futureJwt, user);
+    expect(hasValidSession()).toBe(true);
+
+    const expiredJwt = makeJwt({ exp: Math.floor(Date.now() / 1000) - 60 });
+    expect(isTokenValid(expiredJwt)).toBe(false);
+    useAuthStore.getState().setCredentials(expiredJwt, user);
+    expect(hasValidSession()).toBe(false);
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(useAuthStore.getState().accessToken).toBeNull();
+
+    useAuthStore.getState().setCredentials('not-a-jwt', user);
+    expect(hasValidSession()).toBe(false);
+    expect(useAuthStore.getState().accessToken).toBeNull();
   });
 });
 

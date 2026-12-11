@@ -1590,6 +1590,150 @@ fn test_inspect_repo_paths_and_local_dir() {
     assert_eq!(local.directories[0].lockfiles, vec!["yarn.lock"]);
 
     let _ = std::fs::remove_dir_all(&base);
+
+    // 4. Deeply nested monorepo (2+ levels deep) discovers Dockerfile, package.json, requirements.txt
+    //    while skipping excluded directories like node_modules and hidden dirs.
+    let nested = inspect_repo_paths(
+        "https://github.com/acme/deep-monorepo",
+        "main",
+        &[
+            "README.md".to_string(),
+            "apps/backend/api/Dockerfile".to_string(),
+            "apps/frontend/web/package.json".to_string(),
+            "apps/frontend/web/node_modules/pkg/package.json".to_string(),
+            "services/ml/worker/requirements.txt".to_string(),
+            ".github/workflows/ci.yml".to_string(),
+            "docs/architecture/overview.md".to_string(),
+        ],
+    );
+    assert!(!nested.root_deployable);
+    assert!(nested.needs_root_dir_selection);
+    assert_eq!(nested.suggested_root_dir, None);
+    let deployable_paths: Vec<(&str, Option<&str>)> = nested
+        .directories
+        .iter()
+        .filter(|d| d.deployable)
+        .map(|d| (d.path.as_str(), d.runtime.as_deref()))
+        .collect();
+    assert_eq!(
+        deployable_paths,
+        vec![
+            ("apps/backend/api", Some("dockerfile")),
+            ("apps/frontend/web", Some("node")),
+            ("services/ml/worker", Some("python")),
+        ]
+    );
+    // Excluded paths and intermediate container dirs ("apps", "services") should not appear
+    assert!(
+        nested
+            .directories
+            .iter()
+            .all(|d| !d.path.contains("node_modules"))
+    );
+    assert!(
+        nested
+            .directories
+            .iter()
+            .all(|d| d.path != "apps" && d.path != "services")
+    );
+    // Non-deployable top-level dir ("docs") still appears after deployable dirs
+    assert_eq!(nested.directories.last().unwrap().path, "docs");
+    assert!(!nested.directories.last().unwrap().deployable);
+
+    // 5. Local directory inspection also recurses deeply
+    let deep_base = std::env::temp_dir().join(format!("shipyard-deep-inspect-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(deep_base.join("packages/services/billing")).unwrap();
+    std::fs::create_dir_all(deep_base.join("packages/services/billing/node_modules/dep")).unwrap();
+    std::fs::write(
+        deep_base.join("packages/services/billing/requirements.txt"),
+        "fastapi\n",
+    )
+    .unwrap();
+    std::fs::write(
+        deep_base.join("packages/services/billing/node_modules/dep/package.json"),
+        "{}",
+    )
+    .unwrap();
+
+    let deep_local = inspect_local_dir(&deep_base).unwrap();
+    assert_eq!(
+        deep_local.suggested_root_dir.as_deref(),
+        Some("packages/services/billing")
+    );
+    assert_eq!(deep_local.directories.len(), 1);
+    assert_eq!(deep_local.directories[0].path, "packages/services/billing");
+    assert_eq!(
+        deep_local.directories[0].manifests,
+        vec!["requirements.txt"]
+    );
+    let _ = std::fs::remove_dir_all(&deep_base);
+
+    // 4. Deeply nested monorepo (2+ levels deep) discovers Dockerfile, package.json, requirements.txt
+    //    while skipping excluded directories like node_modules and hidden dirs.
+    let nested = inspect_repo_paths(
+        "https://github.com/acme/deep-monorepo",
+        "main",
+        &[
+            "README.md".to_string(),
+            "apps/backend/api/Dockerfile".to_string(),
+            "apps/frontend/web/package.json".to_string(),
+            "apps/frontend/web/node_modules/pkg/package.json".to_string(),
+            "services/ml/worker/requirements.txt".to_string(),
+            ".github/workflows/ci.yml".to_string(),
+            "docs/architecture/overview.md".to_string(),
+        ],
+    );
+    assert!(!nested.root_deployable);
+    assert!(nested.needs_root_dir_selection);
+    assert_eq!(nested.suggested_root_dir, None);
+    let deployable_paths: Vec<(&str, Option<&str>)> = nested
+        .directories
+        .iter()
+        .filter(|d| d.deployable)
+        .map(|d| (d.path.as_str(), d.runtime.as_deref()))
+        .collect();
+    assert_eq!(
+        deployable_paths,
+        vec![
+            ("apps/backend/api", Some("dockerfile")),
+            ("apps/frontend/web", Some("node")),
+            ("services/ml/worker", Some("python")),
+        ]
+    );
+    // Excluded paths and intermediate container dirs ("apps", "services") should not appear
+    assert!(nested.directories.iter().all(|d| !d.path.contains("node_modules")));
+    assert!(nested.directories.iter().all(|d| d.path != "apps" && d.path != "services"));
+    // Non-deployable top-level dir ("docs") still appears after deployable dirs
+    assert_eq!(nested.directories.last().unwrap().path, "docs");
+    assert!(!nested.directories.last().unwrap().deployable);
+
+    // 5. Local directory inspection also recurses deeply
+    let deep_base = std::env::temp_dir().join(format!("shipyard-deep-inspect-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(deep_base.join("packages/services/billing")).unwrap();
+    std::fs::create_dir_all(deep_base.join("packages/services/billing/node_modules/dep")).unwrap();
+    std::fs::write(
+        deep_base.join("packages/services/billing/requirements.txt"),
+        "fastapi\n",
+    )
+    .unwrap();
+    std::fs::write(
+        deep_base.join("packages/services/billing/node_modules/dep/package.json"),
+        "{}",
+    )
+    .unwrap();
+
+    let deep_local = inspect_local_dir(&deep_base).unwrap();
+    assert_eq!(
+        deep_local.suggested_root_dir.as_deref(),
+        Some("packages/services/billing")
+    );
+    assert_eq!(deep_local.directories.len(), 1);
+    assert_eq!(deep_local.directories[0].path, "packages/services/billing");
+    assert_eq!(
+        deep_local.directories[0].manifests,
+        vec!["requirements.txt"]
+    );
+    let _ = std::fs::remove_dir_all(&deep_base);
 }
 
 #[test]
