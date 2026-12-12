@@ -310,11 +310,10 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             let Some(base) = base_url else {
                 return Ok(false);
             };
-            let health_url = format!(
-                "{}{}",
-                base.trim_end_matches('/'),
-                adapter.config.health_check_path
-            );
+            let base_trimmed = base.trim_end_matches('/');
+            let health_url = format!("{base_trimmed}{}", adapter.config.health_check_path);
+            let root_url =
+                (adapter.config.health_check_path != "/").then(|| format!("{base_trimmed}/"));
 
             let attempts = adapter.config.health_check_retries.max(1);
             for attempt in 0..attempts {
@@ -324,9 +323,24 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                     .timeout(Duration::from_secs(10))
                     .send()
                     .await
-                    && resp.status().is_success()
                 {
-                    return Ok(true);
+                    if resp.status().is_success() {
+                        return Ok(true);
+                    }
+
+                    // Apps without /health (or behind global auth) return 4xx; fall back to / and accept any non-5xx.
+                    if resp.status().is_client_error()
+                        && let Some(fallback) = &root_url
+                        && let Ok(root_resp) = adapter
+                            .http
+                            .get(fallback)
+                            .timeout(Duration::from_secs(10))
+                            .send()
+                            .await
+                        && !root_resp.status().is_server_error()
+                    {
+                        return Ok(true);
+                    }
                 }
 
                 if attempt + 1 < attempts {

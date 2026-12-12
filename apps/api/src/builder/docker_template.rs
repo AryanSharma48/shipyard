@@ -165,7 +165,7 @@ impl DockerfileGenerator {
             dockerfile,
             "EXPOSE 3000\n\
             HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
-              CMD wget -qO- http://localhost:3000/health || exit 1\n\
+              CMD node -e \"const s=require('net').connect(3000,'127.0.0.1',()=>{{s.end();process.exit(0)}});s.on('error',()=>process.exit(1))\"\n\
             CMD {formatted_cmd}",
         );
 
@@ -245,7 +245,7 @@ impl DockerfileGenerator {
             USER appuser\n\
             EXPOSE 3000\n\
             HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
-              CMD python -c \"import urllib.request; urllib.request.urlopen('http://localhost:3000/health', timeout=2)\" || exit 1\n\
+              CMD python -c \"import socket; s=socket.create_connection(('127.0.0.1', 3000), timeout=2); s.close()\" || exit 1\n\
             CMD {formatted_cmd}",
         );
 

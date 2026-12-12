@@ -1262,3 +1262,57 @@ async fn test_ecs_ecr_pruner_enforces_25_global_cap_evicting_oldest_non_active_b
     assert!(!ecr.contains_key("sha256:hist2"));
     assert!(!ecr.contains_key("sha256:hist3"));
 }
+
+#[tokio::test]
+async fn test_ecs_health_check_falls_back_to_root_on_4xx_only() {
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let cases = [
+        (StatusCode::NOT_FOUND, StatusCode::OK, true),
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED, true),
+        (
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            false,
+        ),
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK, false),
+    ];
+
+    for (health_status, root_status, expected) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/health", get(move || async move { health_status }))
+            .route("/", get(move || async move { root_status }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let adapter = build_adapter(
+            store.clone(),
+            addr.port(),
+            &format!("http://{addr}"),
+            Duration::from_secs(900),
+        );
+        let deployment = shipyard_api::models::Deployment {
+            id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            build_id: None,
+            environment: "production".to_string(),
+            commit_sha: "sha-fallback".to_string(),
+            target_type: Default::default(),
+            status: DeploymentStatus::Verifying,
+            target_url: Some(format!("http://{addr}")),
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            failure_reason: None,
+        };
+
+        let healthy = adapter.check_health(&deployment).await.unwrap();
+        assert_eq!(
+            healthy, expected,
+            "health={health_status}, root={root_status}"
+        );
+        server.abort();
+    }
+}
