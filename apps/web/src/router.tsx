@@ -9,6 +9,7 @@ import {
 import { DashboardLayout } from '@/components/layout/dashboard-layout';
 import { ProjectLayout } from '@/components/layout/project-layout';
 import { hasValidSession } from '@/lib/store/auth.store';
+import { StatusPage } from '@/components/common/status-page';
 import { HomePage } from '@/pages/home-page';
 import { LoginPage } from '@/pages/login-page';
 import { NotFoundPage } from '@/pages/not-found-page';
@@ -58,6 +59,7 @@ function withSuspense(Component: React.ComponentType) {
 const rootRoute = createRootRoute({
   component: () => <Outlet />,
   notFoundComponent: NotFoundPage,
+  errorComponent: ({ reset }) => <StatusPage code={500} onRetry={reset} />,
 });
 
 const indexRoute = createRoute({
@@ -157,10 +159,31 @@ const projectSettingsRoute = createRoute({
   component: withSuspense(ProjectSettingsPage),
 });
 
+const forbiddenRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/403',
+  component: () => <StatusPage code={403} />,
+});
+
+const serverErrorRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/500',
+  component: () => <StatusPage code={500} />,
+});
+
+const unavailableRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/503',
+  component: () => <StatusPage code={503} />,
+});
+
 const routeTree = rootRoute.addChildren([
   indexRoute,
   loginRoute,
   authCallbackRoute,
+  forbiddenRoute,
+  serverErrorRoute,
+  unavailableRoute,
   authLayoutRoute.addChildren([
     dashboardRoute,
     newProjectRoute,
@@ -177,6 +200,7 @@ const routeTree = rootRoute.addChildren([
 export const router = createRouter({
   routeTree,
   defaultNotFoundComponent: NotFoundPage,
+  defaultErrorComponent: ({ reset }) => <StatusPage code={500} onRetry={reset} />,
   notFoundMode: 'root',
 });
 
