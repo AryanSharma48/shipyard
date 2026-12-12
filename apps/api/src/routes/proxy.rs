@@ -5,8 +5,8 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
+    response::{Html, IntoResponse, Response},
 };
 use serde_json::json;
 use std::sync::OnceLock;
@@ -75,20 +75,38 @@ async fn forward_to_app(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let project = resolve_project(&state, &project_ref).await?;
+    let project = match resolve_project(&state, &project_ref).await {
+        Ok(project) => project,
+        Err(ApiError::NotFound(msg)) => {
+            return Ok(proxy_error_response(
+                &headers,
+                StatusCode::NOT_FOUND,
+                "Boo! App not found!",
+                &format!("No project named '{project_ref}' exists on Shipyard."),
+                msg,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
 
     let Some(upstream) = state
         .adapter
         .resolve_upstream(project.id, "production")
         .await?
     else {
-        return Ok((
+        return Ok(proxy_error_response(
+            &headers,
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": format!("No active runtime service found for project '{}'", project.name)
-            })),
-        )
-            .into_response());
+            "Docked for repairs!",
+            &format!(
+                "Project '{}' has no active deployment running right now.",
+                project.name
+            ),
+            format!(
+                "No active runtime service found for project '{}'",
+                project.name
+            ),
+        ));
     };
 
     let sub_path = rest.trim_start_matches('/');
@@ -123,11 +141,13 @@ async fn forward_to_app(
     let mut upstream_resp = match builder.send().await {
         Ok(resp) => resp,
         Err(err) => {
-            return Ok((
+            return Ok(proxy_error_response(
+                &headers,
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("Upstream container request failed: {err}") })),
-            )
-                .into_response());
+                "Sparks in the hull!",
+                "The app container failed to respond.",
+                format!("Upstream container request failed: {err}"),
+            ));
         }
     };
 
@@ -201,4 +221,150 @@ fn is_hop_by_hop_header(name: &str) -> bool {
             | "host"
             | "content-length"
     )
+}
+
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn proxy_error_response(
+    headers: &HeaderMap,
+    status: StatusCode,
+    title: &str,
+    subtitle: &str,
+    json_message: String,
+) -> Response {
+    if !wants_html(headers) {
+        return (status, Json(json!({ "error": json_message }))).into_response();
+    }
+
+    let code = status.as_u16();
+    let d1 = code / 100;
+    let d3 = code % 10;
+    let home_url = std::env::var("SHIPYARD_APP_DOMAIN")
+        .ok()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("https://{d}"))
+        .unwrap_or_else(|| "/".to_string());
+
+    let html = format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{code} - {title}</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      min-height: 100vh;
+      background: #f7f8fa;
+      color: #14161c;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 4rem 1.5rem;
+      text-align: center;
+    }}
+    .hero {{ display: flex; align-items: center; justify-content: center; gap: 1.25rem; }}
+    .digit {{ font-size: clamp(4rem, 10vw, 6rem); font-weight: 700; line-height: 1; color: rgba(20, 22, 28, 0.65); user-select: none; }}
+    .ghost {{ height: 9rem; width: auto; }}
+    h1 {{ margin-top: 2rem; font-size: clamp(1.75rem, 4vw, 2.25rem); font-weight: 700; letter-spacing: -0.03em; }}
+    p {{ margin-top: 0.75rem; max-width: 28rem; font-size: 1rem; color: #7b7f8a; line-height: 1.5; }}
+    a {{
+      margin-top: 2.5rem;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 0.375rem;
+      background: #2b8bf2;
+      padding: 0.625rem 1.25rem;
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: #ffffff;
+      text-decoration: none;
+    }}
+    a:hover {{ background: #1d74d8; }}
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <span class="digit">{d1}</span>
+    <svg class="ghost" viewBox="0 0 140 180" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Shipyard ghost">
+      <path d="M70 14 C53 14 45 27 44 43 C43 52 40 57 34 55 C26 52 19 60 19 71 C19 82 20 93 17 104 C22 103 26 98 29 94 C31 99 31 107 34 111 C37 106 39 101 41 97 C42 108 42 121 43 132 C45 129 48 125 51 122 C52 134 52 146 56 156 C58 152 60 148 62 145 C64 155 64 166 67 171 C70 165 73 155 75 145 C78 148 80 152 82 155 C85 144 86 133 88 122 C91 125 93 129 95 132 C97 120 97 107 98 96 C101 100 103 105 106 109 C109 105 110 98 112 94 C116 97 120 100 123 99 C121 88 122 76 121 65 C120 53 114 45 106 47 C100 49 97 46 96 39 C94 24 85 14 70 14 Z" fill="#ffffff" stroke="#3f3f46" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+      <ellipse cx="62" cy="41" rx="2.7" ry="5.6" transform="rotate(-4 62 41)" fill="#27272a" />
+      <ellipse cx="77" cy="40" rx="2.8" ry="5.6" transform="rotate(3 77 40)" fill="#27272a" />
+      <ellipse cx="70" cy="52" rx="1.2" ry="1.8" fill="#3f3f46" />
+    </svg>
+    <span class="digit">{d3}</span>
+  </div>
+  <h1>{title}</h1>
+  <p>{subtitle}</p>
+  <a href="{home_url}">Go to Shipyard</a>
+</body>
+</html>"##,
+        code = code,
+        d1 = d1,
+        d3 = d3,
+        title = escape_html(title),
+        subtitle = escape_html(subtitle),
+        home_url = escape_html(&home_url),
+    );
+
+    (status, Html(html)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn proxy_error_response_negotiates_html_and_json() {
+        let mut html_headers = HeaderMap::new();
+        html_headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html,application/xhtml+xml"),
+        );
+        let html_resp = proxy_error_response(
+            &html_headers,
+            StatusCode::NOT_FOUND,
+            "Boo! App not found!",
+            "No project named '<xyz>' exists on Shipyard.",
+            "Project '<xyz>' not found".to_string(),
+        );
+        assert_eq!(html_resp.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(html_resp.into_body(), 64 * 1024).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("Boo! App not found!"));
+        assert!(text.contains("&lt;xyz&gt;"));
+        assert!(!text.contains("<xyz>"));
+
+        let json_headers = HeaderMap::new();
+        let json_resp = proxy_error_response(
+            &json_headers,
+            StatusCode::NOT_FOUND,
+            "Boo! App not found!",
+            "No project named 'xyz' exists on Shipyard.",
+            "Project 'xyz' not found".to_string(),
+        );
+        assert_eq!(json_resp.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(json_resp.into_body(), 64 * 1024).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("\"error\":\"Project 'xyz' not found\""));
+    }
 }
