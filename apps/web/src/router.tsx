@@ -62,11 +62,13 @@ const rootRoute = createRootRoute({
   errorComponent: ({ reset }) => <StatusPage code={500} onRetry={reset} />,
 });
 
+const isMaintenanceMode = () => import.meta.env.VITE_MAINTENANCE_MODE === 'true';
+
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/',
   beforeLoad: () => {
-    if (hasValidSession()) {
+    if (!isMaintenanceMode() && hasValidSession()) {
       throw redirect({ to: '/dashboard', replace: true });
     }
   },
@@ -76,6 +78,11 @@ const indexRoute = createRoute({
 const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/login',
+  beforeLoad: () => {
+    if (isMaintenanceMode()) {
+      throw redirect({ to: '/503', replace: true });
+    }
+  },
   validateSearch: (
     search: Record<string, unknown>,
   ): { repo_url?: string; redirect?: string; error?: string } => ({
@@ -89,6 +96,11 @@ const loginRoute = createRoute({
 const authCallbackRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/auth/callback',
+  beforeLoad: () => {
+    if (isMaintenanceMode()) {
+      throw redirect({ to: '/503', replace: true });
+    }
+  },
   component: withSuspense(AuthCallbackPage),
 });
 
@@ -96,6 +108,9 @@ const authLayoutRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: '_auth',
   beforeLoad: ({ location }) => {
+    if (isMaintenanceMode()) {
+      throw redirect({ to: '/503', replace: true });
+    }
     if (!hasValidSession()) {
       const search = new URLSearchParams(location.searchStr);
       const repoUrl = search.get('repo_url')?.trim();
