@@ -1399,7 +1399,6 @@ async fn test_codebuild_ecr_runner_custom_node_python_and_failure_logs() {
         ecr_endpoint: format!("{base_url}/"),
         logs_endpoint: format!("{base_url}/"),
         github_api_base: base_url,
-        github_token: None,
         poll_interval: Duration::from_millis(10),
         build_timeout: Duration::from_secs(5),
     };
@@ -1999,7 +1998,6 @@ async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
         ecr_endpoint: format!("{base_url}/"),
         logs_endpoint: format!("{base_url}/"),
         github_api_base: base_url,
-        github_token: None,
         poll_interval: Duration::from_millis(10),
         build_timeout: Duration::from_secs(5),
     };

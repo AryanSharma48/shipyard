@@ -1,7 +1,7 @@
 use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
 use crate::models::normalize_root_dir;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -692,15 +692,13 @@ pub fn validate_git_ref(git_ref: &str) -> Result<(), ApiError> {
 async fn fetch_github_tree_blobs(
     http: &reqwest::Client,
     github_api_base: &str,
-    github_token: Option<&str>,
     owner: &str,
     repo: &str,
     git_ref: &str,
 ) -> Result<Vec<String>, ApiError> {
     let base = github_api_base.trim_end_matches('/');
     let tree_url = format!("{base}/repos/{owner}/{repo}/git/trees/{git_ref}?recursive=1");
-    let tree_text =
-        github_get(http, &tree_url, "application/vnd.github+json", github_token).await?;
+    let tree_text = github_get(http, &tree_url, "application/vnd.github+json").await?;
     let tree_json: Value = serde_json::from_str(&tree_text)
         .map_err(|err| ApiError::Internal(format!("Invalid GitHub tree JSON response: {err}")))?;
     let entries = tree_json
@@ -721,7 +719,6 @@ async fn fetch_github_tree_blobs(
 pub async fn inspect_github_repo(
     http: &reqwest::Client,
     github_api_base: &str,
-    github_token: Option<&str>,
     repo_url: &str,
     branch: Option<&str>,
 ) -> Result<RepoInspection, ApiError> {
@@ -735,13 +732,7 @@ pub async fn inspect_github_repo(
         }
         None => {
             let repo_meta_url = format!("{base}/repos/{owner}/{repo}");
-            let meta_text = github_get(
-                http,
-                &repo_meta_url,
-                "application/vnd.github+json",
-                github_token,
-            )
-            .await?;
+            let meta_text = github_get(http, &repo_meta_url, "application/vnd.github+json").await?;
             let meta_json: Value = serde_json::from_str(&meta_text).map_err(|err| {
                 ApiError::Internal(format!("Invalid GitHub repository JSON response: {err}"))
             })?;
@@ -755,8 +746,7 @@ pub async fn inspect_github_repo(
         }
     };
 
-    let blob_paths =
-        fetch_github_tree_blobs(http, base, github_token, &owner, &repo, &resolved_branch).await?;
+    let blob_paths = fetch_github_tree_blobs(http, base, &owner, &repo, &resolved_branch).await?;
 
     Ok(inspect_repo_paths(repo_url, &resolved_branch, &blob_paths))
 }
@@ -766,7 +756,6 @@ pub async fn inspect_github_repo(
 pub async fn detect_runtime_from_github(
     http: &reqwest::Client,
     github_api_base: &str,
-    github_token: Option<&str>,
     owner: &str,
     repo: &str,
     commit_sha: &str,
@@ -774,8 +763,7 @@ pub async fn detect_runtime_from_github(
 ) -> Result<(DetectedRuntime, Option<String>), ApiError> {
     let normalized_root = normalize_root_dir(root_dir)?;
     let base = github_api_base.trim_end_matches('/');
-    let all_blobs =
-        fetch_github_tree_blobs(http, base, github_token, owner, repo, commit_sha).await?;
+    let all_blobs = fetch_github_tree_blobs(http, base, owner, repo, commit_sha).await?;
 
     let scoped_blobs: Vec<String> = match &normalized_root {
         Some(sub) => {
@@ -814,7 +802,6 @@ pub async fn detect_runtime_from_github(
             http,
             &raw_url("Dockerfile"),
             "application/vnd.github.raw+json",
-            github_token,
         )
         .await?;
         if !df.trim().is_empty() {
@@ -827,7 +814,6 @@ pub async fn detect_runtime_from_github(
             http,
             &raw_url("package.json"),
             "application/vnd.github.raw+json",
-            github_token,
         )
         .await?;
         let cfg = NodeDetector::detect_with_lockfiles(
@@ -857,7 +843,6 @@ pub async fn detect_runtime_from_github(
                     http,
                     &raw_url("requirements.txt"),
                     "application/vnd.github.raw+json",
-                    github_token,
                 )
                 .await?,
             )
@@ -870,7 +855,6 @@ pub async fn detect_runtime_from_github(
                     http,
                     &raw_url("pyproject.toml"),
                     "application/vnd.github.raw+json",
-                    github_token,
                 )
                 .await?,
             )
@@ -903,12 +887,7 @@ pub async fn detect_runtime_from_github(
     Err(format_unsupported_root_error(&inspection))
 }
 
-async fn github_get(
-    http: &reqwest::Client,
-    url: &str,
-    accept: &str,
-    github_token: Option<&str>,
-) -> Result<String, ApiError> {
+async fn github_get(http: &reqwest::Client, url: &str, accept: &str) -> Result<String, ApiError> {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static("shipyard-cloud"));
     headers.insert(
@@ -916,12 +895,6 @@ async fn github_get(
         HeaderValue::from_str(accept)
             .map_err(|err| ApiError::Internal(format!("Invalid GitHub Accept header: {err}")))?,
     );
-    if let Some(token) = github_token {
-        let val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|err| {
-            ApiError::Internal(format!("Invalid GitHub Authorization header: {err}"))
-        })?;
-        headers.insert(AUTHORIZATION, val);
-    }
 
     let resp = http
         .get(url)

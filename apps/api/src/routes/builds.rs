@@ -343,14 +343,10 @@ async fn resolve_latest_commit_sha(
     );
 
     let client = crate::aws::default_http_client();
-    let mut req = client
+    let req = client
         .get(&url)
         .header("User-Agent", "shipyard-cloud")
         .header("Accept", "application/vnd.github+json");
-
-    if let Some(token) = &state.github_token {
-        req = req.bearer_auth(token);
-    }
 
     let resp = req
         .send()

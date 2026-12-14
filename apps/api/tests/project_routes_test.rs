@@ -300,7 +300,7 @@ async fn test_inspect_project_repo_endpoint() {
         axum::serve(listener, gh_router).await.unwrap();
     });
 
-    let state = AppState::in_memory().with_github_config(format!("http://{addr}"), None);
+    let state = AppState::in_memory().with_github_config(format!("http://{addr}"));
     let app = create_app(state);
 
     // 1. Auto-resolved default branch on Online-Buzzer monorepo

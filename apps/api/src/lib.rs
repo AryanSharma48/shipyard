@@ -32,7 +32,6 @@ pub struct AppState {
     pub webhook_secret: String,
     pub api_key: Option<String>,
     pub github_api_base: String,
-    pub github_token: Option<String>,
     pub oauth: OAuthConfig,
     pub auth_sessions: Arc<AuthSessionStore>,
     pub ecs_log_group_name: String,
@@ -55,7 +54,6 @@ impl AppState {
             webhook_secret,
             api_key: None,
             github_api_base: "https://api.github.com".to_string(),
-            github_token: None,
             oauth: OAuthConfig::default(),
             auth_sessions: Arc::new(AuthSessionStore::new()),
             ecs_log_group_name: non_empty_env("ECS_LOG_GROUP_NAME")
@@ -95,18 +93,11 @@ impl AppState {
         self
     }
 
-    pub fn with_github_config(
-        mut self,
-        api_base: impl Into<String>,
-        token: Option<String>,
-    ) -> Self {
+    pub fn with_github_config(mut self, api_base: impl Into<String>) -> Self {
         let base = api_base.into().trim().trim_end_matches('/').to_string();
         if !base.is_empty() {
             self.github_api_base = base;
         }
-        self.github_token = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
         self
     }
 

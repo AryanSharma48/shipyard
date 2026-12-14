@@ -49,8 +49,8 @@ async fn trigger_project_build_resolves_commit_from_github_and_enqueues_job() {
     });
 
     let queue = Arc::new(MemoryJobQueue::new());
-    let state = AppState::in_memory_with_queue(queue.clone())
-        .with_github_config(format!("http://{addr}"), None);
+    let state =
+        AppState::in_memory_with_queue(queue.clone()).with_github_config(format!("http://{addr}"));
     let app = create_app(state);
 
     let project = create_test_project(&app).await;

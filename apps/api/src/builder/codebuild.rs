@@ -19,7 +19,6 @@ pub struct CodeBuildConfig {
     pub ecr_endpoint: String,
     pub logs_endpoint: String,
     pub github_api_base: String,
-    pub github_token: Option<String>,
     pub poll_interval: Duration,
     pub build_timeout: Duration,
 }
@@ -37,7 +36,6 @@ impl CodeBuildConfig {
             ecr_endpoint: format!("https://api.ecr.{region}.amazonaws.com/"),
             logs_endpoint: format!("https://logs.{region}.amazonaws.com/"),
             github_api_base: "https://api.github.com".to_string(),
-            github_token: None,
             poll_interval: Duration::from_secs(5),
             build_timeout: Duration::from_secs(960),
         }
@@ -71,10 +69,6 @@ impl CodeBuildContainerRunner {
         let (ecr_registry, ecr_repository_name) =
             parse_ecr_repository_url(&config.ecr_repository_url)?;
         config.github_api_base = config.github_api_base.trim_end_matches('/').to_string();
-        config.github_token = config
-            .github_token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
 
         Ok(Self {
             aws,
@@ -96,8 +90,7 @@ impl CodeBuildContainerRunner {
         let credentials = AwsCredentials::from_env(parse_region_from_ecr_url(&ecr_url).as_deref());
         let project_name = non_empty_env("CODEBUILD_PROJECT_NAME")
             .unwrap_or_else(|| "shipyard-builder".to_string());
-        let mut config = CodeBuildConfig::for_region(&credentials.region, project_name, ecr_url);
-        config.github_token = non_empty_env("GITHUB_TOKEN");
+        let config = CodeBuildConfig::for_region(&credentials.region, project_name, ecr_url);
         Self::new(AwsSigV4Client::new(credentials), config)
     }
 
@@ -114,7 +107,6 @@ impl CodeBuildContainerRunner {
         let (runtime, generated_dockerfile) = detect_runtime_from_github(
             &self.http,
             &self.config.github_api_base,
-            self.config.github_token.as_deref(),
             &owner,
             &repo,
             &job.commit_sha,
@@ -215,9 +207,6 @@ impl CodeBuildContainerRunner {
                 "SHIPYARD_DOCKERFILE_HEX",
                 &hex::encode(df.as_bytes()),
             ));
-        }
-        if let Some(token) = &self.config.github_token {
-            env_vars.push(env_var_json("GITHUB_TOKEN", token));
         }
 
         let payload = serde_json::json!({
@@ -386,17 +375,7 @@ phases:
       - mkdir -p "$SRC_ROOT" && cd "$SRC_ROOT"
       - git init
       - git remote add origin "$REPO_URL"
-      - |
-        if [ -n "${GITHUB_TOKEN:-}" ]; then
-          GIT_ASKPASS_SCRIPT=$(mktemp)
-          printf '#!/bin/sh\necho "%s"\n' "$GITHUB_TOKEN" > "$GIT_ASKPASS_SCRIPT"
-          chmod +x "$GIT_ASKPASS_SCRIPT"
-          export GIT_TERMINAL_PROMPT=0
-          GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 1 origin "$COMMIT_SHA" || GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 50 origin "$BRANCH"
-          rm -f "$GIT_ASKPASS_SCRIPT"
-        else
-          git fetch --depth 1 origin "$COMMIT_SHA" || git fetch --depth 50 origin "$BRANCH"
-        fi
+      - git fetch --depth 1 origin "$COMMIT_SHA" || git fetch --depth 50 origin "$BRANCH"
       - git checkout "$COMMIT_SHA"
   build:
     commands:
