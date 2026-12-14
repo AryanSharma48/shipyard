@@ -144,19 +144,42 @@ pub async fn execute_deployment(
     }
 }
 
-/// Transitions a Failed deployment through `RollingBack -> RolledBack`, restoring the prior healthy release.
+/// Rolls back a deployment:
+/// - `Superseded`: redeploys that release's existing build/commit as a new deployment.
+/// - `Failed`: transitions `RollingBack -> RolledBack`, restoring the prior healthy release.
 pub async fn execute_rollback(
     store: &Arc<dyn ProjectStore>,
     adapter: &Arc<dyn RuntimeAdapter>,
     deployment: Deployment,
 ) -> Result<Deployment, ApiError> {
-    let deployment_id = deployment.id;
-    let previous_healthy = store
-        .find_healthy_deployment(deployment.project_id, &deployment.environment)
-        .await?
-        .filter(|d| d.id != deployment_id);
+    match deployment.status {
+        DeploymentStatus::Superseded => {
+            execute_deployment(
+                store,
+                adapter,
+                deployment.project_id,
+                &deployment.commit_sha,
+                Some(deployment.target_type),
+                deployment.build_id,
+                Some(&deployment.environment),
+            )
+            .await
+        }
+        DeploymentStatus::Failed => {
+            let deployment_id = deployment.id;
+            let previous_healthy = store
+                .find_healthy_deployment(deployment.project_id, &deployment.environment)
+                .await?
+                .filter(|d| d.id != deployment_id);
 
-    rollback_deployment_internal(store, adapter, deployment_id, previous_healthy.as_ref()).await
+            rollback_deployment_internal(store, adapter, deployment_id, previous_healthy.as_ref())
+                .await
+        }
+        other => Err(ApiError::Conflict(format!(
+            "Cannot rollback deployment '{}' from status '{other:?}'",
+            deployment.id
+        ))),
+    }
 }
 
 async fn handle_failure_and_auto_rollback(

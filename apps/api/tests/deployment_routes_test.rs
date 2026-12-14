@@ -5,7 +5,7 @@ use axum::{
 use http_body_util::BodyExt;
 use serde_json::Value;
 use shipyard_api::adapter::MockRuntimeAdapter;
-use shipyard_api::models::{Deployment, DeploymentStatus, TargetType};
+use shipyard_api::models::{Build, BuildStatus, Deployment, DeploymentStatus, TargetType};
 use shipyard_api::{AppState, create_app};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -451,6 +451,223 @@ async fn test_manual_rollback_endpoint_transitions_failed_to_rolled_back() {
         .unwrap();
     let conflict_res = app.oneshot(conflict_req).await.unwrap();
     assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn test_manual_rollback_to_superseded_release_redeploys_and_rejects_healthy() {
+    let state = AppState::in_memory();
+    let app = create_app(state.clone());
+    let project_id = create_test_project(&app).await;
+    let project_uuid = Uuid::parse_str(&project_id).unwrap();
+
+    // Seed a real build for v1 so rollback exercises build_id preservation and validation
+    let v1_build_id = Uuid::new_v4();
+    let now = chrono::Utc::now();
+    state
+        .store
+        .create_build(Build {
+            id: v1_build_id,
+            project_id: project_uuid,
+            commit_sha: "sha-v1".to_string(),
+            branch: "main".to_string(),
+            status: BuildStatus::Succeeded,
+            image_digest: Some("sha256:v1digest".to_string()),
+            created_at: now,
+            started_at: Some(now),
+            finished_at: Some(now),
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Deploy healthy release v1 with build_id
+    let v1_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/deployments")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": project_id,
+                        "commit_sha": "sha-v1",
+                        "build_id": v1_build_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1_res.status(), StatusCode::CREATED);
+    let v1 = response_json(v1_res.into_body()).await;
+    let v1_id = v1["id"].as_str().unwrap().to_string();
+    assert_eq!(v1["status"], "healthy");
+
+    // 2. Deploy healthy release v2 (supersedes v1)
+    let v2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/deployments")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": project_id,
+                        "commit_sha": "sha-v2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_res.status(), StatusCode::CREATED);
+    let v2 = response_json(v2_res.into_body()).await;
+    let v2_id = v2["id"].as_str().unwrap().to_string();
+    assert_eq!(v2["status"], "healthy");
+
+    // 3. Rolling back the currently Healthy release v2 returns 409 Conflict
+    let healthy_conflict_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/deployments/{v2_id}/rollback"))
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(healthy_conflict_res.status(), StatusCode::CONFLICT);
+
+    // 4. Rolling back to Superseded release v1 creates a new Healthy deployment with v1's commit and build_id
+    let rollback_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/deployments/{v1_id}/rollback"))
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rollback_res.status(), StatusCode::OK);
+    let restored = response_json(rollback_res.into_body()).await;
+    assert_eq!(restored["status"], "healthy");
+    assert_eq!(restored["commit_sha"], "sha-v1");
+    assert_eq!(restored["build_id"], v1_build_id.to_string());
+    assert_ne!(restored["id"].as_str().unwrap(), v1_id);
+
+    // 5. Previous healthy release v2 is now superseded
+    let v2_after_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/deployments/{v2_id}"))
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_after_res.status(), StatusCode::OK);
+    let v2_after = response_json(v2_after_res.into_body()).await;
+    assert_eq!(v2_after["status"], "superseded");
+}
+
+#[tokio::test]
+async fn test_manual_rollback_to_superseded_failure_preserves_healthy_release() {
+    let adapter = Arc::new(MockRuntimeAdapter::new());
+    let state = AppState::in_memory_with_adapter(adapter.clone());
+    let app = create_app(state);
+    let project_id = create_test_project(&app).await;
+
+    // 1. Deploy healthy v1, then healthy v2 (superseding v1)
+    let v1_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/deployments")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": project_id,
+                        "commit_sha": "sha-v1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1_res.status(), StatusCode::CREATED);
+    let v1 = response_json(v1_res.into_body()).await;
+    let v1_id = v1["id"].as_str().unwrap().to_string();
+
+    let v2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/deployments")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": project_id,
+                        "commit_sha": "sha-v2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_res.status(), StatusCode::CREATED);
+    let v2 = response_json(v2_res.into_body()).await;
+    let v2_id = v2["id"].as_str().unwrap().to_string();
+
+    // 2. Simulate health verification failure when redeploying v1
+    adapter.set_should_fail_health(true);
+
+    let rollback_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/deployments/{v1_id}/rollback"))
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rollback_res.status(), StatusCode::OK);
+    let attempt = response_json(rollback_res.into_body()).await;
+    assert_eq!(attempt["status"], "rolled_back");
+    assert!(
+        attempt["failure_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Health check verification failed")
+    );
+
+    // 3. Current live release v2 remains Healthy
+    let v2_after_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/deployments/{v2_id}"))
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_after_res.status(), StatusCode::OK);
+    let v2_after = response_json(v2_after_res.into_body()).await;
+    assert_eq!(v2_after["status"], "healthy");
 }
 
 #[tokio::test]

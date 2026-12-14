@@ -60,18 +60,30 @@ export function ProjectDeploymentsPage() {
   const selected: Deployment | undefined =
     deployments.find((d) => d.id === selectedId) ?? deployments[0];
 
-  const isSelectedActive = Boolean(
-    selected && ACTIVE_STATUSES.has(selected.status.toLowerCase()),
-  );
+  const selectedStatus = selected?.status.toLowerCase();
+  const isSelectedActive = Boolean(selectedStatus && ACTIVE_STATUSES.has(selectedStatus));
+  const canRollback = selectedStatus === 'superseded' || selectedStatus === 'failed';
 
   const logsQuery = useBuildLogs(selected?.build_id, isSelectedActive);
 
   const rollbackMutation = useMutation({
     mutationFn: api.rollbackDeployment,
-    onSuccess: () => {
+    onSuccess: (result, requestedId) => {
       queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(projectId) });
       setConfirmRollbackId(null);
-      toast.success('Rollback executed.');
+      setSelectedId(result.id);
+      const status = result.status.toLowerCase();
+      if (result.id !== requestedId) {
+        if (status === 'healthy') {
+          toast.success(`Rolled back to ${shortSha(result.commit_sha)}.`);
+        } else {
+          toast.error(
+            result.failure_reason ? `Rollback failed: ${result.failure_reason}` : 'Rollback failed.',
+          );
+        }
+      } else {
+        toast.success('Rollback executed.');
+      }
     },
     onError: (err: { response?: { data?: { error?: string } } }) => {
       toast.error(err.response?.data?.error ?? 'Rollback failed.');
@@ -169,36 +181,40 @@ export function ProjectDeploymentsPage() {
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
-              {confirmRollbackId === selected.id ? (
-                <>
+            {canRollback && (
+              <div className="flex items-center gap-2">
+                {confirmRollbackId === selected.id ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRollbackId(null)}
+                      className="rounded-md border border-border px-2.5 py-1.5 text-xs text-muted hover:text-foreground cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rollbackMutation.isPending}
+                      onClick={() => rollbackMutation.mutate(selected.id)}
+                      className="rounded-md bg-status-failed px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    >
+                      {rollbackMutation.isPending ? 'Rolling back...' : 'Confirm Rollback'}
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
-                    onClick={() => setConfirmRollbackId(null)}
-                    className="rounded-md border border-border px-2.5 py-1.5 text-xs text-muted hover:text-foreground cursor-pointer"
+                    onClick={() => setConfirmRollbackId(selected.id)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
                   >
-                    Cancel
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>
+                      {selectedStatus === 'superseded' ? 'Rollback to this release' : 'Rollback'}
+                    </span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={rollbackMutation.isPending}
-                    onClick={() => rollbackMutation.mutate(selected.id)}
-                    className="rounded-md bg-status-failed px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                  >
-                    {rollbackMutation.isPending ? 'Rolling back...' : 'Confirm Rollback'}
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmRollbackId(selected.id)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Rollback</span>
-                </button>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
 
           {selected.failure_reason && (
