@@ -6,6 +6,7 @@ export interface GithubUser {
   username: string;
   avatar_url: string | null;
   email: string | null;
+  is_admin?: boolean;
 }
 
 export function isTokenValid(token: string | null): boolean {

@@ -227,6 +227,18 @@ pub fn create_app(state: AppState) -> Router {
         )
         .route("/builds/{id}", get(routes::builds::get_build))
         .route("/builds/{id}/logs", get(routes::builds::get_build_logs))
+        .route(
+            "/admin/access-requests",
+            get(routes::access_requests::list_access_requests),
+        )
+        .route(
+            "/admin/access-requests/{github_id}/approve",
+            post(routes::access_requests::approve_access_request),
+        )
+        .route(
+            "/admin/access-requests/{github_id}/reject",
+            post(routes::access_requests::reject_access_request),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,
@@ -261,6 +273,10 @@ pub fn create_app(state: AppState) -> Router {
         .route("/auth/me", get(routes::auth::me))
         .route("/auth/exchange", post(routes::auth::exchange_oauth_code))
         .route("/auth/logout", post(routes::auth::logout))
+        .route(
+            "/access-requests",
+            post(routes::access_requests::submit_access_request),
+        )
         .route(
             "/webhooks/github",
             post(routes::webhooks::handle_github_webhook),

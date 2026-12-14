@@ -30,7 +30,7 @@ apiClient.interceptors.response.use(
     if (status === 401) {
       useAuthStore.getState().clearCredentials();
       const isLogout = Boolean(error.config?.url?.includes('/auth/logout'));
-      if (!isLogout && path !== '/login' && path !== '/' && path !== '/auth/callback') {
+      if (!isLogout && path !== '/login' && path !== '/' && path !== '/auth/callback' && path !== '/403') {
         window.location.assign('/');
       }
     } else if (status === 403 && method === 'get' && path !== '/403') {

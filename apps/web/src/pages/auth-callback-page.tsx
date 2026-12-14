@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { toast } from 'sonner';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
@@ -6,11 +6,17 @@ import { useAuthStore } from '@/lib/store/auth.store';
 import { api } from '@/services/api';
 
 const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
+const REQUEST_ACCESS_INTENT_KEY = 'shipyard_request_access_intent';
+const ALREADY_APPROVED_REDIRECT_DELAY_MS = 2200;
 
 export function AuthCallbackPage() {
   const navigate = useNavigate();
   const { setCredentials, clearCredentials } = useAuthStore();
   const exchangedRef = useRef(false);
+  const [alreadyApproved, setAlreadyApproved] = useState<{
+    username?: string;
+    target: string;
+  } | null>(null);
 
   useEffect(() => {
     if (exchangedRef.current) return;
@@ -23,6 +29,7 @@ export function AuthCallbackPage() {
     window.history.replaceState(null, '', '/auth/callback');
 
     if (!code) {
+      sessionStorage.removeItem(REQUEST_ACCESS_INTENT_KEY);
       toast.error('Missing authorization code from OAuth callback.');
       navigate({ to: '/login', replace: true });
       return;
@@ -35,14 +42,59 @@ export function AuthCallbackPage() {
         const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
         if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
         const target = saved && saved.startsWith('/') && !saved.startsWith('//') ? saved : '/dashboard';
+
+        const cameFromRequestAccess = sessionStorage.getItem(REQUEST_ACCESS_INTENT_KEY) === '1';
+        sessionStorage.removeItem(REQUEST_ACCESS_INTENT_KEY);
+
+        if (cameFromRequestAccess) {
+          setAlreadyApproved({ username: user.username, target });
+          return;
+        }
+
         navigate({ href: target, replace: true });
       })
       .catch(() => {
+        sessionStorage.removeItem(REQUEST_ACCESS_INTENT_KEY);
         clearCredentials();
         toast.error('Could not complete GitHub sign-in. Please try again.');
         navigate({ to: '/login', replace: true });
       });
   }, [clearCredentials, navigate, setCredentials]);
+
+  useEffect(() => {
+    if (!alreadyApproved) return;
+    const timer = window.setTimeout(() => {
+      navigate({ href: alreadyApproved.target, replace: true });
+    }, ALREADY_APPROVED_REDIRECT_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [alreadyApproved, navigate]);
+
+  if (alreadyApproved) {
+    return (
+      <div className="min-h-screen bg-white text-neutral-900 flex flex-col items-center justify-center px-6 py-16 text-center">
+        <img
+          src="/images/status/ghost-already-approved.png"
+          alt="Happy ghost welcoming you aboard"
+          className="h-40 sm:h-48 w-auto select-none"
+        />
+        <h1 className="mt-8 font-sans font-bold text-3xl sm:text-4xl tracking-[-0.03em] text-neutral-900">
+          You already have access!
+        </h1>
+        <p className="mt-3 max-w-md text-base text-neutral-600">
+          {alreadyApproved.username
+            ? `Welcome back, @${alreadyApproved.username}. Redirecting you to the dashboard...`
+            : 'Redirecting you to the dashboard...'}
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate({ href: alreadyApproved.target, replace: true })}
+          className="mt-8 inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity cursor-pointer"
+        >
+          Go to dashboard now
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-canvas flex flex-col items-center justify-center gap-4">

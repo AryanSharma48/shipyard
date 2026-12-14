@@ -8,7 +8,7 @@ import {
 } from '@tanstack/react-router';
 import { DashboardLayout } from '@/components/layout/dashboard-layout';
 import { ProjectLayout } from '@/components/layout/project-layout';
-import { hasValidSession } from '@/lib/store/auth.store';
+import { hasValidSession, useAuthStore } from '@/lib/store/auth.store';
 import { StatusPage } from '@/components/common/status-page';
 import { HomePage } from '@/pages/home-page';
 import { LoginPage } from '@/pages/login-page';
@@ -40,6 +40,9 @@ const ProjectEnvPage = lazy(() =>
 );
 const ProjectSettingsPage = lazy(() =>
   import('@/pages/project-settings-page').then((m) => ({ default: m.ProjectSettingsPage })),
+);
+const AdminPage = lazy(() =>
+  import('@/pages/admin-page').then((m) => ({ default: m.AdminPage })),
 );
 
 const ROUTE_FALLBACK = (
@@ -129,6 +132,18 @@ const dashboardRoute = createRoute({
   component: withSuspense(DashboardPage),
 });
 
+const adminRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: '/admin',
+  beforeLoad: () => {
+    const user = useAuthStore.getState().user;
+    if (user && user.is_admin === false) {
+      throw redirect({ to: '/403', replace: true });
+    }
+  },
+  component: withSuspense(AdminPage),
+});
+
 const newProjectRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/projects/new',
@@ -177,7 +192,33 @@ const projectSettingsRoute = createRoute({
 const forbiddenRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/403',
-  component: () => <StatusPage code={403} />,
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): {
+    reason?: 'not_allowed';
+    user?: string;
+    request_token?: string;
+    status?: 'pending';
+  } => ({
+    ...(search.reason === 'not_allowed' ? { reason: 'not_allowed' as const } : {}),
+    ...(typeof search.user === 'string' && search.user.trim() ? { user: search.user.trim() } : {}),
+    ...(typeof search.request_token === 'string' && search.request_token.trim()
+      ? { request_token: search.request_token.trim() }
+      : {}),
+    ...(search.status === 'pending' ? { status: 'pending' as const } : {}),
+  }),
+  component: function ForbiddenRouteComponent() {
+    const { reason, user, request_token, status } = forbiddenRoute.useSearch();
+    return (
+      <StatusPage
+        code={403}
+        reason={reason}
+        username={user}
+        requestToken={request_token}
+        requestStatus={status}
+      />
+    );
+  },
 });
 
 const serverErrorRoute = createRoute({
@@ -201,6 +242,7 @@ const routeTree = rootRoute.addChildren([
   unavailableRoute,
   authLayoutRoute.addChildren([
     dashboardRoute,
+    adminRoute,
     newProjectRoute,
     projectLayoutRoute.addChildren([
       projectDeploymentsRoute,

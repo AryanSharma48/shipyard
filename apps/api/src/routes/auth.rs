@@ -1,6 +1,7 @@
 use crate::AppState;
-use crate::auth::{AuthUser, constant_time_eq, sign_jwt, verify_jwt_claims};
+use crate::auth::{AuthUser, constant_time_eq, is_admin_username, sign_jwt, verify_jwt_claims};
 use crate::error::ApiError;
+use crate::models::AccessRequestStatus;
 use axum::{
     Json,
     extract::{Query, State},
@@ -48,9 +49,16 @@ pub struct ExchangeCodeRequest {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AuthUserResponse {
+    #[serde(flatten)]
+    pub user: AuthUser,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ExchangeCodeResponse {
     pub token: String,
-    pub user: AuthUser,
+    pub user: AuthUserResponse,
 }
 
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -64,6 +72,13 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_safe_github_handle(login: &str) -> bool {
+    !login.is_empty()
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn state_cookie_attrs(frontend_base_url: &str) -> &'static str {
@@ -219,19 +234,6 @@ pub async fn github_oauth_callback(
         .await
         .map_err(|e| ApiError::Internal(format!("Invalid GitHub profile payload: {e}")))?;
 
-    // Single-operator allowlist check
-    if let Some(allowed) = state.oauth.allowed_github_username.as_deref()
-        && !profile.login.eq_ignore_ascii_case(allowed)
-    {
-        let mut resp =
-            Redirect::temporary(&format!("{frontend}/login?error=forbidden")).into_response();
-        resp.headers_mut().insert(
-            header::SET_COOKIE,
-            clear_state_cookie_header(&state.oauth.frontend_base_url),
-        );
-        return Ok(resp);
-    }
-
     let mut email = profile.email;
     if email.is_none() {
         let emails_url = format!("{}/user/emails", state.github_api_base);
@@ -258,6 +260,42 @@ pub async fn github_oauth_callback(
         avatar_url: profile.avatar_url,
         email,
     };
+
+    // Allow admins (ALLOWED_GITHUB_USERNAME) or users approved via access_requests
+    let is_admin = is_admin_username(
+        state.oauth.allowed_github_username.as_deref(),
+        &user.username,
+    );
+    if !is_admin {
+        let existing_request = state.store.get_access_request(user.github_id).await?;
+        let approved = existing_request
+            .as_ref()
+            .is_some_and(|req| req.status == AccessRequestStatus::Approved);
+
+        if !approved {
+            let is_pending = existing_request
+                .as_ref()
+                .is_some_and(|req| req.status == AccessRequestStatus::Pending);
+            let mut redirect_url = format!("{frontend}/403?reason=not_allowed");
+            if is_safe_github_handle(&user.username) {
+                redirect_url.push_str("&user=");
+                redirect_url.push_str(&user.username);
+            }
+            if is_pending {
+                redirect_url.push_str("&status=pending");
+            } else {
+                let request_token = state.auth_sessions.issue_request_token(user);
+                redirect_url.push_str("&request_token=");
+                redirect_url.push_str(&request_token);
+            }
+            let mut resp = Redirect::temporary(&redirect_url).into_response();
+            resp.headers_mut().insert(
+                header::SET_COOKIE,
+                clear_state_cookie_header(&state.oauth.frontend_base_url),
+            );
+            return Ok(resp);
+        }
+    }
 
     state.store.upsert_user(&user).await?;
 
@@ -289,14 +327,21 @@ pub async fn exchange_oauth_code(
             ApiError::Unauthorized("Invalid or expired OAuth exchange code".to_string())
         })?;
 
-    Ok(Json(ExchangeCodeResponse { token, user }))
+    let is_admin = is_admin_username(
+        state.oauth.allowed_github_username.as_deref(),
+        &user.username,
+    );
+    Ok(Json(ExchangeCodeResponse {
+        token,
+        user: AuthUserResponse { user, is_admin },
+    }))
 }
 
 /// GET /auth/me — Return authenticated operator context.
 pub async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<AuthUser>, ApiError> {
+) -> Result<Json<AuthUserResponse>, ApiError> {
     let provided = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -307,29 +352,42 @@ pub async fn me(
             && let Ok(verified) = verify_jwt_claims(token, secret)
             && !state.auth_sessions.is_revoked(&verified.jti)
         {
-            return Ok(Json(verified.user));
+            let is_admin = is_admin_username(
+                state.oauth.allowed_github_username.as_deref(),
+                &verified.user.username,
+            );
+            return Ok(Json(AuthUserResponse {
+                user: verified.user,
+                is_admin,
+            }));
         }
 
         if let Some(api_key) = state.api_key.as_deref()
             && constant_time_eq(token.as_bytes(), api_key.as_bytes())
         {
-            return Ok(Json(AuthUser {
-                github_id: 0,
-                username: state
-                    .oauth
-                    .allowed_github_username
-                    .clone()
-                    .unwrap_or_else(|| "operator".to_string()),
-                avatar_url: None,
-                email: None,
+            return Ok(Json(AuthUserResponse {
+                user: AuthUser {
+                    github_id: 0,
+                    username: state
+                        .oauth
+                        .allowed_github_username
+                        .clone()
+                        .unwrap_or_else(|| "operator".to_string()),
+                    avatar_url: None,
+                    email: None,
+                },
+                is_admin: true,
             }));
         }
     } else if state.api_key.is_none() && state.oauth.jwt_secret.is_none() {
-        return Ok(Json(AuthUser {
-            github_id: 0,
-            username: "local-dev".to_string(),
-            avatar_url: None,
-            email: None,
+        return Ok(Json(AuthUserResponse {
+            user: AuthUser {
+                github_id: 0,
+                username: "local-dev".to_string(),
+                avatar_url: None,
+                email: None,
+            },
+            is_admin: true,
         }));
     }
 

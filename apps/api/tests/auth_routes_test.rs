@@ -267,3 +267,323 @@ async fn verify_jwt_rejects_non_hs256_header() {
 
     assert!(shipyard_api::auth::verify_jwt(&forged, "super-secret-jwt-key").is_err());
 }
+
+async fn spawn_mock_github(login: &'static str) -> String {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+
+    let mock = Router::new()
+        .route(
+            "/login/oauth/access_token",
+            post(|| async { Json(serde_json::json!({ "access_token": "gho_test_token" })) }),
+        )
+        .route(
+            "/user",
+            get(move || async move {
+                Json(serde_json::json!({
+                    "id": 99,
+                    "login": login,
+                    "avatar_url": null,
+                    "email": "user@example.com"
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn oauth_callback_redirects_unlisted_user_to_403_not_allowed() {
+    let mock_base = spawn_mock_github("intruder-99").await;
+    let state = AppState::in_memory()
+        .with_github_config(&mock_base)
+        .with_oauth_config(OAuthConfig {
+            github_client_id: Some("gh-client-123".to_string()),
+            github_client_secret: Some("gh-secret-456".to_string()),
+            allowed_github_username: Some("AryanSharma48, octocat".to_string()),
+            jwt_secret: Some("super-secret-jwt-key".to_string()),
+            frontend_base_url: "http://localhost:5173".to_string(),
+            github_oauth_base: mock_base,
+        });
+    let app = create_app(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/github/callback?code=gh-code&state=csrf-nonce")
+                .header(header::COOKIE, "shipyard_oauth_state=csrf-nonce")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        location.starts_with(
+            "http://localhost:5173/403?reason=not_allowed&user=intruder-99&request_token="
+        ),
+        "unexpected redirect location: {location}"
+    );
+    let cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cookie.contains("Max-Age=0"));
+}
+
+#[tokio::test]
+async fn access_request_full_flow_submit_admin_approve_and_login() {
+    let mock_base = spawn_mock_github("new-dev").await;
+    let state = AppState::in_memory()
+        .with_github_config(&mock_base)
+        .with_oauth_config(OAuthConfig {
+            github_client_id: Some("gh-client-123".to_string()),
+            github_client_secret: Some("gh-secret-456".to_string()),
+            allowed_github_username: Some("AryanSharma48".to_string()),
+            jwt_secret: Some("super-secret-jwt-key".to_string()),
+            frontend_base_url: "http://localhost:5173".to_string(),
+            github_oauth_base: mock_base,
+        });
+    let app = create_app(state);
+
+    // 1. Unlisted user logs in via GitHub -> redirected to /403 with request_token
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/github/callback?code=gh-code&state=csrf-1")
+                .header(header::COOKIE, "shipyard_oauth_state=csrf-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let request_token = location
+        .split("request_token=")
+        .nth(1)
+        .expect("missing request_token");
+
+    // 2. Submit access request with verified token
+    let submit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/access-requests")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"request_token":"{request_token}","note":"Would love to try Shipyard"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), StatusCode::CREATED);
+
+    // 3. Token is single-use
+    let replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/access-requests")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"request_token":"{request_token}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Logging in again while pending redirects with status=pending
+    let pending_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/github/callback?code=gh-code&state=csrf-2")
+                .header(header::COOKIE, "shipyard_oauth_state=csrf-2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "http://localhost:5173/403?reason=not_allowed&user=new-dev&status=pending"
+    );
+
+    // 5. Non-admin JWT is rejected from admin endpoints
+    let non_admin_jwt = sign_jwt(
+        &AuthUser {
+            github_id: 99,
+            username: "new-dev".to_string(),
+            avatar_url: None,
+            email: None,
+        },
+        "super-secret-jwt-key",
+        3600,
+    )
+    .unwrap();
+    let forbidden_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/access-requests")
+                .header(header::AUTHORIZATION, format!("Bearer {non_admin_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden_admin.status(), StatusCode::FORBIDDEN);
+
+    // 6. Admin lists and approves the request
+    let admin_jwt = sign_jwt(
+        &AuthUser {
+            github_id: 1,
+            username: "AryanSharma48".to_string(),
+            avatar_url: None,
+            email: None,
+        },
+        "super-secret-jwt-key",
+        3600,
+    )
+    .unwrap();
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/access-requests")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body = list_resp.into_body().collect().await.unwrap().to_bytes();
+    let items: serde_json::Value = serde_json::from_slice(&list_body).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["username"], "new-dev");
+    assert_eq!(items[0]["status"], "pending");
+
+    let approve_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/access-requests/99/approve")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+
+    // 7. Approved user can now log in via GitHub and receives is_admin: false
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/github/callback?code=gh-code&state=csrf-3")
+                .header(header::COOKIE, "shipyard_oauth_state=csrf-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let callback_loc = login_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let code = callback_loc
+        .strip_prefix("http://localhost:5173/auth/callback?code=")
+        .expect("expected auth callback redirect");
+
+    let exchange = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exchange.status(), StatusCode::OK);
+    let exchange_body = exchange.into_body().collect().await.unwrap().to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&exchange_body).unwrap();
+    assert_eq!(parsed["user"]["username"], "new-dev");
+    assert_eq!(parsed["user"]["is_admin"], false);
+}
+
+#[tokio::test]
+async fn oauth_callback_allows_case_insensitive_entry_in_comma_separated_allowlist() {
+    let mock_base = spawn_mock_github("octocat").await;
+    let state = AppState::in_memory()
+        .with_github_config(&mock_base)
+        .with_oauth_config(OAuthConfig {
+            github_client_id: Some("gh-client-123".to_string()),
+            github_client_secret: Some("gh-secret-456".to_string()),
+            allowed_github_username: Some("AryanSharma48, OctoCat".to_string()),
+            jwt_secret: Some("super-secret-jwt-key".to_string()),
+            frontend_base_url: "http://localhost:5173".to_string(),
+            github_oauth_base: mock_base,
+        });
+    let app = create_app(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/github/callback?code=gh-code&state=csrf-nonce")
+                .header(header::COOKIE, "shipyard_oauth_state=csrf-nonce")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(location.starts_with("http://localhost:5173/auth/callback?code="));
+}

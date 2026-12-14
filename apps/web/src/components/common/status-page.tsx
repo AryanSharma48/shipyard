@@ -1,8 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from '@tanstack/react-router';
+import { toast } from 'sonner';
 import { useAuthStore } from '@/lib/store/auth.store';
+import { api } from '@/services/api';
 
 export type StatusCode = 403 | 500 | 503;
+export type ForbiddenReason = 'not_allowed';
+export type AccessRequestPageStatus = 'pending';
+
+const REQUEST_ACCESS_INTENT_KEY = 'shipyard_request_access_intent';
 
 interface StatusPageConfig {
   leadingDigit: string;
@@ -59,16 +65,104 @@ const STATUS_PAGES: Record<StatusCode, StatusPageConfig> = {
 
 export interface StatusPageProps {
   code: StatusCode;
+  reason?: ForbiddenReason;
+  username?: string;
+  requestToken?: string;
+  requestStatus?: AccessRequestPageStatus;
   onRetry?: () => void;
 }
 
 /** Shared full-page status view matching the 404 ghost aesthetic for 403, 500, and 503. */
-export function StatusPage({ code, onRetry }: StatusPageProps) {
+export function StatusPage({
+  code,
+  reason,
+  username,
+  requestToken,
+  requestStatus,
+  onRetry,
+}: StatusPageProps) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const [showInfo, setShowInfo] = useState(false);
+  const [verifiedToken, setVerifiedToken] = useState<string | null>(requestToken ?? null);
+  const [showRequestForm, setShowRequestForm] = useState(false);
+  const [note, setNote] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(requestStatus === 'pending');
+
+  // Clear any request-access login intent flag once landed on a status page.
+  useEffect(() => {
+    sessionStorage.removeItem(REQUEST_ACCESS_INTENT_KEY);
+  }, []);
+
+  // Keep verified token in state and strip it from browser URL history.
+  useEffect(() => {
+    if (!requestToken) return;
+    setVerifiedToken(requestToken);
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('request_token')) {
+      params.delete('request_token');
+      const next = params.toString();
+      window.history.replaceState(
+        null,
+        '',
+        next ? `${window.location.pathname}?${next}` : window.location.pathname,
+      );
+    }
+  }, [requestToken]);
 
   const config = STATUS_PAGES[code];
   const homePath = isAuthenticated ? '/dashboard' : '/';
+  const isNotAllowed = code === 403 && reason === 'not_allowed';
+  const cleanUser = username?.trim();
+
+  const title = isNotAllowed
+    ? submitted
+      ? 'Request sent!'
+      : 'Private dock! Access restricted.'
+    : config.title;
+  const subtitle = isNotAllowed
+    ? submitted
+      ? cleanUser
+        ? `Your access request for @${cleanUser} is in — hang tight and wait for approval from the admin.`
+        : 'Your access request is in — hang tight and wait for approval from the admin.'
+      : cleanUser
+        ? `GitHub account @${cleanUser} isn't on the allowed list for this Shipyard instance.`
+        : "Your GitHub account isn't on the allowed list for this Shipyard instance."
+    : config.subtitle;
+  const explanation = isNotAllowed
+    ? 'This Shipyard instance is currently invite-only and restricted to approved GitHub accounts. Request access and the instance owner can approve your username.'
+    : config.explanation;
+
+  const handleRequestAccessClick = () => {
+    if (verifiedToken) {
+      setShowRequestForm(true);
+      return;
+    }
+    // No verified token yet — authenticate via GitHub so we detect the real username.
+    window.location.assign(api.oauthGithubUrl());
+  };
+
+  const handleSubmitRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifiedToken) {
+      window.location.assign(api.oauthGithubUrl());
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      await api.submitAccessRequest(verifiedToken, note);
+      setVerifiedToken(null);
+      setShowRequestForm(false);
+      setSubmitted(true);
+      toast.success('Access request submitted.');
+    } catch {
+      setVerifiedToken(null);
+      setShowRequestForm(false);
+      toast.error('Your GitHub verification expired. Click Request access to verify again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   const handleRetry = () => {
     if (onRetry) {
@@ -78,65 +172,164 @@ export function StatusPage({ code, onRetry }: StatusPageProps) {
     window.location.assign(homePath);
   };
 
+  const isRequestSent = isNotAllowed && submitted;
+
   return (
-    <div className="min-h-screen bg-canvas text-foreground flex flex-col items-center justify-center px-6 py-16 text-center">
-      <div className="flex items-center justify-center gap-4 sm:gap-6">
-        <span className="text-7xl sm:text-8xl font-bold leading-none text-foreground/65 select-none">
-          {config.leadingDigit}
-        </span>
+    <div
+      className={`min-h-screen flex flex-col items-center justify-center px-6 py-16 text-center ${
+        isRequestSent ? 'bg-white text-neutral-900' : 'bg-canvas text-foreground'
+      }`}
+    >
+      {isRequestSent ? (
         <img
-          src={config.imageSrc}
-          alt={config.imageAlt}
-          className="h-36 sm:h-44 w-auto select-none"
+          src="/images/status/ghost-request-sent.png"
+          alt="Happy ghost celebrating your sent access request"
+          className="h-40 sm:h-48 w-auto select-none"
         />
-        <span className="text-7xl sm:text-8xl font-bold leading-none text-foreground/65 select-none">
-          {config.trailingDigit}
-        </span>
-      </div>
+      ) : (
+        <div className="flex items-center justify-center gap-4 sm:gap-6">
+          <span className="text-7xl sm:text-8xl font-bold leading-none text-foreground/65 select-none">
+            {config.leadingDigit}
+          </span>
+          <img
+            src={config.imageSrc}
+            alt={config.imageAlt}
+            className="h-36 sm:h-44 w-auto select-none"
+          />
+          <span className="text-7xl sm:text-8xl font-bold leading-none text-foreground/65 select-none">
+            {config.trailingDigit}
+          </span>
+        </div>
+      )}
 
-      <h1 className="mt-8 font-sans font-bold text-3xl sm:text-4xl tracking-[-0.03em] text-foreground">
-        {config.title}
+      <h1
+        className={`mt-8 font-sans font-bold text-3xl sm:text-4xl tracking-[-0.03em] ${
+          isRequestSent ? 'text-neutral-900' : 'text-foreground'
+        }`}
+      >
+        {title}
       </h1>
-      <p className="mt-3 max-w-md text-base text-muted">{config.subtitle}</p>
+      <p className={`mt-3 max-w-md text-base ${isRequestSent ? 'text-neutral-600' : 'text-muted'}`}>
+        {subtitle}
+      </p>
 
-      <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
-        {config.actionType === 'link' ? (
-          <Link
-            to={homePath}
-            className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity"
-          >
-            {isAuthenticated ? config.actionLabel : 'Go home'}
-          </Link>
-        ) : (
+      {isNotAllowed && showRequestForm && !submitted ? (
+        <form
+          onSubmit={handleSubmitRequest}
+          className="mt-8 w-full max-w-sm rounded-lg border border-border bg-panel p-5 text-left space-y-3"
+        >
+          <div className="text-xs text-muted">
+            Requesting access as{' '}
+            <span className="font-mono font-medium text-foreground">
+              {cleanUser ? `@${cleanUser}` : 'your verified GitHub account'}
+            </span>
+          </div>
+          <textarea
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            maxLength={500}
+            rows={2}
+            placeholder="Optional note (e.g. what you'd like to deploy)"
+            className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm text-foreground placeholder:text-muted focus:outline-none focus:border-foreground/40"
+          />
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowRequestForm(false)}
+              className="rounded-md border border-border bg-panel px-3 py-2 text-xs font-medium text-muted hover:text-foreground cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-60 transition-opacity cursor-pointer"
+            >
+              {isSubmitting ? 'Submitting...' : 'Submit request'}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
+          {isNotAllowed ? (
+            submitted ? (
+              <>
+                <Link
+                  to="/"
+                  className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity"
+                >
+                  Back to home
+                </Link>
+                <Link
+                  to="/login"
+                  className="inline-flex items-center rounded-md border border-border bg-panel px-4 py-2.5 text-sm font-medium text-foreground hover:border-foreground/30 transition-colors"
+                >
+                  Try another account
+                </Link>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleRequestAccessClick}
+                  className="inline-flex items-center rounded-md bg-accent px-6 py-3 text-base font-medium text-white hover:bg-accent-hover transition-opacity cursor-pointer"
+                >
+                  Request access
+                </button>
+                <Link
+                  to="/login"
+                  className="inline-flex items-center rounded-md border border-border bg-panel px-4 py-3 text-sm font-medium text-foreground hover:border-foreground/30 transition-colors"
+                >
+                  Try another account
+                </Link>
+              </>
+            )
+          ) : (
+            <>
+              {config.actionType === 'link' ? (
+                <Link
+                  to={homePath}
+                  className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity"
+                >
+                  {isAuthenticated ? config.actionLabel : 'Go home'}
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleRetry}
+                  className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity cursor-pointer"
+                >
+                  {config.actionLabel}
+                </button>
+              )}
+
+              {config.showHomeSecondary && (
+                <Link
+                  to={homePath}
+                  className="inline-flex items-center rounded-md border border-border bg-panel px-4 py-2.5 text-sm font-medium text-foreground hover:border-foreground/30 transition-colors"
+                >
+                  {isAuthenticated ? 'Back to dashboard' : 'Go home'}
+                </Link>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {!isRequestSent && (
+        <>
           <button
             type="button"
-            onClick={handleRetry}
-            className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity cursor-pointer"
+            onClick={() => setShowInfo((prev) => !prev)}
+            className="mt-6 text-xs text-muted underline underline-offset-4 hover:text-foreground cursor-pointer"
           >
-            {config.actionLabel}
+            What means {code}?
           </button>
-        )}
 
-        {config.showHomeSecondary && (
-          <Link
-            to={homePath}
-            className="inline-flex items-center rounded-md border border-border bg-panel px-4 py-2.5 text-sm font-medium text-foreground hover:border-foreground/30 transition-colors"
-          >
-            {isAuthenticated ? 'Back to dashboard' : 'Go home'}
-          </Link>
-        )}
-      </div>
-
-      <button
-        type="button"
-        onClick={() => setShowInfo((prev) => !prev)}
-        className="mt-6 text-xs text-muted underline underline-offset-4 hover:text-foreground cursor-pointer"
-      >
-        What means {code}?
-      </button>
-
-      {showInfo && (
-        <p className="mt-3 max-w-md text-xs text-muted leading-relaxed">{config.explanation}</p>
+          {showInfo && (
+            <p className="mt-3 max-w-md text-xs text-muted leading-relaxed">{explanation}</p>
+          )}
+        </>
       )}
     </div>
   );

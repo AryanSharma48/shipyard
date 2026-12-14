@@ -150,6 +150,19 @@ export interface UpsertEnvVarsRequest {
   variables: Record<string, string>;
 }
 
+export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface AccessRequest {
+  github_id: number;
+  username: string;
+  avatar_url: string | null;
+  email: string | null;
+  note: string | null;
+  status: AccessRequestStatus;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
 const PUBLIC_BASE_URL = (
   import.meta.env.VITE_SHIPYARD_PUBLIC_BASE_URL ?? API_BASE_URL
 ).replace(/\/$/, '');
@@ -189,6 +202,19 @@ export const api = {
   logout: async () => {
     await apiClient.post('/auth/logout');
   },
+  submitAccessRequest: async (request_token: string, note?: string) =>
+    (
+      await apiClient.post<AccessRequest>('/access-requests', {
+        request_token,
+        ...(note?.trim() ? { note: note.trim() } : {}),
+      })
+    ).data,
+  listAccessRequests: async () =>
+    (await apiClient.get<AccessRequest[]>('/admin/access-requests')).data,
+  approveAccessRequest: async (githubId: number) =>
+    (await apiClient.post<AccessRequest>(`/admin/access-requests/${githubId}/approve`, {})).data,
+  rejectAccessRequest: async (githubId: number) =>
+    (await apiClient.post<AccessRequest>(`/admin/access-requests/${githubId}/reject`, {})).data,
 
   // Projects
   getGithubInstallation: async () =>

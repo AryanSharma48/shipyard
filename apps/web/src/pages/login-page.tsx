@@ -7,6 +7,7 @@ import { hasValidSession, useAuthStore } from '@/lib/store/auth.store';
 import { api } from '@/services/api';
 
 const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
+const REQUEST_ACCESS_INTENT_KEY = 'shipyard_request_access_intent';
 
 function resolvePostLoginTarget(): string | null {
   const params = new URLSearchParams(window.location.search);
@@ -52,10 +53,16 @@ export function LoginPage() {
   }, [isAuthenticated, navigate]);
 
   const handleGitHubLogin = () => {
+    sessionStorage.removeItem(REQUEST_ACCESS_INTENT_KEY);
     const target = resolvePostLoginTarget();
     if (target) {
       sessionStorage.setItem(POST_LOGIN_REDIRECT_KEY, target);
     }
+    window.location.assign(api.oauthGithubUrl());
+  };
+
+  const handleRequestAccess = () => {
+    sessionStorage.setItem(REQUEST_ACCESS_INTENT_KEY, '1');
     window.location.assign(api.oauthGithubUrl());
   };
 
@@ -79,6 +86,14 @@ export function LoginPage() {
         >
           <Github className="h-4 w-4" />
           <span>Continue with GitHub</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleRequestAccess}
+          className="mt-2.5 w-full inline-flex items-center justify-center border border-border bg-panel px-4 py-2.5 text-sm font-medium text-foreground hover:border-foreground/40 transition-colors cursor-pointer"
+        >
+          Request access
         </button>
 
         <div className="mt-6 pt-5 border-t border-border text-center">

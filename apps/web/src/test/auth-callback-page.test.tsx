@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { render, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthCallbackPage } from '@/pages/auth-callback-page';
 
@@ -28,6 +28,7 @@ describe('AuthCallbackPage', () => {
     navigateMock.mockReset();
     exchangeOAuthCodeMock.mockReset();
     toastErrorMock.mockReset();
+    sessionStorage.clear();
     window.history.replaceState(null, '', '/auth/callback?code=once-only-code');
   });
 
@@ -51,5 +52,26 @@ describe('AuthCallbackPage', () => {
     expect(exchangeOAuthCodeMock).toHaveBeenCalledWith('once-only-code');
     expect(toastErrorMock).not.toHaveBeenCalled();
     expect(window.location.search).toBe('');
+  });
+
+  it('shows already-approved white screen when user clicked Request access', async () => {
+    sessionStorage.setItem('shipyard_request_access_intent', '1');
+    exchangeOAuthCodeMock.mockResolvedValue({
+      token: 'jwt-token',
+      user: { github_id: 1, username: 'AryanSharma48', avatar_url: null, is_admin: true },
+    });
+
+    render(<AuthCallbackPage />);
+
+    expect(await screen.findByText('You already have access!')).toBeInTheDocument();
+    expect(screen.getByText(/Redirecting you to the dashboard/i)).toBeInTheDocument();
+    expect(screen.getByAltText(/Happy ghost welcoming you aboard/i)).toHaveAttribute(
+      'src',
+      '/images/status/ghost-already-approved.png',
+    );
+    expect(sessionStorage.getItem('shipyard_request_access_intent')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /Go to dashboard now/i }));
+    expect(navigateMock).toHaveBeenCalledWith({ href: '/dashboard', replace: true });
   });
 });

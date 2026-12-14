@@ -1,9 +1,11 @@
+pub mod access_request;
 pub mod build;
 pub mod deployment;
 pub mod env_var;
 pub mod environment;
 pub mod project;
 
+pub use access_request::{AccessRequest, AccessRequestStatus};
 pub use build::{
     Build, BuildLog, BuildStatus, GitHubInstallation, GitHubInstallationEvent,
     GitHubInstallationRepositoriesEvent, GitHubPushEvent, GitHubRepository, MAX_BUILD_LOG_BYTES,

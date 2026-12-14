@@ -1,6 +1,7 @@
+import { useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
-import { FolderGit2, LayoutGrid, LogOut, Plus } from 'lucide-react';
+import { FolderGit2, LayoutGrid, LogOut, Plus, Shield } from 'lucide-react';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { Skeleton } from '@/components/common/skeleton';
 import { queryKeys } from '@/lib/queryKeys';
@@ -11,7 +12,20 @@ import { api } from '@/services/api';
 export function DashboardLayout() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const { user, clearCredentials } = useAuthStore();
+  const { user, setUser, clearCredentials } = useAuthStore();
+
+  // Keep user metadata (including is_admin) in sync for existing sessions.
+  const meQuery = useQuery({
+    queryKey: queryKeys.auth.me(),
+    queryFn: api.me,
+    staleTime: 5 * 60_000,
+  });
+
+  useEffect(() => {
+    if (meQuery.data) {
+      setUser(meQuery.data);
+    }
+  }, [meQuery.data, setUser]);
 
   const healthQuery = useQuery({
     queryKey: queryKeys.health(),
@@ -120,6 +134,20 @@ export function DashboardLayout() {
                 <Plus className="h-4 w-4" />
                 <span>New Project</span>
               </Link>
+              {user?.is_admin && (
+                <Link
+                  to="/admin"
+                  className={cn(
+                    'flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium',
+                    pathname === '/admin'
+                      ? 'bg-canvas text-foreground border border-border'
+                      : 'text-muted hover:text-foreground',
+                  )}
+                >
+                  <Shield className="h-4 w-4" />
+                  <span>Admin</span>
+                </Link>
+              )}
             </div>
 
             <div>

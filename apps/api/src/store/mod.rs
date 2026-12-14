@@ -4,8 +4,8 @@ use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
-    ProjectEnvVar, format_bounded_logs,
+    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, Deployment, DeploymentStatus,
+    MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, format_bounded_logs,
 };
 use chrono::Utc;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -155,6 +155,22 @@ pub trait ProjectStore: Send + Sync {
         environment: &str,
         key: &str,
     ) -> BoxFuture<'_, Result<bool, ApiError>>;
+
+    fn upsert_access_request(
+        &self,
+        user: &AuthUser,
+        note: Option<String>,
+    ) -> BoxFuture<'_, Result<AccessRequest, ApiError>>;
+    fn get_access_request(
+        &self,
+        github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<AccessRequest>, ApiError>>;
+    fn list_access_requests(&self) -> BoxFuture<'_, Result<Vec<AccessRequest>, ApiError>>;
+    fn update_access_request_status(
+        &self,
+        github_id: i64,
+        status: AccessRequestStatus,
+    ) -> BoxFuture<'_, Result<Option<AccessRequest>, ApiError>>;
 }
 
 #[derive(Clone, Default)]
@@ -166,6 +182,7 @@ pub struct MemoryProjectStore {
     build_log_streams: Arc<RwLock<HashMap<Uuid, (String, String)>>>,
     processed_deliveries: Arc<RwLock<HashSet<String>>>,
     env_vars: Arc<RwLock<EnvVarScopeMap>>,
+    access_requests: Arc<RwLock<HashMap<i64, AccessRequest>>>,
 }
 
 impl MemoryProjectStore {
@@ -178,6 +195,7 @@ impl MemoryProjectStore {
             build_log_streams: Arc::new(RwLock::new(HashMap::new())),
             processed_deliveries: Arc::new(RwLock::new(HashSet::new())),
             env_vars: Arc::new(RwLock::new(HashMap::new())),
+            access_requests: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -799,6 +817,88 @@ impl ProjectStore for MemoryProjectStore {
                 .and_then(|m| m.remove(&var_key))
                 .is_some();
             Ok(removed)
+        })
+    }
+
+    fn upsert_access_request(
+        &self,
+        user: &AuthUser,
+        note: Option<String>,
+    ) -> BoxFuture<'_, Result<AccessRequest, ApiError>> {
+        let user = user.clone();
+        Box::pin(async move {
+            let mut lock = self.access_requests.write().await;
+            let now = Utc::now();
+            let entry = lock
+                .entry(user.github_id)
+                .and_modify(|existing| {
+                    existing.username = user.username.clone();
+                    existing.avatar_url = user.avatar_url.clone();
+                    existing.email = user.email.clone();
+                    if note.is_some() {
+                        existing.note = note.clone();
+                    }
+                    if existing.status != AccessRequestStatus::Approved {
+                        existing.status = AccessRequestStatus::Pending;
+                        existing.reviewed_at = None;
+                    }
+                })
+                .or_insert_with(|| AccessRequest {
+                    github_id: user.github_id,
+                    username: user.username.clone(),
+                    avatar_url: user.avatar_url.clone(),
+                    email: user.email.clone(),
+                    note: note.clone(),
+                    status: AccessRequestStatus::Pending,
+                    created_at: now,
+                    reviewed_at: None,
+                })
+                .clone();
+            Ok(entry)
+        })
+    }
+
+    fn get_access_request(
+        &self,
+        github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<AccessRequest>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.access_requests.read().await;
+            Ok(lock.get(&github_id).cloned())
+        })
+    }
+
+    fn list_access_requests(&self) -> BoxFuture<'_, Result<Vec<AccessRequest>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.access_requests.read().await;
+            let mut items: Vec<AccessRequest> = lock.values().cloned().collect();
+            items.sort_by(|a, b| {
+                let rank = |s: AccessRequestStatus| match s {
+                    AccessRequestStatus::Pending => 0,
+                    AccessRequestStatus::Approved => 1,
+                    AccessRequestStatus::Rejected => 2,
+                };
+                rank(a.status)
+                    .cmp(&rank(b.status))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+            });
+            Ok(items)
+        })
+    }
+
+    fn update_access_request_status(
+        &self,
+        github_id: i64,
+        status: AccessRequestStatus,
+    ) -> BoxFuture<'_, Result<Option<AccessRequest>, ApiError>> {
+        Box::pin(async move {
+            let mut lock = self.access_requests.write().await;
+            let Some(existing) = lock.get_mut(&github_id) else {
+                return Ok(None);
+            };
+            existing.status = status;
+            existing.reviewed_at = Some(Utc::now());
+            Ok(Some(existing.clone()))
         })
     }
 }

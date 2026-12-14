@@ -76,6 +76,24 @@ pub struct AuthUser {
 const JWT_ISSUER: &str = "shipyard-cloud";
 const JWT_AUDIENCE: &str = "shipyard-api";
 const OAUTH_EXCHANGE_TTL_SECS: i64 = 60;
+const ACCESS_REQUEST_TOKEN_TTL_SECS: i64 = 600;
+
+/// Returns true when the username is in the configured admin/operator allowlist
+/// (or when no allowlist is configured, e.g. local dev).
+pub fn is_admin_username(allowed_list: Option<&str>, username: &str) -> bool {
+    let Some(raw) = allowed_list else {
+        return true;
+    };
+    let mut entries = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .peekable();
+    if entries.peek().is_none() {
+        return true;
+    }
+    entries.any(|allowed| username.eq_ignore_ascii_case(allowed))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JwtHeader {
@@ -107,6 +125,7 @@ pub struct VerifiedJwt {
 #[derive(Debug, Default)]
 pub struct AuthSessionStore {
     exchange_codes: Mutex<HashMap<String, (String, AuthUser, i64)>>,
+    request_tokens: Mutex<HashMap<String, (AuthUser, i64)>>,
     revoked_jtis: Mutex<HashMap<String, i64>>,
 }
 
@@ -131,6 +150,24 @@ impl AuthSessionStore {
         let now = Utc::now().timestamp();
         map.retain(|_, (_, _, exp)| *exp > now);
         map.remove(code).map(|(token, user, _)| (token, user))
+    }
+
+    pub fn issue_request_token(&self, user: AuthUser) -> String {
+        let token = Uuid::new_v4().to_string();
+        let expires_at = Utc::now().timestamp() + ACCESS_REQUEST_TOKEN_TTL_SECS;
+        if let Ok(mut map) = self.request_tokens.lock() {
+            let now = Utc::now().timestamp();
+            map.retain(|_, (_, exp)| *exp > now);
+            map.insert(token.clone(), (user, expires_at));
+        }
+        token
+    }
+
+    pub fn consume_request_token(&self, token: &str) -> Option<AuthUser> {
+        let mut map = self.request_tokens.lock().ok()?;
+        let now = Utc::now().timestamp();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.remove(token).map(|(user, _)| user)
     }
 
     pub fn revoke_jti(&self, jti: String, exp: i64) {

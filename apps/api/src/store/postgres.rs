@@ -2,8 +2,8 @@ use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    Build, BuildLog, BuildStatus, Deployment, DeploymentStatus, MAX_BUILD_LOG_BYTES, Project,
-    ProjectEnvVar, TargetType, format_bounded_logs,
+    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, Deployment, DeploymentStatus,
+    MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, TargetType, format_bounded_logs,
 };
 use crate::store::{BoxFuture, ProjectStore, normalize_repo_full_name};
 use chrono::{DateTime, Utc};
@@ -1297,5 +1297,140 @@ impl ProjectStore for PgProjectStore {
 
             Ok(result.rows_affected() > 0)
         })
+    }
+
+    fn upsert_access_request(
+        &self,
+        user: &AuthUser,
+        note: Option<String>,
+    ) -> BoxFuture<'_, Result<AccessRequest, ApiError>> {
+        let user = user.clone();
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, AccessRequestRow>(
+                r#"
+                INSERT INTO access_requests (github_id, username, avatar_url, email, note, status)
+                VALUES ($1, $2, $3, $4, $5, 'pending')
+                ON CONFLICT (github_id) DO UPDATE SET
+                    username = EXCLUDED.username,
+                    avatar_url = EXCLUDED.avatar_url,
+                    email = EXCLUDED.email,
+                    note = COALESCE(EXCLUDED.note, access_requests.note),
+                    status = CASE
+                        WHEN access_requests.status = 'approved' THEN 'approved'
+                        ELSE 'pending'
+                    END,
+                    reviewed_at = CASE
+                        WHEN access_requests.status = 'approved' THEN access_requests.reviewed_at
+                        ELSE NULL
+                    END
+                RETURNING github_id, username, avatar_url, email, note, status, created_at, reviewed_at
+                "#,
+            )
+            .bind(user.github_id)
+            .bind(&user.username)
+            .bind(&user.avatar_url)
+            .bind(&user.email)
+            .bind(&note)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.into())
+        })
+    }
+
+    fn get_access_request(
+        &self,
+        github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<AccessRequest>, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, AccessRequestRow>(
+                r#"
+                SELECT github_id, username, avatar_url, email, note, status, created_at, reviewed_at
+                FROM access_requests
+                WHERE github_id = $1
+                "#,
+            )
+            .bind(github_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.map(Into::into))
+        })
+    }
+
+    fn list_access_requests(&self) -> BoxFuture<'_, Result<Vec<AccessRequest>, ApiError>> {
+        Box::pin(async move {
+            let rows = sqlx::query_as::<_, AccessRequestRow>(
+                r#"
+                SELECT github_id, username, avatar_url, email, note, status, created_at, reviewed_at
+                FROM access_requests
+                ORDER BY
+                    CASE status
+                        WHEN 'pending' THEN 0
+                        WHEN 'approved' THEN 1
+                        ELSE 2
+                    END ASC,
+                    created_at DESC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    fn update_access_request_status(
+        &self,
+        github_id: i64,
+        status: AccessRequestStatus,
+    ) -> BoxFuture<'_, Result<Option<AccessRequest>, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, AccessRequestRow>(
+                r#"
+                UPDATE access_requests
+                SET status = $2, reviewed_at = now()
+                WHERE github_id = $1
+                RETURNING github_id, username, avatar_url, email, note, status, created_at, reviewed_at
+                "#,
+            )
+            .bind(github_id)
+            .bind(status.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.map(Into::into))
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct AccessRequestRow {
+    github_id: i64,
+    username: String,
+    avatar_url: Option<String>,
+    email: Option<String>,
+    note: Option<String>,
+    status: String,
+    created_at: DateTime<Utc>,
+    reviewed_at: Option<DateTime<Utc>>,
+}
+
+impl From<AccessRequestRow> for AccessRequest {
+    fn from(row: AccessRequestRow) -> Self {
+        Self {
+            github_id: row.github_id,
+            username: row.username,
+            avatar_url: row.avatar_url,
+            email: row.email,
+            note: row.note,
+            status: AccessRequestStatus::from_db(&row.status),
+            created_at: row.created_at,
+            reviewed_at: row.reviewed_at,
+        }
     }
 }
