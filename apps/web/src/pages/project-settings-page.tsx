@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { Check, ExternalLink, Folder, Search, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn } from '@/lib/utils';
 import { api, GITHUB_APP_INSTALL_URL, type RepoInspection } from '@/services/api';
@@ -281,15 +282,20 @@ export function ProjectSettingsPage() {
           </p>
         </div>
         {GITHUB_APP_INSTALL_URL && (
-          <a
-            href={
-              project.github_installation_id != null
-                ? `https://github.com/settings/installations/${project.github_installation_id}`
-                : GITHUB_APP_INSTALL_URL
+          <button
+            type="button"
+            onClick={() =>
+              openGitHubAppPopup(
+                project.github_installation_id != null
+                  ? `https://github.com/settings/installations/${project.github_installation_id}`
+                  : GITHUB_APP_INSTALL_URL,
+                () => {
+                  queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() });
+                  queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectId) });
+                },
+              )
             }
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40"
+            className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
           >
             <span>
               {project.github_installation_id != null
@@ -297,7 +303,7 @@ export function ProjectSettingsPage() {
                 : 'Install GitHub App'}
             </span>
             <ExternalLink className="h-3.5 w-3.5" />
-          </a>
+          </button>
         )}
       </div>
 

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { ArrowLeft, Check, ExternalLink, Folder, GitBranch, Lock, Search } from 'lucide-react';
 import { toast } from 'sonner';
+import { notifyAndCloseIfGitHubPopup, openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn } from '@/lib/utils';
 import {
@@ -63,6 +64,7 @@ export function NewProjectPage() {
   });
 
   useEffect(() => {
+    if (notifyAndCloseIfGitHubPopup()) return;
     if (initialRepoUrl.current && !autoInspected.current) {
       autoInspected.current = true;
       inspectMutation.mutate({ repo_url: initialRepoUrl.current });
@@ -70,11 +72,27 @@ export function NewProjectPage() {
   }, [inspectMutation]);
 
   const createMutation = useMutation({
-    mutationFn: api.createProject,
-    onSuccess: (project) => {
+    mutationFn: async (input: Parameters<typeof api.createProject>[0]) => {
+      const project = await api.createProject(input);
+      let buildError: string | null = null;
+      try {
+        await api.triggerProjectBuild(project.id);
+      } catch (err) {
+        const apiErr = err as { response?: { data?: { error?: string } }; message?: string };
+        buildError = apiErr.response?.data?.error ?? apiErr.message ?? 'Could not queue initial build.';
+      }
+      return { project, buildError };
+    },
+    onSuccess: ({ project, buildError }) => {
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.list() });
-      toast.success(`Project "${project.name}" created.`);
-      navigate({ to: '/projects/$projectId', params: { projectId: project.id } });
+      queryClient.invalidateQueries({ queryKey: queryKeys.builds.list(project.id) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(project.id) });
+      if (buildError) {
+        toast.warning(`Project "${project.name}" created, but initial deploy failed to start: ${buildError}`);
+      } else {
+        toast.success(`Project "${project.name}" created — first deployment started.`);
+      }
+      navigate({ to: '/projects/$projectId/builds', params: { projectId: project.id } });
     },
     onError: (err: { response?: { data?: { error?: string } } }) => {
       toast.error(err.response?.data?.error ?? 'Failed to create project.');
@@ -154,15 +172,19 @@ export function NewProjectPage() {
               </p>
             </div>
             {installation.installation_id != null && (
-              <a
-                href={`https://github.com/settings/installations/${installation.installation_id}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 shrink-0 text-xs font-medium text-muted hover:text-foreground"
+              <button
+                type="button"
+                onClick={() =>
+                  openGitHubAppPopup(
+                    `https://github.com/settings/installations/${installation.installation_id}`,
+                    () => queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
+                  )
+                }
+                className="inline-flex items-center gap-1.5 shrink-0 text-xs font-medium text-muted hover:text-foreground cursor-pointer"
               >
                 <span>Configure Repo Access</span>
                 <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+              </button>
             )}
           </div>
 
@@ -222,13 +244,18 @@ export function NewProjectPage() {
                 every push to your default branch (and to access private repos).
               </p>
             </div>
-            <a
-              href={GITHUB_APP_INSTALL_URL}
-              className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40"
+            <button
+              type="button"
+              onClick={() =>
+                openGitHubAppPopup(GITHUB_APP_INSTALL_URL, () =>
+                  queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
+                )
+              }
+              className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
             >
               <span>Install GitHub App</span>
               <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            </button>
           </div>
         )
       )}
@@ -402,7 +429,7 @@ export function NewProjectPage() {
             disabled={createMutation.isPending}
             className="rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
           >
-            {createMutation.isPending ? 'Creating...' : 'Create Project'}
+            {createMutation.isPending ? 'Creating & Deploying...' : 'Create & Deploy'}
           </button>
         </div>
       </form>

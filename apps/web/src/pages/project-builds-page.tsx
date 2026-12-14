@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useParams } from '@tanstack/react-router';
+import { Link, useParams } from '@tanstack/react-router';
 import {
   AlertCircle,
+  CheckCircle2,
   Copy,
+  ExternalLink,
   GitBranch,
   GitCommit,
   Hammer,
+  Loader2,
   Play,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -18,6 +21,13 @@ import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
 import { api, type Build } from '@/services/api';
 
 const ACTIVE_BUILD_STATUSES = new Set(['queued', 'building']);
+const ACTIVE_DEPLOY_STATUSES = new Set([
+  'queued',
+  'deploying',
+  'verifying',
+  'rolling_back',
+  'rollingback',
+]);
 const BUILD_SKELETONS = [1, 2, 3];
 
 export function formatDuration(
@@ -38,6 +48,12 @@ export function ProjectBuildsPage() {
   const queryClient = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
+  const projectQuery = useQuery({
+    queryKey: queryKeys.projects.detail(projectId),
+    queryFn: () => api.getProject(projectId),
+    enabled: Boolean(projectId),
+  });
+
   const buildsQuery = useQuery({
     queryKey: queryKeys.builds.list(projectId),
     queryFn: () => api.listProjectBuilds(projectId),
@@ -49,6 +65,29 @@ export function ProjectBuildsPage() {
 
   const builds = buildsQuery.data ?? [];
   const hasActiveBuild = builds.some((b) => ACTIVE_BUILD_STATUSES.has(b.status.toLowerCase()));
+  const selected: Build | undefined = builds.find((b) => b.id === selectedId) ?? builds[0];
+  const isSelectedSucceeded = selected?.status.toLowerCase() === 'succeeded';
+
+  const deploymentsQuery = useQuery({
+    queryKey: queryKeys.deployments.list(projectId),
+    queryFn: () => api.listProjectDeployments(projectId),
+    enabled: Boolean(projectId),
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      if (list.some((d) => ACTIVE_DEPLOY_STATUSES.has(d.status.toLowerCase()))) return 5000;
+      if (selected && selected.status.toLowerCase() === 'succeeded') {
+        const linked = list.find((d) => d.build_id === selected.id);
+        if (!linked) return 5000;
+      }
+      return false;
+    },
+  });
+
+  const linkedDeployment = selected
+    ? (deploymentsQuery.data ?? []).find((d) => d.build_id === selected.id)
+    : undefined;
+  const linkedDeployStatus = linkedDeployment?.status.toLowerCase() ?? '';
+  const liveUrl = projectQuery.data ? api.appUrl(projectQuery.data.name) : null;
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -58,7 +97,6 @@ export function ProjectBuildsPage() {
     return () => window.clearInterval(id);
   }, [hasActiveBuild]);
 
-  const selected: Build | undefined = builds.find((b) => b.id === selectedId) ?? builds[0];
   const isSelectedActive = Boolean(
     selected && ACTIVE_BUILD_STATUSES.has(selected.status.toLowerCase()),
   );
@@ -294,6 +332,105 @@ export function ProjectBuildsPage() {
               </div>
             </dl>
           </div>
+
+          {isSelectedSucceeded && linkedDeployStatus === 'healthy' && liveUrl && (
+            <div className="rounded-lg border border-status-healthy/30 bg-status-healthy/5 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-status-healthy shrink-0" />
+                  <span className="text-sm font-semibold text-foreground">
+                    Deployment Live &amp; Healthy
+                  </span>
+                </div>
+                <a
+                  href={liveUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block text-xs font-mono text-accent hover:underline truncate"
+                >
+                  {liveUrl}
+                </a>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(liveUrl);
+                    toast.success('Live URL copied.');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5 text-muted" />
+                  <span>Copy URL</span>
+                </button>
+                <a
+                  href={liveUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+                >
+                  <span>Open App</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </div>
+            </div>
+          )}
+
+          {isSelectedSucceeded &&
+            (!linkedDeployment || ACTIVE_DEPLOY_STATUSES.has(linkedDeployStatus)) && (
+              <div className="rounded-lg border border-border bg-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Loader2 className="h-4 w-4 animate-spin text-accent shrink-0" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-foreground">
+                        Deploying to AWS Fargate
+                      </span>
+                      {linkedDeployment && <StatusBadge status={linkedDeployment.status} />}
+                    </div>
+                    <p className="text-xs text-muted">
+                      Image built — starting container and running health checks. Your live URL will
+                      appear here once healthy.
+                    </p>
+                  </div>
+                </div>
+                <Link
+                  to="/projects/$projectId"
+                  params={{ projectId }}
+                  className="text-xs font-medium text-accent hover:underline shrink-0"
+                >
+                  View Deployments
+                </Link>
+              </div>
+            )}
+
+          {isSelectedSucceeded &&
+            linkedDeployment &&
+            (linkedDeployStatus === 'failed' ||
+              linkedDeployStatus === 'rolled_back' ||
+              linkedDeployStatus === 'rolledback') && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-4 flex items-start justify-between gap-3 text-xs text-red-800">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-status-failed" />
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold">Deployment did not become healthy</span>
+                      <StatusBadge status={linkedDeployment.status} />
+                    </div>
+                    {linkedDeployment.failure_reason && (
+                      <p className="leading-relaxed">{linkedDeployment.failure_reason}</p>
+                    )}
+                  </div>
+                </div>
+                <Link
+                  to="/projects/$projectId"
+                  params={{ projectId }}
+                  className="font-medium underline shrink-0"
+                >
+                  Details
+                </Link>
+              </div>
+            )}
 
           <LogViewer
             title="Build Logs"

@@ -1,8 +1,9 @@
 import { useDeferredValue, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { ExternalLink, FolderGit2, GitBranch, Plus, Search } from 'lucide-react';
 import { Skeleton } from '@/components/common/skeleton';
+import { openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { formatRelativeTime } from '@/lib/utils';
@@ -12,6 +13,7 @@ const SKELETON_CARDS = [1, 2, 3];
 
 export function DashboardPage() {
   const user = useAuthStore((s) => s.user);
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
 
@@ -75,13 +77,18 @@ export function DashboardPage() {
                 and private repos can be imported directly.
               </p>
             </div>
-            <a
-              href={GITHUB_APP_INSTALL_URL}
-              className="inline-flex items-center gap-1.5 shrink-0 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover"
+            <button
+              type="button"
+              onClick={() =>
+                openGitHubAppPopup(GITHUB_APP_INSTALL_URL, () =>
+                  queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
+                )
+              }
+              className="inline-flex items-center gap-1.5 shrink-0 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover cursor-pointer"
             >
               <span>Install GitHub App</span>
               <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            </button>
           </div>
         )}
 
