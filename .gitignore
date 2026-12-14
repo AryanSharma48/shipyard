@@ -4,7 +4,6 @@
 !.env.example
 *.pem
 .agent*
-prd.md
 skills-lock.json
 AGENTS.md
 .terraform/

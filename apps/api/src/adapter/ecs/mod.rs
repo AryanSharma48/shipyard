@@ -31,7 +31,7 @@ struct ActiveRoute {
 
 type WakeLockMap = HashMap<(Uuid, String), Arc<Mutex<()>>>;
 
-/// Amazon ECS on Fargate Spot deployment adapter with 15-min scale-to-zero (`PRD.md § 2.2`, `PRD.md § 6 Milestone 4`).
+/// Amazon ECS on Fargate Spot deployment adapter with 15-min scale-to-zero.
 #[derive(Clone)]
 pub struct EcsFargateRuntimeAdapter {
     aws: AwsSigV4Client,

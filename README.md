@@ -2,9 +2,6 @@
 
 A Rust-powered cloud-native deployment control plane that builds Node.js, Python, and custom-`Dockerfile` web services from GitHub to AWS (`CodeBuild -> ECR -> ECS Fargate Spot`) with scoped runtime environment variables, health-gated rollouts, and automatic rollback on failure.
 
-> [!NOTE]
-> [PRD.md](PRD.md) is the canonical product specification, architecture reference, and milestone roadmap for Shipyard Cloud.
-
 ---
 
 ## Key Capabilities & Reliability Guarantees

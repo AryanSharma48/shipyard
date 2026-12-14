@@ -43,7 +43,7 @@ impl CodeBuildConfig {
     }
 }
 
-/// Isolated AWS CodeBuild -> Amazon ECR container runner (`PRD.md § 2.2`, `PRD.md § 6 Milestone 4`).
+/// Isolated AWS CodeBuild -> Amazon ECR container runner.
 #[derive(Clone)]
 pub struct CodeBuildContainerRunner {
     aws: AwsSigV4Client,

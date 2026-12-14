@@ -219,7 +219,7 @@ pub async fn github_oauth_callback(
         .await
         .map_err(|e| ApiError::Internal(format!("Invalid GitHub profile payload: {e}")))?;
 
-    // Single-operator allowlist check (PRD.md § 5)
+    // Single-operator allowlist check
     if let Some(allowed) = state.oauth.allowed_github_username.as_deref()
         && !profile.login.eq_ignore_ascii_case(allowed)
     {

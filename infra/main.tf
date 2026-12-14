@@ -13,7 +13,7 @@ provider "aws" {
   region = var.aws_region
 }
 
-# --- SQS Build Queue & Dead-Letter Queue (PRD.md § 1.3, § 6 Milestone 4) ---
+# --- SQS Build Queue & Dead-Letter Queue ---
 
 resource "aws_sqs_queue" "build_dlq" {
   name                      = "${var.project_prefix}-build-dlq"
@@ -76,7 +76,7 @@ resource "aws_ecr_lifecycle_policy" "apps" {
   })
 }
 
-# --- AWS CodeBuild Isolated Container Builder (PRD.md § 5, § 6 Milestone 4) ---
+# --- AWS CodeBuild Isolated Container Builder ---
 
 resource "aws_iam_role" "codebuild" {
   name = "${var.project_prefix}-codebuild-role"
@@ -173,7 +173,7 @@ data "aws_subnets" "default" {
   }
 }
 
-# --- Amazon ECS Fargate Spot Runtime (PRD.md § 2.2, § 6 Milestone 4) ---
+# --- Amazon ECS Fargate Spot Runtime ---
 
 resource "aws_ecs_cluster" "apps" {
   name = "${var.project_prefix}-cluster"

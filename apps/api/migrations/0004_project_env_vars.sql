@@ -1,4 +1,4 @@
--- Shipyard Cloud: Per-project/environment runtime environment variables (PRD.md § 2.2, § 6 Milestone 4)
+-- Shipyard Cloud: Per-project/environment runtime environment variables
 
 CREATE TABLE IF NOT EXISTS project_env_vars (
     project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
