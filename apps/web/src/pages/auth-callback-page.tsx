@@ -7,7 +7,7 @@ import { api } from '@/services/api';
 
 const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
 const REQUEST_ACCESS_INTENT_KEY = 'shipyard_request_access_intent';
-const ALREADY_APPROVED_REDIRECT_DELAY_MS = 2200;
+const ALREADY_APPROVED_REDIRECT_SECONDS = 5;
 
 export function AuthCallbackPage() {
   const navigate = useNavigate();
@@ -17,6 +17,7 @@ export function AuthCallbackPage() {
     username?: string;
     target: string;
   } | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(ALREADY_APPROVED_REDIRECT_SECONDS);
 
   useEffect(() => {
     if (exchangedRef.current) return;
@@ -63,11 +64,15 @@ export function AuthCallbackPage() {
 
   useEffect(() => {
     if (!alreadyApproved) return;
-    const timer = window.setTimeout(() => {
+    if (secondsLeft <= 0) {
       navigate({ href: alreadyApproved.target, replace: true });
-    }, ALREADY_APPROVED_REDIRECT_DELAY_MS);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSecondsLeft((s) => s - 1);
+    }, 1000);
     return () => window.clearTimeout(timer);
-  }, [alreadyApproved, navigate]);
+  }, [alreadyApproved, secondsLeft, navigate]);
 
   if (alreadyApproved) {
     return (
@@ -82,8 +87,8 @@ export function AuthCallbackPage() {
         </h1>
         <p className="mt-3 max-w-md text-base text-neutral-600">
           {alreadyApproved.username
-            ? `Welcome back, @${alreadyApproved.username}. Redirecting you to the dashboard...`
-            : 'Redirecting you to the dashboard...'}
+            ? `Welcome back, @${alreadyApproved.username}. Redirecting you to the dashboard in ${secondsLeft}s...`
+            : `Redirecting you to the dashboard in ${secondsLeft}s...`}
         </p>
         <button
           type="button"

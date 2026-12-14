@@ -64,7 +64,7 @@ describe('AuthCallbackPage', () => {
     render(<AuthCallbackPage />);
 
     expect(await screen.findByText('You already have access!')).toBeInTheDocument();
-    expect(screen.getByText(/Redirecting you to the dashboard/i)).toBeInTheDocument();
+    expect(screen.getByText(/Redirecting you to the dashboard in 5s/i)).toBeInTheDocument();
     expect(screen.getByAltText(/Happy ghost welcoming you aboard/i)).toHaveAttribute(
       'src',
       '/images/status/ghost-already-approved.png',
