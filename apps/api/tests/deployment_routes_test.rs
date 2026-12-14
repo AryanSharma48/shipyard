@@ -604,6 +604,7 @@ async fn test_fail_stale_active_deployments_unblocks_new_deployments() {
             root_dir: None,
             owner_github_id: None,
             owner_username: None,
+            github_installation_id: None,
             created_at: now,
             updated_at: now,
         })

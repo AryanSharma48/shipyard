@@ -65,6 +65,8 @@ pub struct Project {
     pub root_dir: Option<String>,
     pub owner_github_id: Option<i64>,
     pub owner_username: Option<String>,
+    #[serde(default)]
+    pub github_installation_id: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

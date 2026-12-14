@@ -98,11 +98,36 @@ pub struct GitHubRepository {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct GitHubInstallation {
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct GitHubPushEvent {
     #[serde(rename = "ref")]
     pub git_ref: String,
     pub after: String,
     pub repository: GitHubRepository,
+    #[serde(default)]
+    pub installation: Option<GitHubInstallation>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubInstallationEvent {
+    pub action: String,
+    pub installation: GitHubInstallation,
+    #[serde(default)]
+    pub repositories: Vec<GitHubRepository>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubInstallationRepositoriesEvent {
+    pub action: String,
+    pub installation: GitHubInstallation,
+    #[serde(default)]
+    pub repositories_added: Vec<GitHubRepository>,
+    #[serde(default)]
+    pub repositories_removed: Vec<GitHubRepository>,
 }
 
 impl GitHubPushEvent {

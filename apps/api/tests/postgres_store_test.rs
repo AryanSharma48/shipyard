@@ -69,6 +69,7 @@ async fn test_pg_migrations_and_project_crud_and_repo_lookup() {
         root_dir: None,
         owner_github_id: None,
         owner_username: None,
+        github_installation_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -116,6 +117,7 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
         root_dir: None,
         owner_github_id: None,
         owner_username: None,
+        github_installation_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -270,6 +272,7 @@ async fn test_pg_control_plane_restart_durability() {
                 root_dir: None,
                 owner_github_id: None,
                 owner_username: None,
+                github_installation_id: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -376,6 +379,7 @@ async fn test_pg_project_env_vars_crud_and_isolation() {
             root_dir: None,
             owner_github_id: None,
             owner_username: None,
+            github_installation_id: None,
             created_at: now,
             updated_at: now,
         })

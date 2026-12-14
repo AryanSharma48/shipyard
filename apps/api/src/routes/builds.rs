@@ -300,7 +300,17 @@ pub async fn trigger_project_build(
             validate_commit_sha(sha)?;
             sha.to_string()
         }
-        None => resolve_latest_commit_sha(&state, &project.repo_url, &branch).await?,
+        None => {
+            resolve_latest_commit_sha(
+                &state,
+                project.id,
+                &project.repo_url,
+                &branch,
+                project.github_installation_id,
+                project.owner_github_id,
+            )
+            .await?
+        }
     };
 
     let build = Build {
@@ -333,8 +343,11 @@ pub async fn trigger_project_build(
 
 async fn resolve_latest_commit_sha(
     state: &AppState,
+    project_id: Uuid,
     repo_url: &str,
     branch: &str,
+    cached_installation_id: Option<i64>,
+    owner_github_id: Option<i64>,
 ) -> Result<String, ApiError> {
     let (owner, repo) = parse_github_owner_repo(repo_url)?;
     let url = format!(
@@ -342,11 +355,45 @@ async fn resolve_latest_commit_sha(
         state.github_api_base.trim_end_matches('/')
     );
 
+    let access_token = if let Some(app) = &state.github_app {
+        let required_account_id = if cached_installation_id.is_some() {
+            None
+        } else {
+            owner_github_id
+        };
+        match app
+            .token_for_repo(&owner, &repo, cached_installation_id, required_account_id)
+            .await
+        {
+            Ok(Some((resolved_id, token))) => {
+                if cached_installation_id != Some(resolved_id) {
+                    let _ = state
+                        .store
+                        .set_project_github_installation(project_id, Some(resolved_id))
+                        .await;
+                }
+                Some(token)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!(
+                    "Warning: GitHub App token mint failed for {owner}/{repo}; falling back to unauthenticated request: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let client = crate::aws::default_http_client();
-    let req = client
+    let mut req = client
         .get(&url)
         .header("User-Agent", "shipyard-cloud")
         .header("Accept", "application/vnd.github+json");
+    if let Some(token) = &access_token {
+        req = req.bearer_auth(token);
+    }
 
     let resp = req
         .send()

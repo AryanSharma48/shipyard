@@ -6,7 +6,7 @@ import { Skeleton } from '@/components/common/skeleton';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { formatRelativeTime } from '@/lib/utils';
-import { api } from '@/services/api';
+import { api, GITHUB_APP_INSTALL_URL } from '@/services/api';
 
 const SKELETON_CARDS = [1, 2, 3];
 
@@ -18,6 +18,13 @@ export function DashboardPage() {
   const projectsQuery = useQuery({
     queryKey: queryKeys.projects.list(),
     queryFn: api.listProjects,
+  });
+
+  const installationQuery = useQuery({
+    queryKey: queryKeys.github.installation(),
+    queryFn: api.getGithubInstallation,
+    enabled: Boolean(user),
+    staleTime: 60_000,
   });
 
   const projects = projectsQuery.data ?? [];
@@ -54,6 +61,29 @@ export function DashboardPage() {
           <span>New Project</span>
         </Link>
       </div>
+
+      {GITHUB_APP_INSTALL_URL &&
+        installationQuery.data?.configured &&
+        !installationQuery.data.installed && (
+          <div className="rounded-lg border border-border bg-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-semibold text-foreground">
+                Connect the Shipyard GitHub App for Auto-Deploy
+              </p>
+              <p className="mt-0.5 text-xs text-muted">
+                Install the GitHub App on your repositories so every push automatically redeploys
+                and private repos can be imported directly.
+              </p>
+            </div>
+            <a
+              href={GITHUB_APP_INSTALL_URL}
+              className="inline-flex items-center gap-1.5 shrink-0 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover"
+            >
+              <span>Install GitHub App</span>
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          </div>
+        )}
 
       {projects.length > 1 && (
         <div className="relative max-w-sm">

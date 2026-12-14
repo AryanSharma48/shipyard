@@ -1464,6 +1464,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

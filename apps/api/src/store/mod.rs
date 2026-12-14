@@ -58,6 +58,15 @@ pub trait ProjectStore: Send + Sync {
         default_branch: Option<String>,
         root_dir: Option<Option<String>>,
     ) -> BoxFuture<'_, Result<Project, ApiError>>;
+    fn set_project_github_installation(
+        &self,
+        id: Uuid,
+        installation_id: Option<i64>,
+    ) -> BoxFuture<'_, Result<(), ApiError>>;
+    fn clear_github_installation(
+        &self,
+        installation_id: i64,
+    ) -> BoxFuture<'_, Result<u64, ApiError>>;
     fn delete_project(&self, id: Uuid) -> BoxFuture<'_, Result<bool, ApiError>>;
     fn upsert_user(&self, user: &AuthUser) -> BoxFuture<'_, Result<(), ApiError>>;
 
@@ -308,6 +317,40 @@ impl ProjectStore for MemoryProjectStore {
             }
 
             Ok(updated)
+        })
+    }
+
+    fn set_project_github_installation(
+        &self,
+        id: Uuid,
+        installation_id: Option<i64>,
+    ) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            let mut lock = self.projects.write().await;
+            if let Some(project) = lock.get_mut(&id) {
+                project.github_installation_id = installation_id;
+                project.updated_at = Utc::now();
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_github_installation(
+        &self,
+        installation_id: i64,
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        Box::pin(async move {
+            let mut lock = self.projects.write().await;
+            let now = Utc::now();
+            let mut count = 0u64;
+            for project in lock.values_mut() {
+                if project.github_installation_id == Some(installation_id) {
+                    project.github_installation_id = None;
+                    project.updated_at = now;
+                    count += 1;
+                }
+            }
+            Ok(count)
         })
     }
 

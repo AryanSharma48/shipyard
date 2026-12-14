@@ -1,6 +1,7 @@
 use shipyard_api::adapter::{EcsFargateRuntimeAdapter, RuntimeAdapter};
 use shipyard_api::auth::OAuthConfig;
 use shipyard_api::builder::{BuildWorker, CodeBuildContainerRunner};
+use shipyard_api::github_app::GitHubAppClient;
 use shipyard_api::queue::SqsJobQueue;
 use shipyard_api::store::PgProjectStore;
 use shipyard_api::{AppState, create_app};
@@ -35,8 +36,15 @@ async fn main() {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "https://api.github.com".to_string());
+    let github_app = GitHubAppClient::from_env(&github_api_base)
+        .expect("Failed to configure GitHubAppClient")
+        .map(Arc::new);
+    if github_app.is_some() {
+        println!("Configured GitHub App installation token authentication");
+    }
     state = state
         .with_github_config(github_api_base)
+        .with_github_app(github_app)
         .with_oauth_config(OAuthConfig::from_env());
 
     if let Ok(queue_url) = std::env::var("SQS_QUEUE_URL")
@@ -125,7 +133,8 @@ async fn main() {
     {
         let runner = CodeBuildContainerRunner::from_env(ecr_url.trim())
             .expect("Failed to configure CodeBuildContainerRunner")
-            .with_store(state.store.clone());
+            .with_store(state.store.clone())
+            .with_github_app(state.github_app.clone());
         println!("Configured AWS CodeBuild -> ECR container runner");
         BuildWorker::with_runner(
             state.store.clone(),

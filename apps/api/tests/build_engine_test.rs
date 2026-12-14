@@ -303,6 +303,7 @@ async fn test_build_worker_automated_deployment_success() {
         root_dir: None,
         owner_github_id: None,
         owner_username: None,
+        github_installation_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -381,6 +382,7 @@ async fn test_build_worker_automated_deployment_adapter_failure() {
         root_dir: None,
         owner_github_id: None,
         owner_username: None,
+        github_installation_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };

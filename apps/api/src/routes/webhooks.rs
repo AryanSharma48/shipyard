@@ -1,6 +1,9 @@
 use crate::AppState;
 use crate::error::ApiError;
-use crate::models::{Build, BuildStatus, GitHubPushEvent};
+use crate::models::{
+    Build, BuildStatus, GitHubInstallationEvent, GitHubInstallationRepositoriesEvent,
+    GitHubPushEvent,
+};
 use axum::{
     Json,
     body::Bytes,
@@ -113,6 +116,20 @@ async fn process_event(
                 }
             };
 
+            // Sync GitHub App installation ID if carried on the push payload (best-effort; never fail the push)
+            if let Some(inst) = &push_event.installation
+                && project.github_installation_id != Some(inst.id)
+                && let Err(err) = state
+                    .store
+                    .set_project_github_installation(project.id, Some(inst.id))
+                    .await
+            {
+                eprintln!(
+                    "Warning: failed to sync github_installation_id for project {}: {err}",
+                    project.id
+                );
+            }
+
             // Filter for default or target branch
             if project.default_branch != push_event.branch_name() {
                 return Ok((
@@ -154,6 +171,79 @@ async fn process_event(
                     "status": "queued",
                     "build_id": created.id,
                     "commit_sha": created.commit_sha
+                })),
+            ))
+        }
+        "installation" => {
+            let event: GitHubInstallationEvent = serde_json::from_slice(body).map_err(|err| {
+                ApiError::BadRequest(format!("Failed to parse installation event: {err}"))
+            })?;
+
+            match event.action.as_str() {
+                "deleted" | "suspend" => {
+                    state
+                        .store
+                        .clear_github_installation(event.installation.id)
+                        .await?;
+                }
+                "created" | "unsuspend" => {
+                    for repo in &event.repositories {
+                        if let Some(project) =
+                            state.store.find_project_by_repo(&repo.full_name).await?
+                        {
+                            state
+                                .store
+                                .set_project_github_installation(
+                                    project.id,
+                                    Some(event.installation.id),
+                                )
+                                .await?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "installation_synced",
+                    "action": event.action
+                })),
+            ))
+        }
+        "installation_repositories" => {
+            let event: GitHubInstallationRepositoriesEvent =
+                serde_json::from_slice(body).map_err(|err| {
+                    ApiError::BadRequest(format!(
+                        "Failed to parse installation_repositories event: {err}"
+                    ))
+                })?;
+
+            for repo in &event.repositories_added {
+                if let Some(project) = state.store.find_project_by_repo(&repo.full_name).await? {
+                    state
+                        .store
+                        .set_project_github_installation(project.id, Some(event.installation.id))
+                        .await?;
+                }
+            }
+            for repo in &event.repositories_removed {
+                if let Some(project) = state.store.find_project_by_repo(&repo.full_name).await?
+                    && project.github_installation_id == Some(event.installation.id)
+                {
+                    state
+                        .store
+                        .set_project_github_installation(project.id, None)
+                        .await?;
+                }
+            }
+
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "installation_repositories_synced",
+                    "action": event.action
                 })),
             ))
         }

@@ -3,6 +3,7 @@ pub mod auth;
 pub mod aws;
 pub mod builder;
 pub mod error;
+pub mod github_app;
 pub mod models;
 pub mod orchestrator;
 pub mod queue;
@@ -18,6 +19,7 @@ use axum::{
     middleware,
     routing::{any, delete, get, post, put},
 };
+use github_app::GitHubAppClient;
 use queue::JobQueue;
 use routes::builds::LiveBuildLogCache;
 use std::sync::Arc;
@@ -32,6 +34,7 @@ pub struct AppState {
     pub webhook_secret: String,
     pub api_key: Option<String>,
     pub github_api_base: String,
+    pub github_app: Option<Arc<GitHubAppClient>>,
     pub oauth: OAuthConfig,
     pub auth_sessions: Arc<AuthSessionStore>,
     pub ecs_log_group_name: String,
@@ -54,6 +57,7 @@ impl AppState {
             webhook_secret,
             api_key: None,
             github_api_base: "https://api.github.com".to_string(),
+            github_app: None,
             oauth: OAuthConfig::default(),
             auth_sessions: Arc::new(AuthSessionStore::new()),
             ecs_log_group_name: non_empty_env("ECS_LOG_GROUP_NAME")
@@ -98,6 +102,11 @@ impl AppState {
         if !base.is_empty() {
             self.github_api_base = base;
         }
+        self
+    }
+
+    pub fn with_github_app(mut self, github_app: Option<Arc<GitHubAppClient>>) -> Self {
+        self.github_app = github_app;
         self
     }
 
@@ -171,6 +180,10 @@ impl AppState {
 
 pub fn create_app(state: AppState) -> Router {
     let protected = Router::new()
+        .route(
+            "/github/installation",
+            get(routes::projects::get_github_installation),
+        )
         .route(
             "/projects",
             post(routes::projects::create_project).get(routes::projects::list_projects),

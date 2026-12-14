@@ -1,8 +1,9 @@
 use crate::AppState;
 use crate::adapter::ecs::{is_reserved_project_slug, slugify_project_name};
 use crate::auth::AuthUser;
-use crate::builder::{RepoInspection, inspect_github_repo};
+use crate::builder::{RepoInspection, inspect_github_repo, parse_github_owner_repo};
 use crate::error::ApiError;
+use crate::github_app::GitHubInstallationRepo;
 use crate::models::{
     CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, UpdateProjectRequest,
     normalize_root_dir,
@@ -13,7 +14,81 @@ use axum::{
     http::StatusCode,
 };
 use chrono::Utc;
+use serde::Serialize;
 use uuid::Uuid;
+
+#[derive(Debug, Serialize)]
+pub struct GitHubInstallationStatus {
+    pub configured: bool,
+    pub installed: bool,
+    pub installation_id: Option<i64>,
+    pub repositories: Vec<GitHubInstallationRepo>,
+}
+
+pub async fn get_github_installation(
+    State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
+) -> Result<Json<GitHubInstallationStatus>, ApiError> {
+    let Some(app) = &state.github_app else {
+        return Ok(Json(GitHubInstallationStatus {
+            configured: false,
+            installed: false,
+            installation_id: None,
+            repositories: Vec::new(),
+        }));
+    };
+
+    let Some(Extension(user)) = auth_user else {
+        return Ok(Json(GitHubInstallationStatus {
+            configured: true,
+            installed: false,
+            installation_id: None,
+            repositories: Vec::new(),
+        }));
+    };
+
+    let inst = match app.lookup_user_installation(&user.username).await {
+        Ok(Some(inst)) if inst.account_id == Some(user.github_id) => inst,
+        Ok(_) => {
+            return Ok(Json(GitHubInstallationStatus {
+                configured: true,
+                installed: false,
+                installation_id: None,
+                repositories: Vec::new(),
+            }));
+        }
+        Err(err) => {
+            eprintln!(
+                "Warning: GitHub App user installation lookup failed for '{}': {err}",
+                user.username
+            );
+            return Ok(Json(GitHubInstallationStatus {
+                configured: true,
+                installed: false,
+                installation_id: None,
+                repositories: Vec::new(),
+            }));
+        }
+    };
+
+    let repositories = match app.list_installation_repos(inst.id).await {
+        Ok(repos) => repos,
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to list repositories for installation {}: {err}",
+                inst.id
+            );
+            Vec::new()
+        }
+    };
+
+    Ok(Json(GitHubInstallationStatus {
+        configured: true,
+        installed: true,
+        installation_id: Some(inst.id),
+        repositories,
+    }))
+}
 
 pub(crate) async fn get_owned_project(
     state: &AppState,
@@ -89,6 +164,26 @@ pub async fn create_project(
         })?;
     }
 
+    let caller_github_id = auth_user.as_ref().map(|Extension(u)| u.github_id);
+    let github_installation_id = if let Some(app) = &state.github_app
+        && let Ok((owner, repo)) = parse_github_owner_repo(payload.repo_url.trim())
+    {
+        match app.lookup_repo_installation(&owner, &repo).await {
+            Ok(Some(inst)) if caller_github_id.is_none() || inst.account_id == caller_github_id => {
+                Some(inst.id)
+            }
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!(
+                    "Warning: GitHub App installation lookup failed for {owner}/{repo}: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let now = Utc::now();
     let project = Project {
         id: Uuid::new_v4(),
@@ -102,6 +197,7 @@ pub async fn create_project(
         root_dir,
         owner_github_id: auth_user.as_ref().map(|Extension(u)| u.github_id),
         owner_username: auth_user.map(|Extension(u)| u.username),
+        github_installation_id,
         created_at: now,
         updated_at: now,
     };
@@ -188,6 +284,7 @@ pub async fn delete_project(
 
 pub async fn inspect_project_repo(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     Json(payload): Json<InspectRepoRequest>,
 ) -> Result<Json<RepoInspection>, ApiError> {
     let repo_url = payload.repo_url.trim();
@@ -197,9 +294,38 @@ pub async fn inspect_project_repo(
         ));
     }
 
+    let caller_github_id = auth_user.as_ref().map(|Extension(u)| u.github_id);
+    let cached_id = match state.store.find_project_by_repo(repo_url).await {
+        Ok(Some(p)) if caller_github_id.is_none() || p.owner_github_id == caller_github_id => {
+            p.github_installation_id
+        }
+        _ => None,
+    };
+
+    let access_token = if let Some(app) = &state.github_app
+        && let Ok((owner, repo)) = parse_github_owner_repo(repo_url)
+    {
+        match app
+            .token_for_repo(&owner, &repo, cached_id, caller_github_id)
+            .await
+        {
+            Ok(Some((_, token))) => Some(token),
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!(
+                    "Warning: GitHub App token mint failed during inspect for {owner}/{repo}: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let inspection = inspect_github_repo(
         &crate::aws::default_http_client(),
         &state.github_api_base,
+        access_token.as_deref(),
         repo_url,
         payload.branch.as_deref(),
     )

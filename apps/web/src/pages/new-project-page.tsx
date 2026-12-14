@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
-import { ArrowLeft, Check, Folder, GitBranch, Search } from 'lucide-react';
+import { ArrowLeft, Check, ExternalLink, Folder, GitBranch, Lock, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn } from '@/lib/utils';
-import { api, type RepoInspection } from '@/services/api';
+import {
+  api,
+  GITHUB_APP_INSTALL_URL,
+  type GitHubInstallationRepo,
+  type RepoInspection,
+} from '@/services/api';
 
 function suggestNameFromRepoUrl(url: string): string {
   const cleaned = url.trim().replace(/\/+$/, '').replace(/\.git$/, '');
@@ -29,6 +34,13 @@ export function NewProjectPage() {
   const [name, setName] = useState(() => suggestNameFromRepoUrl(initialRepoUrl.current));
   const [rootDir, setRootDir] = useState<string>('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
+  const [repoFilter, setRepoFilter] = useState('');
+
+  const installationQuery = useQuery({
+    queryKey: queryKeys.github.installation(),
+    queryFn: api.getGithubInstallation,
+    staleTime: 60_000,
+  });
 
   const inspectMutation = useMutation({
     mutationFn: api.inspectRepo,
@@ -81,6 +93,22 @@ export function NewProjectPage() {
     });
   };
 
+  const handleSelectRepo = (repo: GitHubInstallationRepo) => {
+    setRepoUrl(repo.html_url);
+    setBranch(repo.default_branch || 'main');
+    setName(suggestNameFromRepoUrl(repo.html_url));
+    setRootDir('');
+    inspectMutation.mutate({
+      repo_url: repo.html_url,
+      branch: repo.default_branch || undefined,
+    });
+  };
+
+  const installation = installationQuery.data;
+  const filteredRepos = (installation?.repositories ?? []).filter((r) =>
+    r.full_name.toLowerCase().includes(repoFilter.trim().toLowerCase()),
+  );
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmedName = name.trim();
@@ -115,6 +143,95 @@ export function NewProjectPage() {
           register it with Shipyard.
         </p>
       </div>
+
+      {installation?.installed ? (
+        <div className="rounded-lg border border-border bg-panel p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <p className="text-sm font-medium text-foreground">Import from GitHub</p>
+              <p className="text-xs text-muted">
+                Pick a repository granted to the Shipyard GitHub App, or paste any URL below.
+              </p>
+            </div>
+            {installation.installation_id != null && (
+              <a
+                href={`https://github.com/settings/installations/${installation.installation_id}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 shrink-0 text-xs font-medium text-muted hover:text-foreground"
+              >
+                <span>Configure Repo Access</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
+          </div>
+
+          {installation.repositories.length > 5 && (
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+              <input
+                type="text"
+                value={repoFilter}
+                onChange={(e) => setRepoFilter(e.target.value)}
+                placeholder="Filter repositories..."
+                className="w-full rounded-md border border-border bg-canvas pl-8 pr-3 py-1.5 text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
+              />
+            </div>
+          )}
+
+          {filteredRepos.length > 0 ? (
+            <div className="max-h-56 overflow-y-auto divide-y divide-border rounded-md border border-border bg-canvas">
+              {filteredRepos.map((repo) => (
+                <button
+                  key={repo.full_name}
+                  type="button"
+                  onClick={() => handleSelectRepo(repo)}
+                  className={cn(
+                    'w-full flex items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-panel transition-colors cursor-pointer',
+                    repoUrl === repo.html_url && 'bg-panel',
+                  )}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-mono text-foreground truncate">
+                    {repo.private && <Lock className="h-3 w-3 shrink-0 text-muted" />}
+                    <span className="truncate">{repo.full_name}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-2 shrink-0 text-muted">
+                    <span className="font-mono">{repo.default_branch}</span>
+                    <span className="rounded border border-border px-1.5 py-0.5 text-[10px]">
+                      Import
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-muted">
+              {installation.repositories.length === 0
+                ? 'No repositories are selected for the GitHub App yet. Click "Configure Repo Access" to grant repositories.'
+                : 'No repositories match that filter.'}
+            </p>
+          )}
+        </div>
+      ) : (
+        GITHUB_APP_INSTALL_URL && (
+          <div className="rounded-lg border border-border bg-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-medium text-foreground">Enable Auto-Deploy on Push</p>
+              <p className="mt-0.5 text-xs text-muted">
+                Install the Shipyard GitHub App on your repository to automatically redeploy on
+                every push to your default branch (and to access private repos).
+              </p>
+            </div>
+            <a
+              href={GITHUB_APP_INSTALL_URL}
+              className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40"
+            >
+              <span>Install GitHub App</span>
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          </div>
+        )
+      )}
 
       <form
         onSubmit={handleSubmit}

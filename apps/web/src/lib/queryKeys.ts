@@ -4,6 +4,9 @@ export const queryKeys = {
   auth: {
     me: () => ['shipyard', 'auth', 'me'] as const,
   },
+  github: {
+    installation: () => ['shipyard', 'github', 'installation'] as const,
+  },
   projects: {
     all: ['shipyard', 'projects'] as const,
     list: () => ['shipyard', 'projects', 'list'] as const,

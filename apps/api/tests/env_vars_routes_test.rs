@@ -309,6 +309,7 @@ async fn test_env_vars_protected_by_api_key_guard() {
             root_dir: None,
             owner_github_id: None,
             owner_username: None,
+            github_installation_id: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         })

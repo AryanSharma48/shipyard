@@ -1,11 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from '@tanstack/react-router';
-import { Check, Folder, Search, Trash2 } from 'lucide-react';
+import { Check, ExternalLink, Folder, Search, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn } from '@/lib/utils';
-import { api, type RepoInspection } from '@/services/api';
+import { api, GITHUB_APP_INSTALL_URL, type RepoInspection } from '@/services/api';
 
 export function ProjectSettingsPage() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
@@ -249,6 +249,57 @@ export function ProjectSettingsPage() {
         </button>
       </div>
     </form>
+
+      <div className="rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-foreground">Auto-Deploy on Push</h3>
+            <span
+              className={cn(
+                'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                project.github_installation_id != null
+                  ? 'bg-status-healthy/15 text-status-healthy'
+                  : 'bg-canvas text-muted border border-border',
+              )}
+            >
+              {project.github_installation_id != null ? 'GitHub App Connected' : 'Not Connected'}
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-muted">
+            {project.github_installation_id != null ? (
+              <>
+                Pushes to <span className="font-mono text-foreground">{project.default_branch}</span>{' '}
+                automatically trigger a build and deployment.
+              </>
+            ) : (
+              <>
+                Install the Shipyard GitHub App on this repository so pushes to{' '}
+                <span className="font-mono text-foreground">{project.default_branch}</span>{' '}
+                automatically redeploy without clicking Trigger Deploy.
+              </>
+            )}
+          </p>
+        </div>
+        {GITHUB_APP_INSTALL_URL && (
+          <a
+            href={
+              project.github_installation_id != null
+                ? `https://github.com/settings/installations/${project.github_installation_id}`
+                : GITHUB_APP_INSTALL_URL
+            }
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40"
+          >
+            <span>
+              {project.github_installation_id != null
+                ? 'Manage GitHub App'
+                : 'Install GitHub App'}
+            </span>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        )}
+      </div>
 
       <div className="rounded-lg border border-status-failed/30 bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>

@@ -423,3 +423,200 @@ async fn test_webhook_push_propagates_project_root_dir() {
     let dequeued = queue.dequeue().await.unwrap().unwrap();
     assert_eq!(dequeued.root_dir.as_deref(), Some("backend"));
 }
+
+#[tokio::test]
+async fn test_github_app_push_links_installation_and_triggers_build() {
+    use shipyard_api::queue::{JobQueue, MemoryJobQueue};
+    use std::sync::Arc;
+
+    let queue = Arc::new(MemoryJobQueue::new());
+    let state = AppState::in_memory_with_secret(TEST_SECRET.to_string()).with_queue(queue.clone());
+    let app = create_app(state);
+
+    let project_id = create_test_project(&app, "https://github.com/octocat/auto-app", "main").await;
+
+    let push_body = serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "abcdef1234567890",
+        "repository": {
+            "full_name": "octocat/auto-app"
+        },
+        "installation": {
+            "id": 98765
+        }
+    })
+    .to_string();
+    let sig = compute_signature(TEST_SECRET, push_body.as_bytes());
+    let push_req = Request::builder()
+        .uri("/webhooks/github")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "delivery-gh-app-push-1")
+        .header("x-hub-signature-256", sig)
+        .body(Body::from(push_body))
+        .unwrap();
+    let push_res = app.clone().oneshot(push_req).await.unwrap();
+    assert_eq!(push_res.status(), StatusCode::ACCEPTED);
+
+    let dequeued = queue.dequeue().await.unwrap().unwrap();
+    assert_eq!(dequeued.commit_sha, "abcdef1234567890");
+
+    let get_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{project_id}"))
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let project_json = response_json(get_res.into_body()).await;
+    assert_eq!(project_json["github_installation_id"], 98765);
+}
+
+#[tokio::test]
+async fn test_github_app_installation_events_sync_and_clear_installation_id() {
+    let state = AppState::in_memory_with_secret(TEST_SECRET.to_string());
+    let app = create_app(state);
+
+    let project_id =
+        create_test_project(&app, "https://github.com/octocat/install-sync", "main").await;
+
+    let send_event = |event: &'static str, delivery: &'static str, payload: Value| {
+        let app = app.clone();
+        async move {
+            let body = payload.to_string();
+            let sig = compute_signature(TEST_SECRET, body.as_bytes());
+            let req = Request::builder()
+                .uri("/webhooks/github")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-github-event", event)
+                .header("x-github-delivery", delivery)
+                .header("x-hub-signature-256", sig)
+                .body(Body::from(body))
+                .unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    };
+
+    let fetch_installation_id = || {
+        let app = app.clone();
+        let project_id = project_id.clone();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/projects/{project_id}"))
+                        .method("GET")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let json = response_json(res.into_body()).await;
+            json["github_installation_id"].as_i64()
+        }
+    };
+
+    // 1. Repo added to installation
+    let res = send_event(
+        "installation_repositories",
+        "del-inst-1",
+        serde_json::json!({
+            "action": "added",
+            "installation": { "id": 4242 },
+            "repositories_added": [{ "full_name": "octocat/install-sync" }],
+            "repositories_removed": []
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(fetch_installation_id().await, Some(4242));
+
+    // 2. Repo removed from installation
+    let res = send_event(
+        "installation_repositories",
+        "del-inst-2",
+        serde_json::json!({
+            "action": "removed",
+            "installation": { "id": 4242 },
+            "repositories_added": [],
+            "repositories_removed": [{ "full_name": "octocat/install-sync" }]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(fetch_installation_id().await, None);
+
+    // 3. Installation created -> links repo, suspended -> clears, unsuspended -> re-links, deleted -> clears
+    let res = send_event(
+        "installation",
+        "del-inst-3",
+        serde_json::json!({
+            "action": "created",
+            "installation": { "id": 5555 },
+            "repositories": [{ "full_name": "octocat/install-sync" }]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(fetch_installation_id().await, Some(5555));
+
+    let res = send_event(
+        "installation",
+        "del-inst-3b",
+        serde_json::json!({
+            "action": "suspend",
+            "installation": { "id": 5555 },
+            "repositories": []
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(fetch_installation_id().await, None);
+
+    let res = send_event(
+        "installation",
+        "del-inst-3c",
+        serde_json::json!({
+            "action": "unsuspend",
+            "installation": { "id": 5555 },
+            "repositories": [{ "full_name": "octocat/install-sync" }]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(fetch_installation_id().await, Some(5555));
+
+    let res = send_event(
+        "installation",
+        "del-inst-4",
+        serde_json::json!({
+            "action": "deleted",
+            "installation": { "id": 5555 },
+            "repositories": []
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(fetch_installation_id().await, None);
+
+    // 4. Push to a non-default branch still syncs installation ID even though build is ignored
+    let res = send_event(
+        "push",
+        "del-inst-5",
+        serde_json::json!({
+            "ref": "refs/heads/feature-branch",
+            "after": "1234567890abcdef",
+            "repository": { "full_name": "octocat/install-sync" },
+            "installation": { "id": 7777 }
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(fetch_installation_id().await, Some(7777));
+}

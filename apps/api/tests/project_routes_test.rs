@@ -867,3 +867,23 @@ async fn test_reserved_project_slugs_rejected_and_subdomain_url_formatted() {
         .unwrap();
     assert_eq!(rename_reserved.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn test_github_installation_status_when_unconfigured() {
+    let app = create_app(AppState::in_memory());
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/github/installation")
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = response_json(res.into_body()).await;
+    assert_eq!(body["configured"], false);
+    assert_eq!(body["installed"], false);
+    assert_eq!(body["repositories"], serde_json::json!([]));
+}

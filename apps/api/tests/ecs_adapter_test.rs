@@ -523,6 +523,7 @@ async fn seed_project_and_build(
         root_dir: None,
         owner_github_id: None,
         owner_username: None,
+        github_installation_id: None,
         created_at: now,
         updated_at: now,
     };

@@ -29,6 +29,7 @@ struct ProjectRow {
     root_dir: Option<String>,
     owner_github_id: Option<i64>,
     owner_username: Option<String>,
+    github_installation_id: Option<i64>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -43,6 +44,7 @@ impl From<ProjectRow> for Project {
             root_dir: row.root_dir,
             owner_github_id: row.owner_github_id,
             owner_username: row.owner_username,
+            github_installation_id: row.github_installation_id,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -278,9 +280,9 @@ impl ProjectStore for PgProjectStore {
             let slug = slugify_project_name(&project.name);
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                INSERT INTO projects (id, name, slug, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                INSERT INTO projects (id, name, slug, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 "#,
             )
             .bind(project.id)
@@ -291,6 +293,7 @@ impl ProjectStore for PgProjectStore {
             .bind(&project.root_dir)
             .bind(project.owner_github_id)
             .bind(&project.owner_username)
+            .bind(project.github_installation_id)
             .bind(project.created_at)
             .bind(project.updated_at)
             .fetch_one(&self.pool)
@@ -305,7 +308,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 FROM projects
                 WHERE id = $1
                 "#,
@@ -324,7 +327,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 FROM projects
                 WHERE LOWER(slug) = LOWER($1)
                 "#,
@@ -342,7 +345,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 FROM projects
                 ORDER BY created_at DESC
                 "#,
@@ -362,7 +365,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 FROM projects
                 WHERE owner_github_id = $1
                 ORDER BY created_at DESC
@@ -412,7 +415,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 FROM projects
                 WHERE repo_full_name = $1 OR LOWER(repo_url) = LOWER($2)
                 LIMIT 1
@@ -438,7 +441,7 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let existing = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 FROM projects
                 WHERE id = $1
                 "#,
@@ -464,7 +467,7 @@ impl ProjectStore for PgProjectStore {
                 UPDATE projects
                 SET name = $2, slug = $3, default_branch = $4, root_dir = $5, updated_at = $6
                 WHERE id = $1
-                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, created_at, updated_at
+                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
                 "#,
             )
             .bind(id)
@@ -496,6 +499,50 @@ impl ProjectStore for PgProjectStore {
             }
 
             Ok(updated.into())
+        })
+    }
+
+    fn set_project_github_installation(
+        &self,
+        id: Uuid,
+        installation_id: Option<i64>,
+    ) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                UPDATE projects
+                SET github_installation_id = $2, updated_at = $3
+                WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .bind(installation_id)
+            .bind(Utc::now())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(())
+        })
+    }
+
+    fn clear_github_installation(
+        &self,
+        installation_id: i64,
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        Box::pin(async move {
+            let result = sqlx::query(
+                r#"
+                UPDATE projects
+                SET github_installation_id = NULL, updated_at = $2
+                WHERE github_installation_id = $1
+                "#,
+            )
+            .bind(installation_id)
+            .bind(Utc::now())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            Ok(result.rows_affected())
         })
     }
 

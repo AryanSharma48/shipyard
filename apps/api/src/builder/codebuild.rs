@@ -2,6 +2,7 @@ use crate::aws::{AwsCredentials, AwsSigV4Client, non_empty_env};
 use crate::builder::detector::{DetectedRuntime, detect_runtime_from_github};
 use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
 use crate::error::ApiError;
+use crate::github_app::GitHubAppClient;
 use crate::models::normalize_root_dir;
 use crate::queue::BuildJob;
 use crate::store::{BoxFuture, ProjectStore};
@@ -51,6 +52,7 @@ pub struct CodeBuildContainerRunner {
     ecr_registry: String,
     ecr_repository_name: String,
     store: Option<Arc<dyn ProjectStore>>,
+    github_app: Option<Arc<GitHubAppClient>>,
 }
 
 impl CodeBuildContainerRunner {
@@ -77,11 +79,17 @@ impl CodeBuildContainerRunner {
             ecr_registry,
             ecr_repository_name,
             store: None,
+            github_app: None,
         })
     }
 
     pub fn with_store(mut self, store: Arc<dyn ProjectStore>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    pub fn with_github_app(mut self, github_app: Option<Arc<GitHubAppClient>>) -> Self {
+        self.github_app = github_app;
         self
     }
 
@@ -104,9 +112,56 @@ impl CodeBuildContainerRunner {
         let clone_url = format!("https://github.com/{owner}/{repo}.git");
         let root_dir = normalize_root_dir(job.root_dir.as_deref())?;
 
+        // Mint a short-lived GitHub App installation token when configured so private repos can be inspected & cloned.
+        let installation_token = if let Some(app) = &self.github_app {
+            let project = match &self.store {
+                Some(store) => store.get_project(job.project_id).await.ok().flatten(),
+                None => None,
+            };
+            let cached_id = project.as_ref().and_then(|p| p.github_installation_id);
+            let required_account_id = if cached_id.is_some() {
+                None
+            } else {
+                project.as_ref().and_then(|p| p.owner_github_id)
+            };
+            match app
+                .token_for_repo(&owner, &repo, cached_id, required_account_id)
+                .await
+            {
+                Ok(Some((resolved_id, token))) => {
+                    if cached_id != Some(resolved_id)
+                        && let Some(store) = &self.store
+                    {
+                        let _ = store
+                            .set_project_github_installation(job.project_id, Some(resolved_id))
+                            .await;
+                    }
+                    Some(token)
+                }
+                Ok(None) => {
+                    logs.push(format!(
+                        "[shipyard] GitHub App is not installed on {owner}/{repo}; proceeding unauthenticated (install the GitHub App for private repos)"
+                    ));
+                    None
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: GitHub App token mint failed for {owner}/{repo}; falling back to unauthenticated build: {err}"
+                    );
+                    logs.push(format!(
+                        "[shipyard] Warning: GitHub App token unavailable ({err}); proceeding unauthenticated"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let (runtime, generated_dockerfile) = detect_runtime_from_github(
             &self.http,
             &self.config.github_api_base,
+            installation_token.as_deref(),
             &owner,
             &repo,
             &job.commit_sha,
@@ -141,6 +196,7 @@ impl CodeBuildContainerRunner {
                 &image_tag_name,
                 root_dir.as_deref(),
                 generated_dockerfile.as_deref(),
+                installation_token.as_deref(),
             )
             .await?;
         logs.push(format!(
@@ -189,6 +245,7 @@ impl CodeBuildContainerRunner {
         image_tag_name: &str,
         root_dir: Option<&str>,
         generated_dockerfile: Option<&str>,
+        installation_token: Option<&str>,
     ) -> Result<String, ApiError> {
         let mut env_vars = vec![
             env_var_json("REPO_URL", clone_url),
@@ -207,6 +264,9 @@ impl CodeBuildContainerRunner {
                 "SHIPYARD_DOCKERFILE_HEX",
                 &hex::encode(df.as_bytes()),
             ));
+        }
+        if let Some(token) = installation_token {
+            env_vars.push(env_var_json("GITHUB_INSTALLATION_TOKEN", token));
         }
 
         let payload = serde_json::json!({
@@ -375,7 +435,23 @@ phases:
       - mkdir -p "$SRC_ROOT" && cd "$SRC_ROOT"
       - git init
       - git remote add origin "$REPO_URL"
-      - git fetch --depth 1 origin "$COMMIT_SHA" || git fetch --depth 50 origin "$BRANCH"
+      - |
+        if [ -n "${GITHUB_INSTALLATION_TOKEN:-}" ]; then
+          GIT_ASKPASS_SCRIPT=$(mktemp)
+          cat > "$GIT_ASKPASS_SCRIPT" <<'ASKPASS_EOF'
+        #!/bin/sh
+        case "$1" in
+          *Username*) echo "x-access-token" ;;
+          *) echo "$GITHUB_INSTALLATION_TOKEN" ;;
+        esac
+        ASKPASS_EOF
+          chmod +x "$GIT_ASKPASS_SCRIPT"
+          export GIT_TERMINAL_PROMPT=0
+          GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 1 origin "$COMMIT_SHA" || GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 50 origin "$BRANCH"
+          rm -f "$GIT_ASKPASS_SCRIPT"
+        else
+          git fetch --depth 1 origin "$COMMIT_SHA" || git fetch --depth 50 origin "$BRANCH"
+        fi
       - git checkout "$COMMIT_SHA"
   build:
     commands:

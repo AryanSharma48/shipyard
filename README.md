@@ -121,7 +121,8 @@ ECS_PORT=3000
 ECS_HEALTH_CHECK_PATH=/health
 ECS_IDLE_TIMEOUT_SECS=900
 SHIPYARD_PUBLIC_BASE_URL=http://127.0.0.1:3000
-GITHUB_TOKEN=<optional-github-token-for-private-repos>
+GITHUB_APP_ID=<optional-github-app-id>
+GITHUB_APP_PRIVATE_KEY=<optional-pem-or-path-to-github-app-private-key>
 ```
 
 ### Local Commands

@@ -1,8 +1,27 @@
 import { API_BASE_URL, apiClient } from '@/lib/axios';
 import type { GithubUser } from '@/lib/store/auth.store';
 
+const GITHUB_APP_SLUG = (import.meta.env.VITE_GITHUB_APP_SLUG ?? '').trim();
+export const GITHUB_APP_INSTALL_URL = GITHUB_APP_SLUG
+  ? `https://github.com/apps/${encodeURIComponent(GITHUB_APP_SLUG)}/installations/new`
+  : null;
+
 export interface HealthResponse {
   status: string;
+}
+
+export interface GitHubInstallationRepo {
+  full_name: string;
+  html_url: string;
+  default_branch: string;
+  private: boolean;
+}
+
+export interface GitHubInstallationStatus {
+  configured: boolean;
+  installed: boolean;
+  installation_id: number | null;
+  repositories: GitHubInstallationRepo[];
 }
 
 export interface Project {
@@ -12,6 +31,7 @@ export interface Project {
   default_branch: string;
   root_dir: string | null;
   owner_username: string | null;
+  github_installation_id?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -171,6 +191,8 @@ export const api = {
   },
 
   // Projects
+  getGithubInstallation: async () =>
+    (await apiClient.get<GitHubInstallationStatus>('/github/installation')).data,
   listProjects: async () => (await apiClient.get<Project[]>('/projects')).data,
   getProject: async (id: string) => (await apiClient.get<Project>(`/projects/${id}`)).data,
   createProject: async (data: CreateProjectRequest) =>

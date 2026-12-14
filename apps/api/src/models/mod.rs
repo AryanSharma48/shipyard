@@ -5,7 +5,8 @@ pub mod environment;
 pub mod project;
 
 pub use build::{
-    Build, BuildLog, BuildStatus, GitHubPushEvent, GitHubRepository, MAX_BUILD_LOG_BYTES,
+    Build, BuildLog, BuildStatus, GitHubInstallation, GitHubInstallationEvent,
+    GitHubInstallationRepositoriesEvent, GitHubPushEvent, GitHubRepository, MAX_BUILD_LOG_BYTES,
     format_bounded_logs,
 };
 pub use deployment::{CreateDeploymentRequest, Deployment, DeploymentStatus, TargetType};
