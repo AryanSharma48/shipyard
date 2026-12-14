@@ -7,7 +7,7 @@ interface ShipyardLogoProps {
 
 /**
  * Exact vector mark from assets/logos/shipyard-logo-r1-01-dark-mono.svg.
- * - `tile`: rounded dark obsidian tile with white vessel mark (default)
+ * - `tile`: rounded solid tile with transparent vessel cutout using `currentColor` (default)
  * - `mark`: transparent background using `currentColor`
  */
 export function ShipyardLogo({ className, variant = 'tile' }: ShipyardLogoProps) {
@@ -17,17 +17,21 @@ export function ShipyardLogo({ className, variant = 'tile' }: ShipyardLogoProps)
       viewBox="0 0 1024 1024"
       fill="none"
       aria-hidden="true"
-      className={cn('h-7 w-7 shrink-0', variant === 'tile' && 'rounded-md', className)}
+      className={cn('h-7 w-7 shrink-0', variant === 'tile' && 'rounded-md text-foreground', className)}
     >
-      {variant === 'tile' && <rect width="1024" height="1024" fill="#0D0D0F" />}
-      <polygon
-        points="262,438 514,278 514,437 262,562"
-        fill={variant === 'tile' ? '#FFFFFF' : 'currentColor'}
-      />
-      <polygon
-        points="178,637 844,307 666,762 222,762"
-        fill={variant === 'tile' ? '#FFFFFF' : 'currentColor'}
-      />
+      {variant === 'tile' ? (
+        <path
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M0 0H1024V1024H0Z M262 438L514 278V437L262 562Z M178 637L844 307L666 762H222Z"
+          fill="currentColor"
+        />
+      ) : (
+        <>
+          <polygon points="262,438 514,278 514,437 262,562" fill="currentColor" />
+          <polygon points="178,637 844,307 666,762 222,762" fill="currentColor" />
+        </>
+      )}
     </svg>
   );
 }
