@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from '@tanstack/react-router';
 import {
@@ -16,6 +16,7 @@ import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
 import { LogViewer, rawContentToLogLines } from '@/components/logs/log-viewer';
+import { useBuildLogs } from '@/hooks/use-build-logs';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
 import { api, type Build } from '@/services/api';
@@ -101,55 +102,7 @@ export function ProjectBuildsPage() {
     selected && ACTIVE_BUILD_STATUSES.has(selected.status.toLowerCase()),
   );
 
-  // Tracks incremental line cursor for the currently viewed live build so 5s polls only fetch deltas.
-  const liveCursorRef = useRef<{
-    buildId: string;
-    content: string;
-    offset: number;
-    isLive: boolean;
-  } | null>(null);
-
-  const buildLogsQuery = useQuery({
-    queryKey: queryKeys.builds.logs(selected?.id ?? ''),
-    queryFn: async () => {
-      const id = selected!.id;
-      const cursor = liveCursorRef.current;
-      const useOffset =
-        isSelectedActive && cursor && cursor.buildId === id && cursor.isLive ? cursor.offset : 0;
-
-      const res = await api.getBuildLogs(id, useOffset);
-
-      if (res.is_live) {
-        const mergedContent =
-          useOffset > 0 && cursor
-            ? res.content
-              ? cursor.content
-                ? `${cursor.content}\n${res.content}`
-                : res.content
-              : cursor.content
-            : res.content;
-        liveCursorRef.current = {
-          buildId: id,
-          content: mergedContent,
-          offset: res.next_offset ?? useOffset,
-          isLive: true,
-        };
-        return { ...res, content: mergedContent };
-      }
-
-      // Build just transitioned to finished while we were tailing: fetch full archived snapshot once.
-      const finalLog = useOffset > 0 ? await api.getBuildLogs(id, 0) : res;
-      liveCursorRef.current = {
-        buildId: id,
-        content: finalLog.content,
-        offset: finalLog.next_offset ?? 0,
-        isLive: false,
-      };
-      return finalLog;
-    },
-    enabled: Boolean(selected?.id),
-    refetchInterval: () => (isSelectedActive ? 5000 : false),
-  });
+  const buildLogsQuery = useBuildLogs(selected?.id, isSelectedActive);
 
   const triggerBuildMutation = useMutation({
     mutationFn: () => api.triggerProjectBuild(projectId),
@@ -438,6 +391,7 @@ export function ProjectBuildsPage() {
             lines={logLines}
             truncated={buildLogsQuery.data?.truncated ?? false}
             isLoading={buildLogsQuery.isLoading}
+            isLive={Boolean(buildLogsQuery.data?.is_live)}
             emptyMessage={
               isSelectedActive
                 ? 'Waiting for build logs to start streaming...'

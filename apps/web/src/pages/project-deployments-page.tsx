@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
 import { LogViewer, rawContentToLogLines } from '@/components/logs/log-viewer';
+import { useBuildLogs } from '@/hooks/use-build-logs';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
 import { api, type Deployment } from '@/services/api';
@@ -59,11 +60,11 @@ export function ProjectDeploymentsPage() {
   const selected: Deployment | undefined =
     deployments.find((d) => d.id === selectedId) ?? deployments[0];
 
-  const logsQuery = useQuery({
-    queryKey: queryKeys.builds.logs(selected?.build_id ?? ''),
-    queryFn: () => api.getBuildLogs(selected!.build_id!),
-    enabled: Boolean(selected?.build_id),
-  });
+  const isSelectedActive = Boolean(
+    selected && ACTIVE_STATUSES.has(selected.status.toLowerCase()),
+  );
+
+  const logsQuery = useBuildLogs(selected?.build_id, isSelectedActive);
 
   const rollbackMutation = useMutation({
     mutationFn: api.rollbackDeployment,
@@ -233,19 +234,25 @@ export function ProjectDeploymentsPage() {
             )}
           </dl>
 
-          {/* Linked Build Log Preview */}
+          {/* Linked Build Logs */}
           <LogViewer
             title="Build Logs"
-            subtitle={selected.build_id ? shortSha(selected.commit_sha) : undefined}
+            subtitle={
+              selected.build_id
+                ? `${logsQuery.data?.is_live ? 'CloudWatch · Live' : 'Build'} · ${shortSha(selected.commit_sha)}`
+                : undefined
+            }
             lines={rawContentToLogLines(logsQuery.data?.content ?? '')}
             truncated={logsQuery.data?.truncated ?? false}
             isLoading={Boolean(selected.build_id) && logsQuery.isLoading}
+            isLive={Boolean(logsQuery.data?.is_live)}
             emptyMessage={
               !selected.build_id
                 ? 'No build attached to this deployment.'
-                : 'No build log output recorded yet.'
+                : isSelectedActive
+                  ? 'Waiting for build logs to start streaming...'
+                  : 'No build log output recorded yet.'
             }
-            maxHeightClass="max-h-80"
             downloadFilename={`shipyard-deploy-${shortSha(selected.commit_sha)}.log`}
           />
         </div>
