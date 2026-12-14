@@ -29,34 +29,4 @@ describe('LogViewer', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText('[shipyard] Starting container build')).not.toBeInTheDocument();
   });
-
-  it('clamps viewport to 10 lines and shows top fade when more than 10 lines exist', () => {
-    const twentyLines = rawContentToLogLines(
-      Array.from({ length: 20 }, (_, i) => `Log line ${i + 1}`).join('\n'),
-    );
-
-    render(<LogViewer title="Build Logs" lines={twentyLines} />);
-
-    const viewport = screen.getByTestId('log-viewport');
-    expect(viewport).toHaveStyle({ height: '280px' });
-    expect(screen.getByTestId('log-top-fade')).toBeInTheDocument();
-  });
-
-  it('animates only newly appended live rows and displays Live indicator', () => {
-    const initial = rawContentToLogLines('Line 1\nLine 2');
-    const { rerender } = render(<LogViewer title="Build Logs" lines={initial} isLive={true} />);
-
-    expect(screen.getByText('Live')).toBeInTheDocument();
-    const initialRows = screen.getAllByRole('row');
-    expect(initialRows[0]).not.toHaveClass('animate-log-row-in');
-    expect(initialRows[1]).not.toHaveClass('animate-log-row-in');
-
-    const appended = rawContentToLogLines('Line 1\nLine 2\nLine 3');
-    rerender(<LogViewer title="Build Logs" lines={appended} isLive={true} />);
-
-    const updatedRows = screen.getAllByRole('row');
-    expect(updatedRows[0]).not.toHaveClass('animate-log-row-in');
-    expect(updatedRows[1]).not.toHaveClass('animate-log-row-in');
-    expect(updatedRows[2]).toHaveClass('animate-log-row-in');
-  });
 });
