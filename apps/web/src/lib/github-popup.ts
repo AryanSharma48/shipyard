@@ -26,7 +26,7 @@ export function openGitHubAppPopup(url: string | null, onDone?: () => void): voi
   };
 
   const handleMessage = (event: MessageEvent) => {
-    if (event.origin !== window.location.origin) return;
+    if (event.origin !== window.location.origin || event.source !== popup) return;
     if (event.data?.type === GITHUB_APP_POPUP_EVENT) {
       finish();
     }
