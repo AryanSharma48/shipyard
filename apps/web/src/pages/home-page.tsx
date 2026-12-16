@@ -26,6 +26,7 @@ import { SKY_TEAR_ASSETS } from '@/components/landing/sky-tear-assets';
 import { SkyTearCanvas } from '@/components/landing/sky-tear-canvas';
 import { STACK_LOGOS, StackLogoLockup } from '@/components/landing/stack-logos';
 import { useAuthStore } from '@/lib/store/auth.store';
+import { parseRepoInput, type ParsedRepo } from '@/lib/utils';
 import './home-page.css';
 
 interface FeatureItem {
@@ -96,41 +97,6 @@ const FEATURE_TABS: readonly FeatureTab[] = [
     ],
   },
 ];
-
-interface ParsedRepo {
-  owner: string;
-  repo: string;
-}
-
-/**
- * Parses the same repository shapes the backend accepts in `parse_github_owner_repo`:
- * `https://github.com/owner/repo`, `git@github.com:owner/repo`, or bare `owner/repo`.
- */
-function parseRepoInput(raw: string): ParsedRepo | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  let candidate = trimmed.replace(/\/+$/, '').replace(/\.git$/i, '');
-  const prefixes = ['https://github.com/', 'http://github.com/', 'git@github.com:'];
-  const matched = prefixes.find((prefix) => candidate.toLowerCase().startsWith(prefix));
-
-  if (matched) {
-    candidate = candidate.slice(matched.length);
-  } else if (candidate.includes('://') || candidate.includes(':')) {
-    return null;
-  }
-
-  const segments = candidate.split('/').filter(Boolean);
-  if (segments.length !== 2) return null;
-
-  const [owner, repo] = segments;
-  const isValidSegment = (value: string) =>
-    value !== '.' && value !== '..' && /^[A-Za-z0-9._-]+$/.test(value);
-
-  if (!isValidSegment(owner) || !isValidSegment(repo)) return null;
-
-  return { owner, repo };
-}
 
 export function HomePage() {
   const navigate = useNavigate();

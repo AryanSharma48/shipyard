@@ -3,6 +3,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { toast } from 'sonner';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { useAuthStore } from '@/lib/store/auth.store';
+import { safeRedirectPath } from '@/lib/utils';
 import { api } from '@/services/api';
 
 const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
@@ -42,7 +43,7 @@ export function AuthCallbackPage() {
         setCredentials(token, user);
         const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
         if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
-        const target = saved && saved.startsWith('/') && !saved.startsWith('//') ? saved : '/dashboard';
+        const target = safeRedirectPath(saved) ?? '/dashboard';
 
         const cameFromRequestAccess = sessionStorage.getItem(REQUEST_ACCESS_INTENT_KEY) === '1';
         sessionStorage.removeItem(REQUEST_ACCESS_INTENT_KEY);

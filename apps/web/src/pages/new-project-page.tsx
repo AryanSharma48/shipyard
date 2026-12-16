@@ -5,7 +5,7 @@ import { ArrowLeft, Check, ExternalLink, Folder, GitBranch, Lock, Search } from 
 import { toast } from 'sonner';
 import { notifyAndCloseIfGitHubPopup, openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
-import { cn } from '@/lib/utils';
+import { cn, parseRepoInput } from '@/lib/utils';
 import {
   api,
   GITHUB_APP_INSTALL_URL,
@@ -20,7 +20,9 @@ function suggestNameFromRepoUrl(url: string): string {
 }
 
 function initialRepoUrlFromSearch(): string {
-  return new URLSearchParams(window.location.search).get('repo_url')?.trim() ?? '';
+  const raw = new URLSearchParams(window.location.search).get('repo_url')?.trim() ?? '';
+  const parsed = parseRepoInput(raw);
+  return parsed ? `https://github.com/${parsed.owner}/${parsed.repo}` : '';
 }
 
 export function NewProjectPage() {
@@ -28,7 +30,6 @@ export function NewProjectPage() {
   const queryClient = useQueryClient();
 
   const initialRepoUrl = useRef(initialRepoUrlFromSearch());
-  const autoInspected = useRef(false);
 
   const [repoUrl, setRepoUrl] = useState(() => initialRepoUrl.current);
   const [branch, setBranch] = useState('main');
@@ -64,12 +65,8 @@ export function NewProjectPage() {
   });
 
   useEffect(() => {
-    if (notifyAndCloseIfGitHubPopup()) return;
-    if (initialRepoUrl.current && !autoInspected.current) {
-      autoInspected.current = true;
-      inspectMutation.mutate({ repo_url: initialRepoUrl.current });
-    }
-  }, [inspectMutation]);
+    notifyAndCloseIfGitHubPopup();
+  }, []);
 
   const createMutation = useMutation({
     mutationFn: async (input: Parameters<typeof api.createProject>[0]) => {

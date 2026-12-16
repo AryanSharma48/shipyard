@@ -4,6 +4,7 @@ import { Github } from 'lucide-react';
 import { toast } from 'sonner';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { hasValidSession, useAuthStore } from '@/lib/store/auth.store';
+import { parseRepoInput, safeRedirectPath } from '@/lib/utils';
 import { api } from '@/services/api';
 
 const POST_LOGIN_REDIRECT_KEY = 'shipyard_post_login_redirect';
@@ -11,15 +12,15 @@ const REQUEST_ACCESS_INTENT_KEY = 'shipyard_request_access_intent';
 
 function resolvePostLoginTarget(): string | null {
   const params = new URLSearchParams(window.location.search);
-  const repoUrl = params.get('repo_url')?.trim();
-  if (repoUrl) {
-    return `/projects/new?repo_url=${encodeURIComponent(repoUrl)}`;
+  const rawRepoUrl = params.get('repo_url')?.trim();
+  if (rawRepoUrl) {
+    const parsed = parseRepoInput(rawRepoUrl);
+    if (parsed) {
+      const canonical = `https://github.com/${parsed.owner}/${parsed.repo}`;
+      return `/projects/new?repo_url=${encodeURIComponent(canonical)}`;
+    }
   }
-  const redirect = params.get('redirect')?.trim();
-  if (redirect && redirect.startsWith('/') && !redirect.startsWith('//')) {
-    return redirect;
-  }
-  return null;
+  return safeRedirectPath(params.get('redirect'));
 }
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -40,7 +41,7 @@ export function LoginPage() {
     if (isAuthenticated && hasValidSession()) {
       const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
       if (saved) sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
-      navigate({ href: saved || '/dashboard', replace: true });
+      navigate({ href: safeRedirectPath(saved) ?? '/dashboard', replace: true });
       return;
     }
 

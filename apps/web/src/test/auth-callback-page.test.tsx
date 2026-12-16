@@ -74,4 +74,18 @@ describe('AuthCallbackPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /Go to dashboard now/i }));
     expect(navigateMock).toHaveBeenCalledWith({ href: '/dashboard', replace: true });
   });
+
+  it('ignores backslash post-login redirects and falls back to /dashboard', async () => {
+    sessionStorage.setItem('shipyard_post_login_redirect', '/\\evil.example');
+    exchangeOAuthCodeMock.mockResolvedValue({
+      token: 'jwt-token',
+      user: { github_id: 1, username: 'aryan', avatar_url: null },
+    });
+
+    render(<AuthCallbackPage />);
+
+    await waitFor(() => {
+      expect(navigateMock).toHaveBeenCalledWith({ href: '/dashboard', replace: true });
+    });
+  });
 });
