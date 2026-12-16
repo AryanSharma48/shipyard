@@ -180,7 +180,7 @@ export function formatAppUrl(projectRef: string, appDomain = APP_DOMAIN): string
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || projectRef;
+      .replace(/^-|-$/g, '') || encodeURIComponent(projectRef);
   const domain = appDomain
     .trim()
     .replace(/^https?:\/\//i, '')
@@ -212,42 +212,44 @@ export const api = {
   listAccessRequests: async () =>
     (await apiClient.get<AccessRequest[]>('/admin/access-requests')).data,
   approveAccessRequest: async (githubId: number) =>
-    (await apiClient.post<AccessRequest>(`/admin/access-requests/${githubId}/approve`, {})).data,
+    (await apiClient.post<AccessRequest>(`/admin/access-requests/${encodeURIComponent(String(githubId))}/approve`, {})).data,
   rejectAccessRequest: async (githubId: number) =>
-    (await apiClient.post<AccessRequest>(`/admin/access-requests/${githubId}/reject`, {})).data,
+    (await apiClient.post<AccessRequest>(`/admin/access-requests/${encodeURIComponent(String(githubId))}/reject`, {})).data,
 
   // Projects
   getGithubInstallation: async () =>
     (await apiClient.get<GitHubInstallationStatus>('/github/installation')).data,
   listProjects: async () => (await apiClient.get<Project[]>('/projects')).data,
-  getProject: async (id: string) => (await apiClient.get<Project>(`/projects/${id}`)).data,
+  getProject: async (id: string) =>
+    (await apiClient.get<Project>(`/projects/${encodeURIComponent(id)}`)).data,
   createProject: async (data: CreateProjectRequest) =>
     (await apiClient.post<Project>('/projects', data)).data,
   updateProject: async (id: string, data: UpdateProjectRequest) =>
-    (await apiClient.patch<Project>(`/projects/${id}`, data)).data,
+    (await apiClient.patch<Project>(`/projects/${encodeURIComponent(id)}`, data)).data,
   deleteProject: async (id: string) => {
-    await apiClient.delete(`/projects/${id}`);
+    await apiClient.delete(`/projects/${encodeURIComponent(id)}`);
   },
   inspectRepo: async (data: InspectRepoRequest) =>
     (await apiClient.post<RepoInspection>('/projects/inspect', data)).data,
 
   // Deployments
   listProjectDeployments: async (projectId: string) =>
-    (await apiClient.get<Deployment[]>(`/projects/${projectId}/deployments`)).data,
+    (await apiClient.get<Deployment[]>(`/projects/${encodeURIComponent(projectId)}/deployments`)).data,
   getDeployment: async (id: string) =>
-    (await apiClient.get<Deployment>(`/deployments/${id}`)).data,
+    (await apiClient.get<Deployment>(`/deployments/${encodeURIComponent(id)}`)).data,
   rollbackDeployment: async (id: string) =>
-    (await apiClient.post<Deployment>(`/deployments/${id}/rollback`, {})).data,
+    (await apiClient.post<Deployment>(`/deployments/${encodeURIComponent(id)}/rollback`, {})).data,
 
   // Builds & Build Logs
   listProjectBuilds: async (projectId: string) =>
-    (await apiClient.get<Build[]>(`/projects/${projectId}/builds`)).data,
+    (await apiClient.get<Build[]>(`/projects/${encodeURIComponent(projectId)}/builds`)).data,
   triggerProjectBuild: async (projectId: string, data: TriggerBuildRequest = {}) =>
-    (await apiClient.post<Build>(`/projects/${projectId}/builds`, data)).data,
-  getBuild: async (id: string) => (await apiClient.get<Build>(`/builds/${id}`)).data,
+    (await apiClient.post<Build>(`/projects/${encodeURIComponent(projectId)}/builds`, data)).data,
+  getBuild: async (id: string) =>
+    (await apiClient.get<Build>(`/builds/${encodeURIComponent(id)}`)).data,
   getBuildLogs: async (id: string, offset?: number) =>
     (
-      await apiClient.get<BuildLog>(`/builds/${id}/logs`, {
+      await apiClient.get<BuildLog>(`/builds/${encodeURIComponent(id)}/logs`, {
         params: offset && offset > 0 ? { offset } : undefined,
       })
     ).data,
@@ -258,7 +260,7 @@ export const api = {
     params: { environment?: string; limit?: number; filter?: string } = {},
   ) =>
     (
-      await apiClient.get<ProjectRuntimeLogsResponse>(`/projects/${projectId}/logs`, {
+      await apiClient.get<ProjectRuntimeLogsResponse>(`/projects/${encodeURIComponent(projectId)}/logs`, {
         params,
       })
     ).data,
@@ -266,14 +268,14 @@ export const api = {
   // Environment Variables
   listEnvVars: async (projectId: string, environment = 'production') =>
     (
-      await apiClient.get<ProjectEnvVarsResponse>(`/projects/${projectId}/env`, {
+      await apiClient.get<ProjectEnvVarsResponse>(`/projects/${encodeURIComponent(projectId)}/env`, {
         params: { environment },
       })
     ).data,
   upsertEnvVars: async (projectId: string, data: UpsertEnvVarsRequest) =>
-    (await apiClient.put<ProjectEnvVarsResponse>(`/projects/${projectId}/env`, data)).data,
+    (await apiClient.put<ProjectEnvVarsResponse>(`/projects/${encodeURIComponent(projectId)}/env`, data)).data,
   deleteEnvVar: async (projectId: string, key: string, environment = 'production') => {
-    await apiClient.delete(`/projects/${projectId}/env/${encodeURIComponent(key)}`, {
+    await apiClient.delete(`/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(key)}`, {
       params: { environment },
     });
   },

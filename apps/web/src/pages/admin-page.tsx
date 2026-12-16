@@ -3,7 +3,7 @@ import { Check, Shield, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { queryKeys } from '@/lib/queryKeys';
-import { cn, formatRelativeTime } from '@/lib/utils';
+import { cn, formatRelativeTime, safeHttpUrl } from '@/lib/utils';
 import { api, type AccessRequest, type AccessRequestStatus } from '@/services/api';
 
 const STATUS_STYLES: Record<AccessRequestStatus, string> = {
@@ -102,9 +102,9 @@ export function AdminPage() {
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4"
                 >
                   <div className="flex items-start gap-3 min-w-0">
-                    {req.avatar_url ? (
+                    {safeHttpUrl(req.avatar_url) ? (
                       <img
-                        src={req.avatar_url}
+                        src={safeHttpUrl(req.avatar_url)}
                         alt={req.username}
                         className="h-9 w-9 rounded-full border border-border shrink-0"
                       />
@@ -116,7 +116,7 @@ export function AdminPage() {
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <a
-                          href={`https://github.com/${req.username}`}
+                          href={`https://github.com/${encodeURIComponent(req.username)}`}
                           target="_blank"
                           rel="noreferrer"
                           className="text-sm font-semibold text-foreground hover:underline"

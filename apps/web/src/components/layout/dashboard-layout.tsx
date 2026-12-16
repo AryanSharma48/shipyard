@@ -1,16 +1,17 @@
 import { useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import { FolderGit2, LayoutGrid, LogOut, Plus, Shield } from 'lucide-react';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { Skeleton } from '@/components/common/skeleton';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
-import { cn } from '@/lib/utils';
+import { cn, safeHttpUrl } from '@/lib/utils';
 import { api } from '@/services/api';
 
 export function DashboardLayout() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { user, setUser, clearCredentials } = useAuthStore();
 
@@ -45,6 +46,7 @@ export function DashboardLayout() {
       // Stateless logout: clear local credentials even if network call fails
     } finally {
       clearCredentials();
+      queryClient.clear();
       navigate({ to: '/' });
     }
   };
@@ -79,9 +81,9 @@ export function DashboardLayout() {
         <div className="flex items-center gap-3">
           {user && (
             <div className="flex items-center gap-2 text-sm">
-              {user.avatar_url ? (
+              {safeHttpUrl(user.avatar_url) ? (
                 <img
-                  src={user.avatar_url}
+                  src={safeHttpUrl(user.avatar_url)}
                   alt={user.username}
                   className="h-6 w-6 rounded-full border border-border"
                 />

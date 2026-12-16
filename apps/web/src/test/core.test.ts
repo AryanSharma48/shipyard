@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { queryKeys } from '@/lib/queryKeys';
 import { hasValidSession, isTokenValid, useAuthStore } from '@/lib/store/auth.store';
-import { formatRelativeTime, shortSha } from '@/lib/utils';
+import {
+  formatRelativeTime,
+  parseRepoInput,
+  safeHttpUrl,
+  safeRedirectPath,
+  shortSha,
+} from '@/lib/utils';
 import { formatDuration } from '@/pages/project-builds-page';
 import { api, formatAppUrl } from '@/services/api';
 
@@ -65,6 +71,41 @@ describe('api.appUrl', () => {
     expect(formatAppUrl('My Cool API', 'shipyardcloud.site')).toBe(
       'https://my-cool-api.shipyardcloud.site/',
     );
+  });
+
+  it('encodes the fallback when a project name has no alphanumeric characters', () => {
+    expect(formatAppUrl('///..', '')).toMatch(/\/apps\/%2F%2F%2F\.\.\/$/);
+  });
+});
+
+describe('URL and repo validation helpers', () => {
+  it('accepts only same-origin relative redirect paths', () => {
+    expect(safeRedirectPath('/projects/123?tab=logs#top', 'https://app.example')).toBe(
+      '/projects/123?tab=logs#top',
+    );
+    expect(safeRedirectPath('//evil.example', 'https://app.example')).toBeNull();
+    expect(safeRedirectPath('/\\evil.example', 'https://app.example')).toBeNull();
+    expect(safeRedirectPath('https://evil.example', 'https://app.example')).toBeNull();
+    expect(safeRedirectPath('javascript:alert(1)', 'https://app.example')).toBeNull();
+    expect(safeRedirectPath(null, 'https://app.example')).toBeNull();
+  });
+
+  it('allows only http and https URLs', () => {
+    expect(safeHttpUrl('https://github.com/org/repo')).toBe('https://github.com/org/repo');
+    expect(safeHttpUrl('http://localhost:3000')).toBe('http://localhost:3000/');
+    expect(safeHttpUrl('javascript:alert(1)')).toBeUndefined();
+    expect(safeHttpUrl('data:text/html,hi')).toBeUndefined();
+    expect(safeHttpUrl('')).toBeUndefined();
+  });
+
+  it('parses only valid GitHub repository inputs', () => {
+    expect(parseRepoInput('https://github.com/owner/repo.git')).toEqual({
+      owner: 'owner',
+      repo: 'repo',
+    });
+    expect(parseRepoInput('owner/repo')).toEqual({ owner: 'owner', repo: 'repo' });
+    expect(parseRepoInput('https://evil.example/owner/repo')).toBeNull();
+    expect(parseRepoInput('http://169.254.169.254/latest/meta-data')).toBeNull();
   });
 });
 

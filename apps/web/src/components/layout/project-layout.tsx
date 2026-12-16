@@ -3,7 +3,7 @@ import { Link, Outlet, useParams, useRouterState } from '@tanstack/react-router'
 import { ArrowLeft, Copy, ExternalLink, GitBranch, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { queryKeys } from '@/lib/queryKeys';
-import { cn, shortSha } from '@/lib/utils';
+import { cn, safeHttpUrl, shortSha } from '@/lib/utils';
 import { api } from '@/services/api';
 
 export function ProjectLayout() {
@@ -99,14 +99,18 @@ export function ProjectLayout() {
               {project.name}
             </h1>
             <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted">
-              <a
-                href={project.repo_url}
-                target="_blank"
-                rel="noreferrer"
-                className="font-mono hover:text-foreground truncate max-w-md"
-              >
-                {project.repo_url}
-              </a>
+              {safeHttpUrl(project.repo_url) ? (
+                <a
+                  href={safeHttpUrl(project.repo_url)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono hover:text-foreground truncate max-w-md"
+                >
+                  {project.repo_url}
+                </a>
+              ) : (
+                <span className="font-mono truncate max-w-md">{project.repo_url}</span>
+              )}
               <span className="inline-flex items-center gap-1 font-mono text-foreground">
                 <GitBranch className="h-3 w-3 text-muted" />
                 {project.default_branch}

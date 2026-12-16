@@ -8,7 +8,7 @@ import { StatusBadge } from '@/components/common/status-badge';
 import { LogViewer, rawContentToLogLines } from '@/components/logs/log-viewer';
 import { useBuildLogs } from '@/hooks/use-build-logs';
 import { queryKeys } from '@/lib/queryKeys';
-import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
+import { cn, formatRelativeTime, safeHttpUrl, shortSha } from '@/lib/utils';
 import { api, type Deployment } from '@/services/api';
 
 const ACTIVE_STATUSES = new Set(['queued', 'deploying', 'verifying', 'rolling_back', 'rollingback']);
@@ -236,15 +236,19 @@ export function ProjectDeploymentsPage() {
               <div className="col-span-2">
                 <dt className="text-muted">Target URL</dt>
                 <dd className="mt-0.5">
-                  <a
-                    href={selected.target_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-mono text-foreground underline"
-                  >
-                    <span>{selected.target_url}</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
+                  {safeHttpUrl(selected.target_url) ? (
+                    <a
+                      href={safeHttpUrl(selected.target_url)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-foreground underline"
+                    >
+                      <span>{selected.target_url}</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  ) : (
+                    <span className="font-mono text-foreground">{selected.target_url}</span>
+                  )}
                 </dd>
               </div>
             )}
