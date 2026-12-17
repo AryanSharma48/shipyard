@@ -356,11 +356,7 @@ async fn resolve_latest_commit_sha(
     );
 
     let access_token = if let Some(app) = &state.github_app {
-        let required_account_id = if cached_installation_id.is_some() {
-            None
-        } else {
-            owner_github_id
-        };
+        let required_account_id = owner_github_id;
         match app
             .token_for_repo(&owner, &repo, cached_installation_id, required_account_id)
             .await

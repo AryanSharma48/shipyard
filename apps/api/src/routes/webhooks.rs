@@ -32,6 +32,12 @@ pub fn verify_signature(
     let decoded_sig = hex::decode(hex_sig)
         .map_err(|_| ApiError::Unauthorized("Invalid hex signature".to_string()))?;
 
+    if secret.is_empty() {
+        return Err(ApiError::Unauthorized(
+            "Webhook secret is not configured".to_string(),
+        ));
+    }
+
     let mut mac = HmacSha256::new_from_slice(secret)
         .map_err(|_| ApiError::Internal("HMAC initialization failed".to_string()))?;
     mac.update(body);
@@ -116,8 +122,9 @@ async fn process_event(
                 }
             };
 
-            // Sync GitHub App installation ID if carried on the push payload (best-effort; never fail the push)
+            // Sync GitHub App installation ID only if installation.account.id matches project owner
             if let Some(inst) = &push_event.installation
+                && installation_matches_project_owner(project.owner_github_id, inst)
                 && project.github_installation_id != Some(inst.id)
                 && let Err(err) = state
                     .store
@@ -128,6 +135,15 @@ async fn process_event(
                     "Warning: failed to sync github_installation_id for project {}: {err}",
                     project.id
                 );
+            }
+
+            if let Some(inst) = &push_event.installation
+                && !installation_matches_project_owner(project.owner_github_id, inst)
+            {
+                return Ok((
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "status": "ignored_installation_owner_mismatch" })),
+                ));
             }
 
             // Filter for default or target branch
@@ -190,6 +206,10 @@ async fn process_event(
                     for repo in &event.repositories {
                         if let Some(project) =
                             state.store.find_project_by_repo(&repo.full_name).await?
+                            && installation_matches_project_owner(
+                                project.owner_github_id,
+                                &event.installation,
+                            )
                         {
                             state
                                 .store
@@ -221,7 +241,12 @@ async fn process_event(
                 })?;
 
             for repo in &event.repositories_added {
-                if let Some(project) = state.store.find_project_by_repo(&repo.full_name).await? {
+                if let Some(project) = state.store.find_project_by_repo(&repo.full_name).await?
+                    && installation_matches_project_owner(
+                        project.owner_github_id,
+                        &event.installation,
+                    )
+                {
                     state
                         .store
                         .set_project_github_installation(project.id, Some(event.installation.id))
@@ -251,5 +276,48 @@ async fn process_event(
             StatusCode::OK,
             Json(serde_json::json!({ "status": "ignored_unhandled_event" })),
         )),
+    }
+}
+
+fn installation_matches_project_owner(
+    owner_github_id: Option<i64>,
+    installation: &crate::models::GitHubInstallation,
+) -> bool {
+    match owner_github_id {
+        None => true,
+        Some(owner_id) => installation
+            .account
+            .as_ref()
+            .is_some_and(|acc| acc.id == owner_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{installation_matches_project_owner, verify_signature};
+    use crate::models::GitHubInstallation;
+    use crate::models::build::GitHubInstallationAccount;
+
+    #[test]
+    fn rejects_empty_webhook_secret() {
+        let err = verify_signature(b"", b"{}", Some("sha256=00")).unwrap_err();
+        assert!(matches!(err, crate::error::ApiError::Unauthorized(_)));
+    }
+
+    #[test]
+    fn installation_owner_check_blocks_mismatched_or_missing_account() {
+        let inst = GitHubInstallation {
+            id: 42,
+            account: Some(GitHubInstallationAccount { id: 100 }),
+        };
+        assert!(installation_matches_project_owner(Some(100), &inst));
+        assert!(!installation_matches_project_owner(Some(200), &inst));
+
+        let no_acc = GitHubInstallation {
+            id: 42,
+            account: None,
+        };
+        assert!(!installation_matches_project_owner(Some(100), &no_acc));
+        assert!(installation_matches_project_owner(None, &no_acc));
     }
 }

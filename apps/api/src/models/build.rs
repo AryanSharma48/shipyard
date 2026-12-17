@@ -98,8 +98,15 @@ pub struct GitHubRepository {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct GitHubInstallationAccount {
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct GitHubInstallation {
     pub id: i64,
+    #[serde(default)]
+    pub account: Option<GitHubInstallationAccount>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
