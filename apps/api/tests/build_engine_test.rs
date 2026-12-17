@@ -1893,8 +1893,12 @@ async fn test_codebuild_monorepo_root_dir_and_missing_root_dir_error() {
     assert!(!buildspec.contains("- cd src"));
     assert!(
         buildspec.find("SHIPYARD_DOCKERFILE_HEX").unwrap()
-            < buildspec.find("cd \"$ROOT_DIR\"").unwrap()
+            < buildspec.find("cd -- \"$ROOT_DIR\"").unwrap()
     );
+    assert!(buildspec.find("docker build").unwrap() < buildspec.find("docker login").unwrap());
+    assert!(buildspec.contains("unset GITHUB_INSTALLATION_TOKEN"));
+    assert!(buildspec.find("docker build").unwrap() < buildspec.find("docker login").unwrap());
+    assert!(buildspec.contains("unset GITHUB_INSTALLATION_TOKEN"));
 
     #[derive(Clone, Default)]
     struct MockState {

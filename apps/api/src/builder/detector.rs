@@ -712,7 +712,10 @@ async fn fetch_github_tree_blobs(
 
     Ok(entries
         .iter()
-        .filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("blob"))
+        .filter(|i| {
+            i.get("type").and_then(|v| v.as_str()) == Some("blob")
+                && i.get("mode").and_then(|v| v.as_str()) != Some("120000")
+        })
         .filter_map(|i| i.get("path").and_then(|v| v.as_str()).map(str::to_string))
         .collect())
 }
@@ -903,6 +906,8 @@ pub async fn detect_runtime_from_github(
     Err(format_unsupported_root_error(&inspection))
 }
 
+const MAX_GITHUB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 async fn github_get(
     http: &reqwest::Client,
     url: &str,
@@ -923,14 +928,34 @@ async fn github_get(
         headers.insert(AUTHORIZATION, val);
     }
 
-    let resp = http
+    let mut resp = http
         .get(url)
         .headers(headers)
         .send()
         .await
         .map_err(|err| ApiError::Internal(format!("GitHub API request failed: {err}")))?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_GITHUB_RESPONSE_BYTES
+    {
+        return Err(ApiError::BadRequest(format!(
+            "GitHub API response exceeds {MAX_GITHUB_RESPONSE_BYTES} byte limit"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| ApiError::Internal(format!("Failed reading GitHub API response: {err}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_GITHUB_RESPONSE_BYTES {
+            return Err(ApiError::BadRequest(format!(
+                "GitHub API response exceeds {MAX_GITHUB_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
     if !status.is_success() {
         return Err(ApiError::Internal(format!(
             "GitHub API '{url}' returned HTTP {status}: {text}"

@@ -115,15 +115,17 @@ impl CodeBuildContainerRunner {
         // Mint a short-lived GitHub App installation token when configured so private repos can be inspected & cloned.
         let installation_token = if let Some(app) = &self.github_app {
             let project = match &self.store {
-                Some(store) => store.get_project(job.project_id).await.ok().flatten(),
+                Some(store) => store.get_project(job.project_id).await?,
                 None => None,
             };
+            if self.store.is_some() && project.is_none() {
+                return Err(ApiError::NotFound(format!(
+                    "Project with ID '{}' not found",
+                    job.project_id
+                )));
+            }
             let cached_id = project.as_ref().and_then(|p| p.github_installation_id);
-            let required_account_id = if cached_id.is_some() {
-                None
-            } else {
-                project.as_ref().and_then(|p| p.owner_github_id)
-            };
+            let required_account_id = project.as_ref().and_then(|p| p.owner_github_id);
             match app
                 .token_for_repo(&owner, &repo, cached_id, required_account_id)
                 .await
@@ -430,7 +432,6 @@ pub fn render_buildspec() -> &'static str {
 phases:
   pre_build:
     commands:
-      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
       - SRC_ROOT="${CODEBUILD_SRC_DIR:-$(pwd)}/src"
       - mkdir -p "$SRC_ROOT" && cd "$SRC_ROOT"
       - git init
@@ -447,16 +448,18 @@ phases:
         ASKPASS_EOF
           chmod +x "$GIT_ASKPASS_SCRIPT"
           export GIT_TERMINAL_PROMPT=0
-          GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 1 origin "$COMMIT_SHA" || GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 50 origin "$BRANCH"
+          GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 1 origin -- "$COMMIT_SHA" || GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 50 origin -- "$BRANCH"
           rm -f "$GIT_ASKPASS_SCRIPT"
+          unset GITHUB_INSTALLATION_TOKEN
         else
-          git fetch --depth 1 origin "$COMMIT_SHA" || git fetch --depth 50 origin "$BRANCH"
+          git fetch --depth 1 origin -- "$COMMIT_SHA" || git fetch --depth 50 origin -- "$BRANCH"
         fi
-      - git checkout "$COMMIT_SHA"
+      - git checkout -- "$COMMIT_SHA"
   build:
     commands:
       - |
         set -eu
+        unset GITHUB_INSTALLATION_TOKEN || true
         if [ -n "${CODEBUILD_SRC_DIR:-}" ] && [ -d "$CODEBUILD_SRC_DIR/src" ]; then
           cd "$CODEBUILD_SRC_DIR/src"
         elif [ -d src ]; then
@@ -467,13 +470,14 @@ phases:
           exit 1
         fi
         if [ -n "${SHIPYARD_DOCKERFILE_HEX:-}" ]; then
-          python3 -c 'import os; open(".shipyard.Dockerfile", "wb").write(bytes.fromhex(os.environ["SHIPYARD_DOCKERFILE_HEX"]))'
+          rm -f .shipyard.Dockerfile
+          python3 -c 'import os; fd = os.open(".shipyard.Dockerfile", os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600); os.write(fd, bytes.fromhex(os.environ["SHIPYARD_DOCKERFILE_HEX"])); os.close(fd)'
           docker build -f .shipyard.Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
         else
           if [ -n "${ROOT_DIR:-}" ]; then
-            cd "$ROOT_DIR"
+            cd -- "$ROOT_DIR"
           fi
-          if [ -f Dockerfile ]; then
+          if [ -f Dockerfile ] && [ ! -L Dockerfile ]; then
             docker build -f Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
           else
             echo "[shipyard] No Dockerfile found in build root" >&2
@@ -487,7 +491,9 @@ phases:
           echo "[shipyard] Skipping ECR push because build phase failed" >&2
           exit 1
         fi
+        aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
         docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
+        docker logout "$ECR_REGISTRY" || true
 "#
 }
 
