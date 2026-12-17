@@ -323,6 +323,9 @@ impl ProjectStore for MemoryProjectStore {
             if let Some((old_slug, new_slug)) = renamed {
                 let mut deployments = self.deployments.write().await;
                 for deployment in deployments.values_mut() {
+                    if deployment.project_id != id {
+                        continue;
+                    }
                     if let Some(url) = deployment.target_url.as_mut() {
                         *url = url
                             .replace(&format!("/apps/{old_slug}/"), &format!("/apps/{new_slug}/"))

@@ -141,12 +141,13 @@ async fn forward_to_app(
     let mut upstream_resp = match builder.send().await {
         Ok(resp) => resp,
         Err(err) => {
+            eprintln!("Upstream container request failed: {err}");
             return Ok(proxy_error_response(
                 &headers,
                 StatusCode::BAD_GATEWAY,
                 "Sparks in the hull!",
                 "The app container failed to respond.",
-                format!("Upstream container request failed: {err}"),
+                "Upstream container request failed".to_string(),
             ));
         }
     };
@@ -183,10 +184,11 @@ async fn forward_to_app(
     while let Some(chunk) = match upstream_resp.chunk().await {
         Ok(chunk) => chunk,
         Err(err) => {
+            eprintln!("Failed reading upstream container response: {err}");
             return Ok((
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
-                    "error": format!("Failed reading upstream container response: {err}")
+                    "error": "Failed reading upstream container response"
                 })),
             )
                 .into_response());

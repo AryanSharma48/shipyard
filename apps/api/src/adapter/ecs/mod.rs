@@ -127,9 +127,16 @@ impl EcsFargateRuntimeAdapter {
             format!("/{trimmed_path}")
         };
 
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| crate::aws::default_http_client());
+
         Ok(Self {
             aws,
-            http: crate::aws::default_http_client(),
+            http,
             store,
             config,
             routes: Arc::new(RwLock::new(HashMap::new())),
