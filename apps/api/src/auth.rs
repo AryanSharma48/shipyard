@@ -78,11 +78,11 @@ const JWT_AUDIENCE: &str = "shipyard-api";
 const OAUTH_EXCHANGE_TTL_SECS: i64 = 60;
 const ACCESS_REQUEST_TOKEN_TTL_SECS: i64 = 600;
 
-/// Returns true when the username is in the configured admin/operator allowlist
-/// (or when no allowlist is configured, e.g. local dev).
+/// Returns true when the username is in the configured admin/operator allowlist.
+/// Fails closed (returns false) when no allowlist is configured or it contains no entries.
 pub fn is_admin_username(allowed_list: Option<&str>, username: &str) -> bool {
     let Some(raw) = allowed_list else {
-        return true;
+        return false;
     };
     let mut entries = raw
         .split(',')
@@ -90,7 +90,7 @@ pub fn is_admin_username(allowed_list: Option<&str>, username: &str) -> bool {
         .filter(|entry| !entry.is_empty())
         .peekable();
     if entries.peek().is_none() {
-        return true;
+        return false;
     }
     entries.any(|allowed| username.eq_ignore_ascii_case(allowed))
 }
@@ -326,4 +326,17 @@ pub async fn require_api_key(
     Err(ApiError::Unauthorized(
         "Missing or invalid Bearer token".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_admin_username;
+
+    #[test]
+    fn admin_allowlist_fails_closed_when_unset_or_empty() {
+        assert!(!is_admin_username(None, "alice"));
+        assert!(!is_admin_username(Some(""), "alice"));
+        assert!(!is_admin_username(Some(" , , "), "alice"));
+        assert!(is_admin_username(Some("bob, Alice"), "alice"));
+    }
 }

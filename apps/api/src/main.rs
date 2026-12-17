@@ -57,10 +57,32 @@ async fn main() {
         println!("SQS_QUEUE_URL not set; using in-memory job queue");
     }
 
-    if state.api_key.is_none() {
-        eprintln!(
-            "Warning: SHIPYARD_API_KEY is not set; control-plane endpoints are unauthenticated"
+    let allow_unauthenticated = std::env::var("SHIPYARD_ALLOW_UNAUTHENTICATED")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let webhook_secret = std::env::var("GITHUB_WEBHOOK_SECRET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if webhook_secret.is_none() && !allow_unauthenticated {
+        panic!(
+            "GITHUB_WEBHOOK_SECRET must be set to a non-empty value (or set SHIPYARD_ALLOW_UNAUTHENTICATED=true for local dev)"
         );
+    }
+
+    if state.api_key.is_none() && state.oauth.jwt_secret.is_none() {
+        if !allow_unauthenticated {
+            panic!(
+                "At least one of SHIPYARD_API_KEY or JWT_SECRET must be set (or set SHIPYARD_ALLOW_UNAUTHENTICATED=true for local dev)"
+            );
+        }
+        eprintln!(
+            "Warning: SHIPYARD_API_KEY and JWT_SECRET are unset; control-plane endpoints are unauthenticated (SHIPYARD_ALLOW_UNAUTHENTICATED=true)"
+        );
+    }
+
+    if let Some(secret) = webhook_secret {
+        state.webhook_secret = secret;
     }
 
     let ecs_configured = [
