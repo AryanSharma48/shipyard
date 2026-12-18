@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useParams } from '@tanstack/react-router';
 import {
@@ -11,16 +11,22 @@ import {
   Plus,
   Save,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
+import { parseDotEnv, POSIX_ENV_KEY_RE, type ParsedEnvEntry } from '@/lib/env-parser';
 import { queryKeys } from '@/lib/queryKeys';
 import { formatRelativeTime } from '@/lib/utils';
 import { api } from '@/services/api';
 
-const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_SKELETONS = [1, 2, 3];
+const MAX_ENV_FILE_BYTES = 1_000_000;
+
+function createDraftRow(key = '', value = ''): DraftRow {
+  return { id: `draft-${Date.now()}-${Math.random()}`, key, value, showValue: true };
+}
 
 interface DraftRow {
   id: string;
@@ -42,6 +48,7 @@ export function ProjectEnvPage() {
   const [drafts, setDrafts] = useState<DraftRow[]>([]);
   // Inline delete confirmation
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const envQuery = useQuery({
     queryKey: queryKeys.envVars.list(projectId, environment),
@@ -93,10 +100,108 @@ export function ProjectEnvPage() {
   };
 
   const addDraftRow = () => {
-    setDrafts((prev) => [
-      ...prev,
-      { id: `draft-${Date.now()}-${Math.random()}`, key: '', value: '', showValue: true },
-    ]);
+    setDrafts((prev) => [...prev, createDraftRow()]);
+  };
+
+  const applyParsedEntries = (
+    entries: ParsedEnvEntry[],
+    skipped: number,
+    targetDraftId?: string,
+  ) => {
+    const existingKeys = new Set(existingVars.map((v) => v.key));
+    const nextReplacements: Record<string, { value: string; showValue: boolean }> = {};
+    const draftUpdates = new Map<string, string>();
+    const existingDraftKeys = new Set(drafts.map((row) => row.key.trim()).filter(Boolean));
+    const newEntries: ParsedEnvEntry[] = [];
+
+    for (const entry of entries) {
+      if (existingKeys.has(entry.key)) {
+        nextReplacements[entry.key] = { value: entry.value, showValue: false };
+      } else if (existingDraftKeys.has(entry.key)) {
+        draftUpdates.set(entry.key, entry.value);
+      } else {
+        newEntries.push(entry);
+      }
+    }
+
+    const replacedCount = Object.keys(nextReplacements).length;
+    if (replacedCount > 0) {
+      setReplacements((prev) => ({ ...prev, ...nextReplacements }));
+    }
+
+    const newRows = newEntries.map((entry) => createDraftRow(entry.key, entry.value));
+    const nextDrafts = drafts.map((row) => {
+      const updated = draftUpdates.get(row.key.trim());
+      return updated !== undefined ? { ...row, value: updated } : row;
+    });
+
+    if (targetDraftId) {
+      const targetIdx = nextDrafts.findIndex((row) => row.id === targetDraftId);
+      const targetRow = targetIdx >= 0 ? nextDrafts[targetIdx] : undefined;
+      if (targetRow && !targetRow.key.trim() && !targetRow.value) {
+        nextDrafts.splice(targetIdx, 1, ...newRows);
+      } else if (newRows.length > 0) {
+        nextDrafts.push(...newRows);
+      }
+    } else if (
+      nextDrafts.length === 1 &&
+      !nextDrafts[0].key.trim() &&
+      !nextDrafts[0].value &&
+      newRows.length > 0
+    ) {
+      nextDrafts.splice(0, 1, ...newRows);
+    } else if (newRows.length > 0) {
+      nextDrafts.push(...newRows);
+    }
+
+    setDrafts(nextDrafts);
+
+    const parts: string[] = [];
+    if (newRows.length > 0) {
+      parts.push(`added ${newRows.length} ${newRows.length === 1 ? 'variable' : 'variables'}`);
+    }
+    if (replacedCount > 0) {
+      parts.push(`staged ${replacedCount} existing for replacement`);
+    }
+    if (draftUpdates.size > 0) {
+      parts.push(`updated ${draftUpdates.size} ${draftUpdates.size === 1 ? 'draft' : 'drafts'}`);
+    }
+    const summary = parts.join(', ');
+    const skippedNote =
+      skipped > 0 ? ` (${skipped} ${skipped === 1 ? 'line' : 'lines'} skipped)` : '';
+    if (summary) {
+      toast.success(`${summary[0].toUpperCase()}${summary.slice(1)}${skippedNote}.`);
+    }
+  };
+
+  const handleKeyPaste = (rowId: string, e: React.ClipboardEvent<HTMLInputElement>) => {
+    const text = e.clipboardData.getData('text/plain');
+    if (!text.includes('=')) return;
+    const { entries, skipped } = parseDotEnv(text);
+    if (entries.length === 0) return;
+    e.preventDefault();
+    applyParsedEntries(entries, skipped, rowId);
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > MAX_ENV_FILE_BYTES) {
+      toast.error('File is too large. Maximum supported size is 1 MB.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      const { entries, skipped } = parseDotEnv(text);
+      if (entries.length === 0) {
+        toast.error('No valid environment variables found in file.');
+        return;
+      }
+      applyParsedEntries(entries, skipped);
+    } catch {
+      toast.error('Failed to read file.');
+    }
   };
 
   const updateDraft = (id: string, patch: Partial<DraftRow>) => {
@@ -172,6 +277,23 @@ export function ProjectEnvPage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".env,.env.*,text/plain"
+            onChange={handleFileUpload}
+            aria-label="Import .env file"
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/30 cursor-pointer"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>Import .env</span>
+          </button>
+
           <button
             type="button"
             onClick={addDraftRow}
@@ -204,7 +326,9 @@ export function ProjectEnvPage() {
         <p className="leading-relaxed">
           Saved values are write-only and always masked (<span className="font-mono text-foreground">********</span>)
           on read. Use <span className="font-medium text-foreground">Replace</span> to overwrite an existing
-          secret. Environment variable changes take effect on the next deployment.
+          secret, paste <span className="font-mono text-foreground">.env</span> lines into a key field, or use{' '}
+          <span className="font-medium text-foreground">Import .env</span>. Environment variable changes take effect
+          on the next deployment.
         </p>
       </div>
 
@@ -363,6 +487,7 @@ export function ProjectEnvPage() {
                       type="text"
                       value={row.key}
                       onChange={(e) => updateDraft(row.id, { key: e.target.value.toUpperCase() })}
+                      onPaste={(e) => handleKeyPaste(row.id, e)}
                       placeholder="NEW_VAR_KEY"
                       aria-label="Variable key"
                       className="w-full rounded border border-border bg-panel px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-foreground/40"
