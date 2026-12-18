@@ -216,6 +216,12 @@ impl CodeBuildContainerRunner {
             )
             .await
         {
+            Ok(cw_lines) if cw_lines.is_empty() && status != "SUCCEEDED" => {
+                logs.push(
+                    "[shipyard] Warning: CodeBuild returned no CloudWatch log lines for this build"
+                        .to_string(),
+                );
+            }
             Ok(cw_lines) => logs.extend(cw_lines),
             Err(err) => logs.push(format!(
                 "[shipyard] Warning: failed to fetch CloudWatch build logs: {err}"
@@ -454,7 +460,7 @@ phases:
         else
           git fetch --depth 1 origin -- "$COMMIT_SHA" || git fetch --depth 50 origin -- "$BRANCH"
         fi
-      - git checkout -- "$COMMIT_SHA"
+      - git checkout --detach "$COMMIT_SHA"
   build:
     commands:
       - |

@@ -122,28 +122,31 @@ async fn process_event(
                 }
             };
 
-            // Sync GitHub App installation ID only if installation.account.id matches project owner
-            if let Some(inst) = &push_event.installation
-                && installation_matches_project_owner(project.owner_github_id, inst)
-                && project.github_installation_id != Some(inst.id)
-                && let Err(err) = state
-                    .store
-                    .set_project_github_installation(project.id, Some(inst.id))
-                    .await
-            {
-                eprintln!(
-                    "Warning: failed to sync github_installation_id for project {}: {err}",
-                    project.id
-                );
-            }
-
-            if let Some(inst) = &push_event.installation
-                && !installation_matches_project_owner(project.owner_github_id, inst)
-            {
-                return Ok((
-                    StatusCode::OK,
-                    Json(serde_json::json!({ "status": "ignored_installation_owner_mismatch" })),
-                ));
+            // GitHub push payloads omit installation.account, so only enforce account ownership
+            // when linking a new installation ID or when account metadata is present.
+            if let Some(inst) = &push_event.installation {
+                let already_linked = project.github_installation_id == Some(inst.id);
+                let owner_verified =
+                    installation_matches_project_owner(project.owner_github_id, inst);
+                if !already_linked && owner_verified {
+                    if let Err(err) = state
+                        .store
+                        .set_project_github_installation(project.id, Some(inst.id))
+                        .await
+                    {
+                        eprintln!(
+                            "Warning: failed to sync github_installation_id for project {}: {err}",
+                            project.id
+                        );
+                    }
+                } else if !already_linked && inst.account.is_some() && !owner_verified {
+                    return Ok((
+                        StatusCode::OK,
+                        Json(
+                            serde_json::json!({ "status": "ignored_installation_owner_mismatch" }),
+                        ),
+                    ));
+                }
             }
 
             // Filter for default or target branch
