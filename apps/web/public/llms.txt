@@ -1,0 +1,15 @@
+# Shipyard
+
+> Shipyard is a cloud deployment and build platform for shipping web apps, APIs, and services.
+
+## Overview
+- **Product:** Shipyard Cloud
+- **URL:** https://shipyardcloud.site
+- **Category:** Cloud Hosting & Deployment Platform
+
+## Key Capabilities
+- Automated container and Nixpacks-based builds
+- Git-integrated deployments and preview environments
+- Real-time build logs and deployment status tracking
+- Custom domains and environment variable management
+- Auto build and deployment on new commit through Github apps
