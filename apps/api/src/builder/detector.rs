@@ -251,7 +251,84 @@ impl PythonDetector {
 pub enum DetectedRuntime {
     CustomDockerfile(String),
     Node(NodeProjectConfig),
+    StaticSite {
+        node: NodeProjectConfig,
+        output_dir: String,
+    },
     Python(PythonProjectConfig),
+}
+
+fn detect_static_output_dir(pkg_json: &str) -> Option<&'static str> {
+    let json: Value = serde_json::from_str(pkg_json).ok()?;
+    let scripts = json.get("scripts").and_then(|v| v.as_object())?;
+    let has_build = scripts
+        .get("build")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_build {
+        return None;
+    }
+
+    let raw_start = scripts
+        .get("start")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_main = json
+        .get("main")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let is_dev_start = |cmd: &str| {
+        matches!(
+            cmd,
+            "vite" | "vite preview" | "react-scripts start" | "astro dev" | "parcel"
+        ) || cmd.starts_with("vite ")
+            || cmd.starts_with("react-scripts start ")
+            || cmd.starts_with("astro dev ")
+            || cmd.starts_with("parcel ")
+    };
+
+    if let Some(start) = raw_start {
+        if !is_dev_start(start) {
+            return None;
+        }
+    } else if has_main {
+        return None;
+    }
+
+    let has_dep = |name: &str| {
+        json.get("dependencies").and_then(|d| d.get(name)).is_some()
+            || json
+                .get("devDependencies")
+                .and_then(|d| d.get(name))
+                .is_some()
+    };
+
+    // Check Astro before Vite so SSR Astro apps with a Vite devDependency stay Node.
+    if has_dep("astro") {
+        let has_ssr_adapter = has_dep("@astrojs/node")
+            || has_dep("@astrojs/vercel")
+            || has_dep("@astrojs/cloudflare")
+            || has_dep("@astrojs/netlify");
+        (!has_ssr_adapter).then_some("dist")
+    } else if has_dep("react-scripts") {
+        Some("build")
+    } else if has_dep("vite") || has_dep("parcel") {
+        Some("dist")
+    } else {
+        None
+    }
+}
+
+fn classify_node_runtime(pkg_json: &str, cfg: NodeProjectConfig) -> DetectedRuntime {
+    match detect_static_output_dir(pkg_json) {
+        Some(output_dir) => DetectedRuntime::StaticSite {
+            node: cfg,
+            output_dir: output_dir.to_string(),
+        },
+        None => DetectedRuntime::Node(cfg),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,7 +568,7 @@ pub fn detect_from_dir_with_root(
             target_dir.join("yarn.lock").is_file(),
         )?;
 
-        return Ok(DetectedRuntime::Node(cfg));
+        return Ok(classify_node_runtime(&pkg_json, cfg));
     }
 
     let req_path = target_dir.join("requirements.txt");
@@ -839,7 +916,7 @@ pub async fn detect_runtime_from_github(
             blob_set.contains("pnpm-lock.yaml"),
             blob_set.contains("yarn.lock"),
         )?;
-        let runtime = DetectedRuntime::Node(cfg);
+        let runtime = classify_node_runtime(&pkg, cfg);
         return Ok((
             runtime.clone(),
             Some(DockerfileGenerator::resolve_for_root(

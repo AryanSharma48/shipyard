@@ -9,6 +9,7 @@ import {
   KeyRound,
   Pencil,
   Plus,
+  Rocket,
   Save,
   Trash2,
   Upload,
@@ -48,6 +49,7 @@ export function ProjectEnvPage() {
   const [drafts, setDrafts] = useState<DraftRow[]>([]);
   // Inline delete confirmation
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [showRedeployPrompt, setShowRedeployPrompt] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const envQuery = useQuery({
@@ -64,6 +66,7 @@ export function ProjectEnvPage() {
       toast.success(`Saved environment variables for ${environment}.`);
       setReplacements({});
       setDrafts([]);
+      setShowRedeployPrompt(true);
       queryClient.invalidateQueries({
         queryKey: queryKeys.envVars.list(projectId, environment),
       });
@@ -78,6 +81,7 @@ export function ProjectEnvPage() {
     onSuccess: (_data, key) => {
       toast.success(`Deleted ${key} from ${environment}.`);
       setConfirmDeleteKey(null);
+      setShowRedeployPrompt(true);
       setReplacements((prev) => {
         const next = { ...prev };
         delete next[key];
@@ -89,6 +93,20 @@ export function ProjectEnvPage() {
     },
     onError: (err: Error) => {
       toast.error(err.message || 'Failed to delete environment variable.');
+    },
+  });
+
+  const redeployMutation = useMutation({
+    mutationFn: () => api.triggerProjectBuild(projectId, {}),
+    onSuccess: () => {
+      toast.success('Redeploy triggered with updated environment variables.');
+      setShowRedeployPrompt(false);
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.builds.list(projectId),
+      });
+    },
+    onError: (err: Error) => {
+      toast.error(err.message || 'Failed to trigger redeploy.');
     },
   });
 
@@ -319,6 +337,38 @@ export function ProjectEnvPage() {
           </button>
         </div>
       </div>
+
+      {/* Redeploy prompt after env changes */}
+      {showRedeployPrompt && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-accent/40 bg-accent/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-foreground">
+            <Rocket className="h-4 w-4 shrink-0 text-accent" />
+            <span>
+              Environment variables updated for <span className="font-mono font-medium">{environment}</span>.
+              Redeploy to apply the new values.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => redeployMutation.mutate()}
+              disabled={redeployMutation.isPending}
+              className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-40 cursor-pointer"
+            >
+              <Rocket className="h-3.5 w-3.5" />
+              <span>{redeployMutation.isPending ? 'Triggering...' : 'Redeploy'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowRedeployPrompt(false)}
+              aria-label="Dismiss redeploy prompt"
+              className="rounded border border-border bg-panel p-1.5 text-muted hover:text-foreground cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Info banner */}
       <div className="flex items-start gap-2.5 rounded-lg border border-border bg-panel px-4 py-3 text-xs text-muted">

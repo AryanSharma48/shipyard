@@ -1,6 +1,7 @@
 use crate::aws::{AwsCredentials, AwsSigV4Client, non_empty_env};
 use crate::builder::detector::{DetectedRuntime, detect_runtime_from_github};
 use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
+use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
 use crate::github_app::GitHubAppClient;
 use crate::models::normalize_root_dir;
@@ -160,7 +161,7 @@ impl CodeBuildContainerRunner {
             None
         };
 
-        let (runtime, generated_dockerfile) = detect_runtime_from_github(
+        let (runtime, mut generated_dockerfile) = detect_runtime_from_github(
             &self.http,
             &self.config.github_api_base,
             installation_token.as_deref(),
@@ -170,9 +171,10 @@ impl CodeBuildContainerRunner {
             root_dir.as_deref(),
         )
         .await?;
-        let label = match runtime {
+        let label = match &runtime {
             DetectedRuntime::CustomDockerfile(_) => "custom Dockerfile passthrough",
             DetectedRuntime::Node(_) => "auto-detected Node.js",
+            DetectedRuntime::StaticSite { .. } => "auto-detected static site",
             DetectedRuntime::Python(_) => "auto-detected Python",
         };
         if let Some(dir) = &root_dir {
@@ -184,6 +186,28 @@ impl CodeBuildContainerRunner {
             logs.push(format!(
                 "[shipyard] Detected {label} for {owner}/{repo}@{}",
                 job.commit_sha
+            ));
+        }
+
+        let mut build_args: Vec<(String, String)> = Vec::new();
+        if let DetectedRuntime::StaticSite { node, output_dir } = &runtime
+            && let Some(store) = &self.store
+        {
+            // shortcut: BuildJob has no environment field yet, so static images bake production's
+            // public env vars; add BuildJob.environment before reusing static images across envs.
+            let vars = store.list_env_vars(job.project_id, "production").await?;
+            build_args = vars
+                .into_iter()
+                .filter(|v| is_public_frontend_env_key(&v.key))
+                .map(|v| (v.key, v.value))
+                .collect();
+            build_args.sort_by(|a, b| a.0.cmp(&b.0));
+            let arg_keys: Vec<String> = build_args.iter().map(|(k, _)| k.clone()).collect();
+            generated_dockerfile = Some(DockerfileGenerator::generate_static_for_root(
+                node,
+                output_dir,
+                root_dir.as_deref(),
+                &arg_keys,
             ));
         }
 
@@ -199,6 +223,7 @@ impl CodeBuildContainerRunner {
                 root_dir.as_deref(),
                 generated_dockerfile.as_deref(),
                 installation_token.as_deref(),
+                &build_args,
             )
             .await?;
         logs.push(format!(
@@ -246,6 +271,7 @@ impl CodeBuildContainerRunner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_build(
         &self,
         job: &BuildJob,
@@ -254,6 +280,7 @@ impl CodeBuildContainerRunner {
         root_dir: Option<&str>,
         generated_dockerfile: Option<&str>,
         installation_token: Option<&str>,
+        build_args: &[(String, String)],
     ) -> Result<String, ApiError> {
         let mut env_vars = vec![
             env_var_json("REPO_URL", clone_url),
@@ -275,6 +302,13 @@ impl CodeBuildContainerRunner {
         }
         if let Some(token) = installation_token {
             env_vars.push(env_var_json("GITHUB_INSTALLATION_TOKEN", token));
+        }
+        if !build_args.is_empty() {
+            let keys: Vec<&str> = build_args.iter().map(|(k, _)| k.as_str()).collect();
+            env_vars.push(env_var_json("SHIPYARD_BUILD_ARG_KEYS", &keys.join(" ")));
+            for (key, value) in build_args {
+                env_vars.push(env_var_json(key, value));
+            }
         }
 
         let payload = serde_json::json!({
@@ -429,6 +463,14 @@ impl ContainerRunner for CodeBuildContainerRunner {
     }
 }
 
+fn is_public_frontend_env_key(key: &str) -> bool {
+    const PREFIXES: &[&str] = &["VITE_", "REACT_APP_", "PUBLIC_", "ASTRO_"];
+    PREFIXES.iter().any(|p| key.starts_with(p))
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn env_var_json(name: &str, value: &str) -> serde_json::Value {
     serde_json::json!({ "name": name, "value": value, "type": "PLAINTEXT" })
 }
@@ -478,7 +520,11 @@ phases:
         if [ -n "${SHIPYARD_DOCKERFILE_HEX:-}" ]; then
           rm -f .shipyard.Dockerfile
           python3 -c 'import os; fd = os.open(".shipyard.Dockerfile", os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600); os.write(fd, bytes.fromhex(os.environ["SHIPYARD_DOCKERFILE_HEX"])); os.close(fd)'
-          docker build -f .shipyard.Dockerfile -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
+          set --
+          for k in ${SHIPYARD_BUILD_ARG_KEYS:-}; do
+            set -- "$@" --build-arg "$k"
+          done
+          docker build -f .shipyard.Dockerfile "$@" -t "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
         else
           if [ -n "${ROOT_DIR:-}" ]; then
             cd -- "$ROOT_DIR"

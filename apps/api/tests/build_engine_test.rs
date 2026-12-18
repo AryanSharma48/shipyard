@@ -1029,7 +1029,7 @@ fn test_detect_from_dir_custom_dockerfile_passthrough_node_python_and_unsupporte
         }
         other => panic!("Expected Node runtime, got {other:?}"),
     }
-    assert!(DockerfileGenerator::resolve(&detected_node).contains("FROM node:20-alpine"));
+    assert!(DockerfileGenerator::resolve(&detected_node).contains("FROM node:22-alpine"));
 
     // 3. Python nested app/main.py detection
     let py_dir = base.join("py-fastapi");
@@ -1513,7 +1513,7 @@ async fn test_codebuild_ecr_runner_custom_node_python_and_failure_logs() {
         hex::decode(recorded_envs[1].get("SHIPYARD_DOCKERFILE_HEX").unwrap()).unwrap(),
     )
     .unwrap();
-    assert!(node_df.contains("FROM node:20-alpine AS deps"));
+    assert!(node_df.contains("FROM node:22-alpine AS deps"));
     assert!(node_df.contains("pnpm install --frozen-lockfile"));
     assert!(node_df.contains("USER node"));
 
@@ -2327,4 +2327,118 @@ async fn test_live_build_logs_cache_offset_and_cold_archive_transition() {
     assert_eq!(body["is_live"], true);
     assert_eq!(body["content"], "");
     assert_eq!(body["next_offset"], 0);
+}
+
+#[test]
+fn test_static_site_detection_whitelist_and_dockerfile() {
+    use shipyard_api::builder::codebuild::render_buildspec;
+
+    let base = std::env::temp_dir().join(format!("shipyard-static-test-{}", Uuid::new_v4()));
+    let write_pkg = |name: &str, pkg: &str| {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), pkg).unwrap();
+        dir
+    };
+
+    // Vite SPA -> StaticSite (dist)
+    let vite_dir = write_pkg(
+        "vite-app",
+        r#"{"scripts":{"dev":"vite","build":"tsc -b && vite build"},"devDependencies":{"vite":"^6.0.0"}}"#,
+    );
+    let vite_rt = detect_from_dir(&vite_dir).unwrap();
+    assert!(matches!(
+        &vite_rt,
+        DetectedRuntime::StaticSite { output_dir, .. } if output_dir == "dist"
+    ));
+
+    // CRA with dev start script -> StaticSite (build)
+    let cra_dir = write_pkg(
+        "cra-app",
+        r#"{"scripts":{"start":"react-scripts start","build":"react-scripts build"},"dependencies":{"react-scripts":"5.0.1"}}"#,
+    );
+    assert!(matches!(
+        detect_from_dir(&cra_dir).unwrap(),
+        DetectedRuntime::StaticSite { output_dir, .. } if output_dir == "build"
+    ));
+
+    // Static Astro -> StaticSite (dist); SSR Astro -> Node
+    let astro_static = write_pkg(
+        "astro-static",
+        r#"{"scripts":{"build":"astro build","start":"astro dev"},"dependencies":{"astro":"^5.0.0"}}"#,
+    );
+    assert!(matches!(
+        detect_from_dir(&astro_static).unwrap(),
+        DetectedRuntime::StaticSite { output_dir, .. } if output_dir == "dist"
+    ));
+    let astro_ssr = write_pkg(
+        "astro-ssr",
+        r#"{"scripts":{"build":"astro build"},"dependencies":{"astro":"^5.0.0","@astrojs/node":"^9.0.0"},"devDependencies":{"vite":"^6.0.0"}}"#,
+    );
+    assert!(matches!(
+        detect_from_dir(&astro_ssr).unwrap(),
+        DetectedRuntime::Node(_)
+    ));
+
+    // Unsupported or server frameworks stay Node
+    for (name, pkg) in [
+        (
+            "angular",
+            r#"{"scripts":{"build":"ng build"},"devDependencies":{"@angular/cli":"^19.0.0"}}"#,
+        ),
+        (
+            "gatsby",
+            r#"{"scripts":{"build":"gatsby build"},"dependencies":{"gatsby":"^5.0.0"}}"#,
+        ),
+        (
+            "nuxt",
+            r#"{"scripts":{"build":"nuxt build"},"dependencies":{"nuxt":"^3.0.0"}}"#,
+        ),
+        (
+            "nextjs",
+            r#"{"scripts":{"build":"next build","start":"next start"},"dependencies":{"next":"^15.0.0"}}"#,
+        ),
+        (
+            "express",
+            r#"{"scripts":{"build":"tsc","start":"node dist/server.js"},"dependencies":{"express":"^4.0.0"}}"#,
+        ),
+        (
+            "serve",
+            r#"{"scripts":{"build":"vite build","start":"serve -s dist"},"devDependencies":{"vite":"^6.0.0"}}"#,
+        ),
+    ] {
+        let dir = write_pkg(name, pkg);
+        assert!(
+            matches!(detect_from_dir(&dir).unwrap(), DetectedRuntime::Node(_)),
+            "expected {name} to stay Node"
+        );
+    }
+
+    // Monorepo static Dockerfile with public build args
+    let DetectedRuntime::StaticSite { node, output_dir } = vite_rt else {
+        unreachable!();
+    };
+    let df = DockerfileGenerator::generate_static_for_root(
+        &node,
+        &output_dir,
+        Some("apps/web"),
+        &["VITE_API_BASE_URL".to_string()],
+    );
+    assert!(df.contains("FROM node:22-alpine AS deps"));
+    assert!(df.contains("FROM node:22-alpine AS builder"));
+    assert!(df.contains("ARG VITE_API_BASE_URL"));
+    assert!(df.contains("FROM nginxinc/nginx-unprivileged:1.27-alpine AS runner"));
+    assert!(df.contains("listen 3000;"));
+    assert!(df.contains("try_files $uri $uri/ /index.html;"));
+    assert!(df.contains(
+        "COPY --from=builder --chown=nginx:nginx /app/apps/web/dist /usr/share/nginx/html"
+    ));
+    assert!(df.contains("HEALTHCHECK"));
+
+    let buildspec = render_buildspec();
+    assert!(buildspec.contains("git checkout --detach \"$COMMIT_SHA\""));
+    assert!(buildspec.contains("SHIPYARD_BUILD_ARG_KEYS"));
+    assert!(buildspec.contains("--build-arg \"$k\""));
+
+    let _ = std::fs::remove_dir_all(&base);
 }

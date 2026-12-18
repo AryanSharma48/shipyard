@@ -41,7 +41,7 @@ impl DockerfileGenerator {
         node_version: Option<&str>,
         root_dir: Option<&str>,
     ) -> String {
-        let version = node_version.unwrap_or("20-alpine");
+        let version = node_version.unwrap_or("22-alpine");
         let sub = root_dir
             .map(|r| r.trim_matches('/'))
             .filter(|r| !r.is_empty());
@@ -172,6 +172,96 @@ impl DockerfileGenerator {
         dockerfile
     }
 
+    /// Generates a hardened, multi-stage Dockerfile for a Node-built static frontend served via
+    /// non-root nginx on port 3000 with SPA fallback routing.
+    pub fn generate_static_for_root(
+        config: &NodeProjectConfig,
+        output_dir: &str,
+        root_dir: Option<&str>,
+        build_arg_keys: &[String],
+    ) -> String {
+        let version = "22-alpine";
+        let sub = root_dir
+            .map(|r| r.trim_matches('/'))
+            .filter(|r| !r.is_empty());
+        let out_dir = output_dir.trim_matches('/');
+        let (lockfile, pm_setup) = match config.package_manager {
+            PackageManager::Npm => ("package-lock.json*", ""),
+            PackageManager::Pnpm => (
+                "pnpm-lock.yaml*",
+                "RUN corepack enable && corepack prepare pnpm@latest --activate\n",
+            ),
+            PackageManager::Yarn => (
+                "yarn.lock*",
+                "RUN corepack enable && corepack prepare yarn@stable --activate\n",
+            ),
+        };
+        let build_cmd = config.build_command.as_deref().unwrap_or("npm run build");
+
+        let mut arg_lines = String::new();
+        for key in build_arg_keys {
+            let _ = writeln!(arg_lines, "ARG {key}");
+        }
+
+        let mut dockerfile = String::with_capacity(1024);
+        let built_path = if let Some(dir) = sub {
+            let _ = writeln!(
+                dockerfile,
+                "# Stage 1: Dependencies\n\
+                FROM node:{version} AS deps\n\
+                WORKDIR /app/{dir}\n\
+                {pm_setup}\
+                COPY {dir}/package.json {dir}/{lockfile} ./\n\
+                RUN {install_cmd}\n\n\
+                # Stage 2: Builder\n\
+                FROM node:{version} AS builder\n\
+                WORKDIR /app\n\
+                {pm_setup}\
+                COPY . .\n\
+                WORKDIR /app/{dir}\n\
+                COPY --from=deps /app/{dir}/node_modules ./node_modules\n\
+                {arg_lines}\
+                RUN {build_cmd}\n",
+                install_cmd = config.install_command
+            );
+            format!("/app/{dir}/{out_dir}")
+        } else {
+            let _ = writeln!(
+                dockerfile,
+                "# Stage 1: Dependencies\n\
+                FROM node:{version} AS deps\n\
+                WORKDIR /app\n\
+                {pm_setup}\
+                COPY package.json {lockfile} ./\n\
+                RUN {install_cmd}\n\n\
+                # Stage 2: Builder\n\
+                FROM node:{version} AS builder\n\
+                WORKDIR /app\n\
+                {pm_setup}\
+                COPY --from=deps /app/node_modules ./node_modules\n\
+                COPY . .\n\
+                {arg_lines}\
+                RUN {build_cmd}\n",
+                install_cmd = config.install_command
+            );
+            format!("/app/{out_dir}")
+        };
+
+        let _ = writeln!(
+            dockerfile,
+            "# Stage 3: Static Runner\n\
+            FROM nginxinc/nginx-unprivileged:1.27-alpine AS runner\n\
+            RUN printf 'server {{\\n  listen 3000;\\n  root /usr/share/nginx/html;\\n  index index.html;\\n  location / {{\\n    try_files $uri $uri/ /index.html;\\n  }}\\n}}\\n' > /etc/nginx/conf.d/default.conf\n\
+            COPY --from=builder --chown=nginx:nginx {built_path} /usr/share/nginx/html\n\
+            EXPOSE 3000\n\
+            HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
+              CMD wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1\n\
+            CMD [\"nginx\", \"-g\", \"daemon off;\"]",
+        );
+
+        dockerfile
+    }
+
     /// Generates a hardened, multi-stage Dockerfile for a detected Python web service.
     pub fn generate_python(config: &PythonProjectConfig, python_version: Option<&str>) -> String {
         Self::generate_python_for_root(config, python_version, None)
@@ -262,6 +352,9 @@ impl DockerfileGenerator {
         match runtime {
             DetectedRuntime::CustomDockerfile(raw) => raw.clone(),
             DetectedRuntime::Node(cfg) => Self::generate_for_root(cfg, None, root_dir),
+            DetectedRuntime::StaticSite { node, output_dir } => {
+                Self::generate_static_for_root(node, output_dir, root_dir, &[])
+            }
             DetectedRuntime::Python(cfg) => Self::generate_python_for_root(cfg, None, root_dir),
         }
     }
