@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Outlet, useParams, useRouterState } from '@tanstack/react-router';
-import { ArrowLeft, Copy, ExternalLink, GitBranch, Play } from 'lucide-react';
 import { toast } from 'sonner';
+import { Skeleton } from '@/components/common/skeleton';
+import { Alert } from '@/components/ui/alert';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, safeHttpUrl, shortSha } from '@/lib/utils';
 import { api } from '@/services/api';
@@ -40,20 +42,20 @@ export function ProjectLayout() {
   if (projectQuery.isLoading) {
     return (
       <div className="space-y-4">
-        <div className="h-6 w-48 rounded bg-border/60" />
-        <div className="h-10 w-full rounded bg-border/40" />
+        <Skeleton className="h-6 w-48" />
+        <Skeleton className="h-10 w-full" />
       </div>
     );
   }
 
   if (projectQuery.isError || !project) {
     return (
-      <div className="rounded-lg border border-border bg-panel p-6 space-y-3">
-        <p className="text-sm text-status-failed">Project not found or failed to load.</p>
-        <Link to="/dashboard" className="text-xs font-medium text-foreground underline">
+      <Alert variant="danger" className="space-y-3 p-6">
+        <p>Project not found or failed to load.</p>
+        <Link to="/dashboard" className="font-medium underline">
           Return to dashboard
         </Link>
-      </div>
+      </Alert>
     );
   }
 
@@ -87,15 +89,14 @@ export function ProjectLayout() {
       <div className="space-y-3">
         <Link
           to="/dashboard"
-          className="inline-flex items-center gap-1.5 text-xs text-muted hover:text-foreground"
+          className="inline-flex items-center text-xs text-muted hover:text-foreground"
         >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Projects</span>
+          Back to projects
         </Link>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div className="min-w-0">
-            <h1 className="font-sans font-bold text-2xl sm:text-3xl tracking-[-0.03em] text-foreground truncate">
+            <h1 className="truncate font-serif text-3xl font-medium tracking-[-0.02em] text-foreground sm:text-4xl">
               {project.name}
             </h1>
             <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted">
@@ -104,16 +105,15 @@ export function ProjectLayout() {
                   href={safeHttpUrl(project.repo_url)}
                   target="_blank"
                   rel="noreferrer"
-                  className="font-mono hover:text-foreground truncate max-w-md"
+                  className="max-w-md truncate font-mono hover:text-foreground"
                 >
                   {project.repo_url}
                 </a>
               ) : (
-                <span className="font-mono truncate max-w-md">{project.repo_url}</span>
+                <span className="max-w-md truncate font-mono">{project.repo_url}</span>
               )}
               <span className="inline-flex items-center gap-1 font-mono text-foreground">
-                <GitBranch className="h-3 w-3 text-muted" />
-                {project.default_branch}
+                <span className="text-muted">branch</span> {project.default_branch}
               </span>
               {project.root_dir && (
                 <span className="font-mono text-foreground">/{project.root_dir}</span>
@@ -121,54 +121,51 @@ export function ProjectLayout() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
               onClick={() => triggerBuildMutation.mutate()}
               disabled={triggerBuildMutation.isPending}
-              className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              aria-busy={triggerBuildMutation.isPending}
             >
-              <Play className="h-3.5 w-3.5" />
-              <span>{triggerBuildMutation.isPending ? 'Queueing...' : 'Trigger Build'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={copyLiveUrl}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/30 cursor-pointer"
-            >
-              <Copy className="h-3.5 w-3.5 text-muted" />
-              <span>Copy URL</span>
-            </button>
+              {triggerBuildMutation.isPending ? 'Queueing...' : 'Trigger Build'}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={copyLiveUrl}>
+              Copy URL
+            </Button>
             <a
               href={api.appUrl(project.name)}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-panel hover:opacity-90"
+              className={buttonVariants({ variant: 'secondary', size: 'sm' })}
             >
-              <span>Open App</span>
-              <ExternalLink className="h-3.5 w-3.5" />
+              Open App
             </a>
           </div>
         </div>
       </div>
 
-      {/* Sub-navigation tabs */}
-      <div className="border-b border-border flex items-center gap-6">
-        {tabs.map((tab) => (
-          <Link
-            key={tab.label}
-            to={tab.to}
-            params={{ projectId: project.id }}
-            className={cn(
-              'pb-2.5 text-sm font-medium border-b-2 -mb-px',
-              tab.active
-                ? 'border-accent text-foreground'
-                : 'border-transparent text-muted hover:text-foreground',
-            )}
-          >
-            {tab.label}
-          </Link>
-        ))}
+      <div className="overflow-x-auto border-b border-border">
+        <nav className="flex min-w-max items-center gap-6" aria-label="Project sections">
+          {tabs.map((tab) => (
+            <Link
+              key={tab.label}
+              to={tab.to}
+              params={{ projectId: project.id }}
+              aria-current={tab.active ? 'page' : undefined}
+              data-state={tab.active ? 'current' : undefined}
+              className={cn(
+                '-mb-px whitespace-nowrap border-b-2 pb-2.5 text-sm font-medium transition-colors duration-150',
+                tab.active
+                  ? 'border-accent text-foreground'
+                  : 'border-transparent text-muted hover:text-foreground',
+              )}
+            >
+              {tab.label}
+            </Link>
+          ))}
+        </nav>
       </div>
 
       <Outlet />

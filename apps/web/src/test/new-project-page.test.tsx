@@ -290,4 +290,63 @@ describe('NewProjectPage onboarding flow', () => {
       '/projects/proj-42',
     );
   });
+
+  it('disables Start Deployment when the selected root directory is not deployable', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
+      configured: true,
+      installed: false,
+      installation_id: null,
+      repositories: [],
+    });
+    vi.spyOn(api, 'inspectRepo').mockResolvedValue({
+      repo_url: 'https://github.com/acme/fullstack',
+      branch: 'main',
+      root_has_dockerfile: false,
+      root_lockfiles: [],
+      root_deployable: false,
+      needs_root_dir_selection: true,
+      suggested_root_dir: null,
+      directories: [
+        {
+          path: 'frontend',
+          runtime: 'node',
+          has_dockerfile: false,
+          lockfiles: ['package-lock.json'],
+          manifests: ['package.json'],
+          deployable: true,
+        },
+        {
+          path: 'backend',
+          runtime: 'python',
+          has_dockerfile: false,
+          lockfiles: [],
+          manifests: ['requirements.txt'],
+          deployable: true,
+        },
+      ],
+    });
+
+    renderNewProjectPage();
+
+    await user.type(
+      screen.getByLabelText(/github repository url/i),
+      'https://github.com/acme/fullstack',
+    );
+    await screen.findByText('Detected Directories');
+
+    const submitButton = screen.getByRole('button', { name: /start deployment/i });
+    expect(submitButton).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/not directly deployable/i);
+
+    await user.click(screen.getByRole('button', { name: /\/frontend/i }));
+    expect(submitButton).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    const rootDirInput = screen.getByLabelText(/root directory/i);
+    await user.clear(rootDirInput);
+    await user.type(rootDirInput, 'docs');
+    expect(submitButton).toBeDisabled();
+  });
 });

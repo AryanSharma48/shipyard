@@ -1,22 +1,12 @@
 import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useParams } from '@tanstack/react-router';
-import {
-  Check,
-  Eye,
-  EyeOff,
-  Info,
-  KeyRound,
-  Pencil,
-  Plus,
-  Rocket,
-  Save,
-  Trash2,
-  Upload,
-  X,
-} from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Input, Select } from '@/components/ui/input';
+import { Panel } from '@/components/ui/panel';
 import { parseDotEnv, POSIX_ENV_KEY_RE, type ParsedEnvEntry } from '@/lib/env-parser';
 import { queryKeys } from '@/lib/queryKeys';
 import { formatRelativeTime } from '@/lib/utils';
@@ -25,15 +15,15 @@ import { api } from '@/services/api';
 const ENV_SKELETONS = [1, 2, 3];
 const MAX_ENV_FILE_BYTES = 1_000_000;
 
-function createDraftRow(key = '', value = ''): DraftRow {
-  return { id: `draft-${Date.now()}-${Math.random()}`, key, value, showValue: true };
-}
-
 interface DraftRow {
   id: string;
   key: string;
   value: string;
   showValue: boolean;
+}
+
+function createDraftRow(key = '', value = ''): DraftRow {
+  return { id: `draft-${Date.now()}-${Math.random()}`, key, value, showValue: true };
 }
 
 export function ProjectEnvPage() {
@@ -276,25 +266,20 @@ export function ProjectEnvPage() {
 
   return (
     <form onSubmit={handleSave} className="space-y-4">
-      {/* Scope & actions bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-panel px-4 py-3">
+      <Panel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-            <KeyRound className="h-3.5 w-3.5 text-muted" />
-            <span>Environment</span>
-          </div>
-          <select
+          <div className="text-xs font-medium text-foreground">Environment</div>
+          <Select
             value={environment}
             onChange={(e) => handleEnvironmentChange(e.target.value)}
             aria-label="Target environment"
-            className="rounded border border-border bg-canvas px-2.5 py-1 text-xs font-medium text-foreground focus:outline-none focus:border-foreground/40"
           >
             <option value="production">production</option>
             <option value="staging">staging</option>
-          </select>
+          </Select>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             ref={fileInputRef}
             type="file"
@@ -303,120 +288,118 @@ export function ProjectEnvPage() {
             aria-label="Import .env file"
             className="hidden"
           />
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/30 cursor-pointer"
           >
-            <Upload className="h-3.5 w-3.5" />
-            <span>Import .env</span>
-          </button>
+            Import .env
+          </Button>
 
-          <button
-            type="button"
-            onClick={addDraftRow}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/30 cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add Variable</span>
-          </button>
+          <Button variant="secondary" size="sm" onClick={addDraftRow}>
+            Add Variable
+          </Button>
 
-          <button
+          <Button
             type="submit"
+            variant="primary"
+            size="sm"
             disabled={pendingCount === 0 || upsertMutation.isPending}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-40 cursor-pointer"
+            aria-busy={upsertMutation.isPending}
           >
-            <Save className="h-3.5 w-3.5" />
-            <span>
-              {upsertMutation.isPending
-                ? 'Saving...'
-                : pendingCount > 0
-                  ? `Save Changes (${pendingCount})`
-                  : 'Save Changes'}
-            </span>
-          </button>
+            {upsertMutation.isPending
+              ? 'Saving...'
+              : pendingCount > 0
+                ? `Save Changes (${pendingCount})`
+                : 'Save Changes'}
+          </Button>
         </div>
-      </div>
+      </Panel>
 
-      {/* Redeploy prompt after env changes */}
       {showRedeployPrompt && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-accent/40 bg-accent/10 px-4 py-3 text-xs">
-          <div className="flex items-center gap-2 text-foreground">
-            <Rocket className="h-4 w-4 shrink-0 text-accent" />
-            <span>
-              Environment variables updated for <span className="font-mono font-medium">{environment}</span>.
-              Redeploy to apply the new values.
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
+        <Alert
+          variant="info"
+          className="flex flex-wrap items-center justify-between gap-3 text-foreground"
+        >
+          <span>
+            Environment variables updated for{' '}
+            <span className="font-mono font-medium">{environment}</span>. Redeploy to apply the new
+            values.
+          </span>
+          <span className="flex items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
               onClick={() => redeployMutation.mutate()}
               disabled={redeployMutation.isPending}
-              className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-40 cursor-pointer"
+              aria-busy={redeployMutation.isPending}
             >
-              <Rocket className="h-3.5 w-3.5" />
-              <span>{redeployMutation.isPending ? 'Triggering...' : 'Redeploy'}</span>
-            </button>
-            <button
-              type="button"
+              {redeployMutation.isPending ? 'Triggering...' : 'Redeploy'}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={() => setShowRedeployPrompt(false)}
               aria-label="Dismiss redeploy prompt"
-              className="rounded border border-border bg-panel p-1.5 text-muted hover:text-foreground cursor-pointer"
             >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
+              Dismiss
+            </Button>
+          </span>
+        </Alert>
       )}
 
-      {/* Info banner */}
-      <div className="flex items-start gap-2.5 rounded-lg border border-border bg-panel px-4 py-3 text-xs text-muted">
-        <Info className="h-4 w-4 shrink-0 mt-0.5 text-foreground" />
-        <p className="leading-relaxed">
-          Saved values are write-only and always masked (<span className="font-mono text-foreground">********</span>)
-          on read. Use <span className="font-medium text-foreground">Replace</span> to overwrite an existing
-          secret, paste <span className="font-mono text-foreground">.env</span> lines into a key field, or use{' '}
-          <span className="font-medium text-foreground">Import .env</span>. Environment variable changes take effect
-          on the next deployment.
-        </p>
-      </div>
+      <Alert variant="info">
+        Saved values are write-only and always masked (
+        <span className="font-mono text-foreground">********</span>) on read. Use{' '}
+        <span className="font-medium text-foreground">Replace</span> to overwrite an existing
+        secret, paste <span className="font-mono text-foreground">.env</span> lines into a key
+        field, or use <span className="font-medium text-foreground">Import .env</span>. Environment
+        variable changes take effect on the next deployment.
+      </Alert>
 
-      {/* Variables table */}
-      <div className="rounded-lg border border-border bg-panel overflow-hidden">
+      <Panel className="overflow-hidden">
         {envQuery.isLoading ? (
-          <div className="p-6 space-y-3">
+          <div className="space-y-3 p-6">
             {ENV_SKELETONS.map((i) => (
               <Skeleton key={i} className="h-9 w-full" />
             ))}
           </div>
         ) : envQuery.isError ? (
-          <div className="p-6 text-sm text-status-failed">
-            Failed to load environment variables.
+          <div className="p-5">
+            <Alert
+              variant="danger"
+              className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center"
+            >
+              <p>Failed to load environment variables.</p>
+              <Button variant="secondary" size="sm" onClick={() => envQuery.refetch()}>
+                Retry
+              </Button>
+            </Alert>
           </div>
         ) : existingVars.length === 0 && drafts.length === 0 ? (
-          <div className="p-10 text-center space-y-2">
+          <div className="space-y-2 p-10 text-center">
             <p className="text-sm font-medium text-foreground">
               No variables configured for {environment}
             </p>
             <p className="text-xs text-muted">
-              Add runtime secrets or configuration keys that will be injected into your ECS Fargate container.
+              Add runtime secrets or configuration keys that will be injected into your ECS Fargate
+              container.
             </p>
           </div>
         ) : (
           <div className="divide-y divide-border">
-            {/* Existing masked rows */}
             {existingVars.map((item) => {
               const replacement = replacements[item.key];
               const isDeleting = confirmDeleteKey === item.key;
+              const isBusy = deleteMutation.isPending && deleteMutation.variables === item.key;
 
               return (
                 <div
                   key={item.key}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3"
+                  className="flex flex-col justify-between gap-3 px-4 py-3 sm:flex-row sm:items-center"
                 >
-                  <div className="min-w-0 sm:w-56 shrink-0">
-                    <p className="font-mono text-xs font-medium text-foreground truncate">
+                  <div className="min-w-0 shrink-0 sm:w-56">
+                    <p className="truncate font-mono text-xs font-medium text-foreground">
                       {item.key}
                     </p>
                     <p className="text-[11px] text-muted">
@@ -424,10 +407,10 @@ export function ProjectEnvPage() {
                     </p>
                   </div>
 
-                  <div className="flex-1 min-w-0">
+                  <div className="min-w-0 flex-1">
                     {replacement ? (
                       <div className="relative">
-                        <input
+                        <Input
                           type={replacement.showValue ? 'text' : 'password'}
                           value={replacement.value}
                           onChange={(e) =>
@@ -438,7 +421,7 @@ export function ProjectEnvPage() {
                           }
                           placeholder="Enter new value to replace..."
                           autoFocus
-                          className="w-full rounded border border-accent bg-canvas px-2.5 py-1.5 pr-8 font-mono text-xs text-foreground placeholder:text-muted focus:outline-none"
+                          className="px-2.5 py-1.5 pr-14 font-mono text-xs"
                         />
                         <button
                           type="button"
@@ -452,95 +435,88 @@ export function ProjectEnvPage() {
                             }))
                           }
                           aria-label={replacement.showValue ? 'Hide new value' : 'Show new value'}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-foreground cursor-pointer"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted hover:text-foreground"
                         >
-                          {replacement.showValue ? (
-                            <EyeOff className="h-3.5 w-3.5" />
-                          ) : (
-                            <Eye className="h-3.5 w-3.5" />
-                          )}
+                          {replacement.showValue ? 'Hide' : 'Show'}
                         </button>
                       </div>
                     ) : (
-                      <span className="inline-flex items-center rounded bg-canvas px-2.5 py-1 font-mono text-xs text-muted border border-border">
+                      <span className="inline-flex items-center rounded-control border border-border bg-canvas px-2.5 py-1 font-mono text-xs text-muted">
                         {item.value || '(empty)'}
                       </span>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex shrink-0 items-center gap-1.5">
                     {replacement ? (
-                      <button
-                        type="button"
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         onClick={() => cancelReplace(item.key)}
-                        className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 text-xs text-muted hover:text-foreground cursor-pointer"
                       >
-                        <X className="h-3.5 w-3.5" />
-                        <span>Cancel</span>
-                      </button>
+                        Cancel
+                      </Button>
                     ) : (
-                      <button
-                        type="button"
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         onClick={() => startReplace(item.key)}
-                        className="inline-flex items-center gap-1 rounded border border-border bg-panel px-2.5 py-1 text-xs font-medium text-foreground hover:border-foreground/30 cursor-pointer"
                       >
-                        <Pencil className="h-3 w-3 text-muted" />
-                        <span>Replace</span>
-                      </button>
+                        Replace
+                      </Button>
                     )}
 
                     {isDeleting ? (
                       <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
+                        <Button
+                          variant="danger"
+                          size="sm"
                           onClick={() => deleteMutation.mutate(item.key)}
-                          disabled={deleteMutation.isPending}
-                          className="inline-flex items-center gap-1 rounded bg-status-failed px-2 py-1 text-xs font-medium text-white hover:opacity-90 cursor-pointer"
+                          disabled={isBusy}
+                          aria-busy={isBusy}
                         >
-                          <Check className="h-3 w-3" />
-                          <span>Confirm</span>
-                        </button>
-                        <button
-                          type="button"
+                          Confirm
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           onClick={() => setConfirmDeleteKey(null)}
-                          className="rounded border border-border px-2 py-1 text-xs text-muted hover:text-foreground cursor-pointer"
                         >
                           Cancel
-                        </button>
+                        </Button>
                       </div>
                     ) : (
-                        <button
-                        type="button"
+                      <Button
+                        variant="secondary-danger"
+                        size="sm"
                         onClick={() => setConfirmDeleteKey(item.key)}
-                        title={`Delete ${item.key}`}
-                        className="rounded border border-border p-1.5 text-muted hover:border-status-failed/40 hover:text-status-failed cursor-pointer"
+                        aria-label={`Delete ${item.key}`}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                        Delete
+                      </Button>
                     )}
                   </div>
                 </div>
               );
             })}
 
-            {/* New unsaved draft rows */}
             {drafts.map((row) => {
               const keyTrimmed = row.key.trim();
               const keyInvalid = keyTrimmed.length > 0 && !POSIX_ENV_KEY_RE.test(keyTrimmed);
               return (
                 <div
                   key={row.id}
-                  className="flex flex-col sm:flex-row sm:items-start gap-3 px-4 py-3 bg-canvas/50"
+                  className="flex flex-col gap-3 bg-canvas/50 px-4 py-3 sm:flex-row sm:items-start"
                 >
-                  <div className="sm:w-56 shrink-0 space-y-1">
-                    <input
+                  <div className="shrink-0 space-y-1 sm:w-56">
+                    <Input
                       type="text"
                       value={row.key}
                       onChange={(e) => updateDraft(row.id, { key: e.target.value.toUpperCase() })}
                       onPaste={(e) => handleKeyPaste(row.id, e)}
                       placeholder="NEW_VAR_KEY"
                       aria-label="Variable key"
-                      className="w-full rounded border border-border bg-panel px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-foreground/40"
+                      className="px-2.5 py-1.5 font-mono text-xs"
                     />
                     {keyInvalid && (
                       <p className="text-[11px] text-status-failed">
@@ -549,43 +525,39 @@ export function ProjectEnvPage() {
                     )}
                   </div>
 
-                  <div className="flex-1 min-w-0 relative">
-                    <input
+                  <div className="relative min-w-0 flex-1">
+                    <Input
                       type={row.showValue ? 'text' : 'password'}
                       value={row.value}
                       onChange={(e) => updateDraft(row.id, { value: e.target.value })}
                       placeholder="Value"
                       aria-label="Variable value"
-                      className="w-full rounded border border-border bg-panel px-2.5 py-1.5 pr-8 font-mono text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-foreground/40"
+                      className="px-2.5 py-1.5 pr-14 font-mono text-xs"
                     />
                     <button
                       type="button"
                       onClick={() => updateDraft(row.id, { showValue: !row.showValue })}
                       aria-label={row.showValue ? 'Hide value' : 'Show value'}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-foreground cursor-pointer"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted hover:text-foreground"
                     >
-                      {row.showValue ? (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
+                      {row.showValue ? 'Hide' : 'Show'}
                     </button>
                   </div>
 
-                  <button
-                    type="button"
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="shrink-0 self-start"
                     onClick={() => removeDraft(row.id)}
-                    title="Remove draft row"
-                    className="rounded border border-border bg-panel p-1.5 text-muted hover:text-foreground cursor-pointer shrink-0"
                   >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
+                    Remove
+                  </Button>
                 </div>
               );
             })}
           </div>
         )}
-      </div>
+      </Panel>
     </form>
   );
 }

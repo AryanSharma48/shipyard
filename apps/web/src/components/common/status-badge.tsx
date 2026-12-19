@@ -19,6 +19,9 @@ const STATUS_STYLE: Record<string, { dot: string; label: string }> = {
   rollingback: { dot: 'bg-status-rolled-back', label: 'Rolling Back' },
   rolled_back: { dot: 'bg-status-rolled-back', label: 'Rolled Back' },
   rolledback: { dot: 'bg-status-rolled-back', label: 'Rolled Back' },
+  pending: { dot: 'bg-status-queued', label: 'Pending' },
+  approved: { dot: 'bg-status-healthy', label: 'Approved' },
+  rejected: { dot: 'bg-status-failed', label: 'Rejected' },
 };
 
 export function StatusBadge({ status, className }: StatusBadgeProps) {
@@ -28,7 +31,7 @@ export function StatusBadge({ status, className }: StatusBadgeProps) {
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-full border border-border bg-panel px-2.5 py-0.5 text-xs font-medium text-foreground',
+        'inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-panel px-2.5 py-0.5 text-xs font-medium text-foreground',
         className,
       )}
     >

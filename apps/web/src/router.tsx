@@ -46,7 +46,7 @@ const AdminPage = lazy(() =>
 );
 
 const ROUTE_FALLBACK = (
-  <div className="py-12 text-center text-xs text-muted font-mono">Loading view...</div>
+  <div className="py-12 text-center text-sm text-muted">Loading view...</div>
 );
 
 function withSuspense(Component: React.ComponentType) {

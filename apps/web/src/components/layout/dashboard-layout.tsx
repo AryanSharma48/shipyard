@@ -1,19 +1,115 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
-import { FolderGit2, LayoutGrid, LogOut, Plus, Shield } from 'lucide-react';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { Skeleton } from '@/components/common/skeleton';
+import { Button } from '@/components/ui/button';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { cn, safeHttpUrl } from '@/lib/utils';
-import { api } from '@/services/api';
+import { api, type Project } from '@/services/api';
+
+function NavContent({
+  pathname,
+  projects,
+  isLoading,
+  isError,
+  isAdmin,
+  onNavigate,
+}: {
+  pathname: string;
+  projects: Project[];
+  isLoading: boolean;
+  isError: boolean;
+  isAdmin: boolean;
+  onNavigate?: () => void;
+}) {
+  const navLinkClass = (active: boolean) =>
+    cn(
+      'flex items-center rounded-control border px-2.5 py-2 text-sm font-medium transition-colors duration-150',
+      active
+        ? 'border-border-strong bg-canvas text-foreground'
+        : 'border-transparent text-muted hover:bg-canvas hover:text-foreground',
+    );
+
+  return (
+    <nav className="space-y-6" aria-label="Primary">
+      <div className="space-y-1">
+        <Link
+          to="/dashboard"
+          onClick={onNavigate}
+          aria-current={pathname === '/dashboard' ? 'page' : undefined}
+          className={navLinkClass(pathname === '/dashboard')}
+        >
+          Projects
+        </Link>
+        <Link
+          to="/projects/new"
+          onClick={onNavigate}
+          aria-current={pathname === '/projects/new' ? 'page' : undefined}
+          className={navLinkClass(pathname === '/projects/new')}
+        >
+          New Project
+        </Link>
+        {isAdmin && (
+          <Link
+            to="/admin"
+            onClick={onNavigate}
+            aria-current={pathname === '/admin' ? 'page' : undefined}
+            className={navLinkClass(pathname === '/admin')}
+          >
+            Admin
+          </Link>
+        )}
+      </div>
+
+      <div>
+        <p className="mb-2 px-2.5 text-xs font-medium text-muted">Workspaces</p>
+        <div className="space-y-1">
+          {isLoading ? (
+            <div className="space-y-2 px-2.5">
+              <Skeleton className="h-4 w-28" />
+              <Skeleton className="h-4 w-24" />
+            </div>
+          ) : isError ? (
+            <p className="px-2.5 text-xs text-muted">Could not load projects</p>
+          ) : projects.length > 0 ? (
+            projects.map((project) => {
+              const active = pathname.startsWith(`/projects/${project.id}`);
+              return (
+                <Link
+                  key={project.id}
+                  to="/projects/$projectId"
+                  params={{ projectId: project.id }}
+                  onClick={onNavigate}
+                  aria-current={active ? 'page' : undefined}
+                  className={cn(
+                    'flex items-center rounded-control border px-2.5 py-1.5 text-sm transition-colors duration-150',
+                    active
+                      ? 'border-border-strong bg-canvas font-medium text-foreground'
+                      : 'border-transparent text-muted hover:bg-canvas hover:text-foreground',
+                  )}
+                >
+                  <span className="truncate">{project.name}</span>
+                </Link>
+              );
+            })
+          ) : (
+            <p className="px-2.5 text-xs text-muted">No projects yet</p>
+          )}
+        </div>
+      </div>
+    </nav>
+  );
+}
 
 export function DashboardLayout() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { user, setUser, clearCredentials } = useAuthStore();
+  const [navOpen, setNavOpen] = useState(false);
+  const dialogRef = useRef<HTMLDialogElement>(null);
 
   // Keep user metadata (including is_admin) in sync for existing sessions.
   const meQuery = useQuery({
@@ -33,6 +129,22 @@ export function DashboardLayout() {
     queryFn: api.listProjects,
   });
 
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (navOpen) {
+      if (typeof dialog.showModal === 'function') {
+        if (!dialog.open) dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+    } else if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.removeAttribute('open');
+    }
+  }, [navOpen]);
+
   const handleLogout = async () => {
     try {
       await api.logout();
@@ -45,12 +157,33 @@ export function DashboardLayout() {
     }
   };
 
+  const projects = projectsQuery.data ?? [];
+  const navProps = {
+    pathname,
+    projects,
+    isLoading: projectsQuery.isLoading,
+    isError: projectsQuery.isError,
+    isAdmin: Boolean(user?.is_admin),
+  };
+
   return (
-    <div className="min-h-screen bg-canvas text-foreground flex flex-col">
-      {/* TopBar */}
-      <header className="h-14 border-b border-border bg-panel px-4 lg:px-6 flex items-center justify-between sticky top-0 z-20">
-        <div className="flex items-center gap-3">
-          <Link to="/dashboard" className="flex items-center gap-2.5 font-semibold tracking-tight">
+    <div className="flex min-h-screen flex-col bg-canvas text-foreground">
+      <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-border bg-panel px-4 lg:px-6">
+        <div className="flex items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            className="md:hidden"
+            aria-expanded={navOpen}
+            aria-controls="mobile-nav-dialog"
+            onClick={() => setNavOpen(true)}
+          >
+            Menu
+          </Button>
+          <Link
+            to="/dashboard"
+            className="flex items-center gap-2.5 font-semibold tracking-tight"
+          >
             <ShipyardLogo className="h-7 w-7" />
             <span className="text-[15px]">Shipyard</span>
           </Link>
@@ -66,110 +199,49 @@ export function DashboardLayout() {
                   className="h-6 w-6 rounded-full border border-border"
                 />
               ) : (
-                <div className="h-6 w-6 rounded-full bg-foreground text-panel text-xs font-medium flex items-center justify-center uppercase">
+                <div className="flex h-6 w-6 items-center justify-center rounded-full bg-foreground text-xs font-medium uppercase text-panel">
                   {user.username.slice(0, 1)}
                 </div>
               )}
-              <span className="hidden sm:inline font-medium text-foreground">@{user.username}</span>
+              <span className="hidden font-medium text-foreground sm:inline">
+                @{user.username}
+              </span>
             </div>
           )}
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:text-foreground hover:border-foreground/30 transition-opacity cursor-pointer"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            <span>Sign out</span>
-          </button>
+          <Button variant="secondary" size="sm" onClick={handleLogout}>
+            Sign out
+          </Button>
         </div>
       </header>
 
-      {/* Body */}
-      <div className="flex-1 flex">
-        {/* Sidebar */}
-        <aside className="hidden md:flex w-60 shrink-0 border-r border-border bg-panel flex-col justify-between p-4">
-          <nav className="space-y-6">
-            <div className="space-y-1">
-              <Link
-                to="/dashboard"
-                className={cn(
-                  'flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium',
-                  pathname === '/dashboard'
-                    ? 'bg-canvas text-foreground border border-border'
-                    : 'text-muted hover:text-foreground',
-                )}
-              >
-                <LayoutGrid className="h-4 w-4" />
-                <span>Projects</span>
-              </Link>
-              <Link
-                to="/projects/new"
-                className={cn(
-                  'flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium',
-                  pathname === '/projects/new'
-                    ? 'bg-canvas text-foreground border border-border'
-                    : 'text-muted hover:text-foreground',
-                )}
-              >
-                <Plus className="h-4 w-4" />
-                <span>New Project</span>
-              </Link>
-              {user?.is_admin && (
-                <Link
-                  to="/admin"
-                  className={cn(
-                    'flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium',
-                    pathname === '/admin'
-                      ? 'bg-canvas text-foreground border border-border'
-                      : 'text-muted hover:text-foreground',
-                  )}
-                >
-                  <Shield className="h-4 w-4" />
-                  <span>Admin</span>
-                </Link>
-              )}
-            </div>
+      <dialog
+        ref={dialogRef}
+        id="mobile-nav-dialog"
+        aria-label="Navigation"
+        className="nav-drawer fixed inset-y-0 left-0 m-0 h-full max-h-none w-72 max-w-[85vw] rounded-none border-0 border-r border-border bg-panel p-4 text-foreground shadow-card"
+        onClose={() => setNavOpen(false)}
+        onClick={(e) => {
+          if (e.target === dialogRef.current) setNavOpen(false);
+        }}
+      >
+        <div className="mb-4 flex items-center justify-between">
+          <span className="text-sm font-semibold text-foreground">Navigation</span>
+          <Button variant="ghost" size="sm" onClick={() => setNavOpen(false)}>
+            Close
+          </Button>
+        </div>
+        <NavContent {...navProps} onNavigate={() => setNavOpen(false)} />
+        <p className="mt-6 px-2.5 text-xs text-muted">Shipyard Cloud</p>
+      </dialog>
 
-            <div>
-              <p className="px-2.5 mb-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
-                Workspaces
-              </p>
-              <div className="space-y-1">
-                {projectsQuery.isLoading ? (
-                  <div className="space-y-2 px-2.5">
-                    <Skeleton className="h-4 w-28" />
-                    <Skeleton className="h-4 w-24" />
-                  </div>
-                ) : projectsQuery.data && projectsQuery.data.length > 0 ? (
-                  projectsQuery.data.map((project) => (
-                    <Link
-                      key={project.id}
-                      to="/projects/$projectId"
-                      params={{ projectId: project.id }}
-                      className={cn(
-                        'flex items-center gap-2 rounded-md px-2.5 py-1.5 text-sm',
-                        pathname.startsWith(`/projects/${project.id}`)
-                          ? 'bg-canvas text-foreground font-medium border border-border'
-                          : 'text-muted hover:text-foreground',
-                      )}
-                    >
-                      <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{project.name}</span>
-                    </Link>
-                  ))
-                ) : (
-                  <p className="px-2.5 text-xs text-muted">No projects yet</p>
-                )}
-              </div>
-            </div>
-          </nav>
-
-          <p className="px-2.5 text-[11px] text-muted">Shipyard Cloud</p>
+      <div className="flex flex-1">
+        <aside className="hidden w-60 shrink-0 flex-col justify-between border-r border-border bg-panel p-4 md:flex">
+          <NavContent {...navProps} />
+          <p className="px-2.5 text-xs text-muted">Shipyard Cloud</p>
         </aside>
 
-        {/* Main Content */}
-        <main className="flex-1 min-w-0 p-6 lg:p-8">
-          <div className="max-w-5xl mx-auto">
+        <main className="min-w-0 flex-1 p-4 sm:p-6 lg:p-8">
+          <div className="mx-auto max-w-5xl">
             <Outlet />
           </div>
         </main>

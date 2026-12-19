@@ -1,8 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from '@tanstack/react-router';
-import { Check, ExternalLink, Folder, Search, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { Skeleton } from '@/components/common/skeleton';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Panel } from '@/components/ui/panel';
 import { openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn } from '@/lib/utils';
@@ -82,7 +86,31 @@ export function ProjectSettingsPage() {
     },
   });
 
-  if (!project) return null;
+  if (projectQuery.isLoading) {
+    return (
+      <div className="max-w-2xl space-y-4">
+        <Panel className="space-y-4 p-6">
+          <Skeleton className="h-5 w-40" />
+          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-10 w-full" />
+        </Panel>
+      </div>
+    );
+  }
+
+  if (projectQuery.isError || !project) {
+    return (
+      <Alert
+        variant="danger"
+        className="flex max-w-2xl flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center"
+      >
+        <p>Project settings could not be loaded.</p>
+        <Button variant="secondary" size="sm" onClick={() => projectQuery.refetch()}>
+          Retry
+        </Button>
+      </Alert>
+    );
+  }
 
   const trimmedName = name.trim();
   const previewUrl = api.appUrl(trimmedName || project.name);
@@ -100,176 +128,192 @@ export function ProjectSettingsPage() {
     });
   };
 
+  const appConnected = project.github_installation_id != null;
+
   return (
     <div className="max-w-2xl space-y-6">
-      <form
-        onSubmit={handleSubmit}
-        className="rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-5"
-      >
-        <div>
-          <h2 className="text-base font-semibold text-foreground">Project Configuration</h2>
-          <p className="mt-1 text-xs text-muted">
-            Rename your project (updates your live URL) or change the branch and monorepo root directory.
-          </p>
-        </div>
+      <form onSubmit={handleSubmit}>
+        <Panel className="space-y-5 p-6">
+          <div>
+            <h2 className="text-base font-semibold text-foreground">Project Configuration</h2>
+            <p className="mt-1 text-xs text-muted">
+              Rename your project (updates your live URL) or change the branch and monorepo root
+              directory.
+            </p>
+          </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div className="space-y-1.5">
-            <label htmlFor="settings-name" className="block text-sm font-medium text-foreground">
-              Project Name
-            </label>
-            <input
-              id="settings-name"
-              type="text"
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value);
-                if (nameError) setNameError(null);
-              }}
-              className={cn(
-                'w-full rounded-md border bg-canvas px-3 py-2 text-sm text-foreground focus:outline-none',
-                nameError
-                  ? 'border-status-failed focus:border-status-failed'
-                  : 'border-border focus:border-foreground',
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label htmlFor="settings-name" className="block text-sm font-medium text-foreground">
+                Project Name
+              </label>
+              <Input
+                id="settings-name"
+                type="text"
+                value={name}
+                aria-invalid={nameError ? true : undefined}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  if (nameError) setNameError(null);
+                }}
+                className={nameError ? 'border-status-failed focus-visible:ring-status-failed' : ''}
+              />
+              {nameError ? (
+                <p className="text-xs text-status-failed" role="alert">
+                  {nameError}
+                </p>
+              ) : (
+                <p className="truncate font-mono text-[11px] text-muted" title={previewUrl}>
+                  Live URL: {previewUrl}
+                </p>
               )}
-            />
-            {nameError ? (
-              <p className="text-xs text-status-failed">{nameError}</p>
-            ) : (
-              <p className="text-[11px] font-mono text-muted truncate" title={previewUrl}>
-                Live URL: {previewUrl}
-              </p>
-            )}
+            </div>
+            <div className="space-y-1.5">
+              <label
+                htmlFor="settings-repo"
+                className="block text-sm font-medium text-muted"
+              >
+                Repository (read-only)
+              </label>
+              <Input
+                id="settings-repo"
+                type="text"
+                disabled
+                value={project.repo_url}
+                className="font-mono"
+              />
+            </div>
           </div>
-          <div className="space-y-1.5">
-            <label className="block text-sm font-medium text-muted">Repository (read-only)</label>
-            <input
-              type="text"
-              disabled
-              value={project.repo_url}
-              className="w-full rounded-md border border-border bg-canvas/70 px-3 py-2 text-sm font-mono text-muted"
-            />
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="settings-branch"
+                className="block text-sm font-medium text-foreground"
+              >
+                Default Branch
+              </label>
+              <Input
+                id="settings-branch"
+                type="text"
+                value={defaultBranch}
+                onChange={(e) => setDefaultBranch(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="settings-root-dir"
+                className="block text-sm font-medium text-foreground"
+              >
+                Root Directory
+              </label>
+              <div className="flex gap-2">
+                <Input
+                  id="settings-root-dir"
+                  type="text"
+                  placeholder="(repository root)"
+                  value={rootDir}
+                  onChange={(e) => setRootDir(e.target.value)}
+                  className="flex-1 font-mono"
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={inspectMutation.isPending}
+                  aria-busy={inspectMutation.isPending}
+                  onClick={() =>
+                    inspectMutation.mutate({
+                      repo_url: project.repo_url,
+                      branch: defaultBranch.trim() || undefined,
+                    })
+                  }
+                >
+                  {inspectMutation.isPending ? 'Inspecting…' : 'Inspect'}
+                </Button>
+              </div>
+            </div>
           </div>
-        </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div className="space-y-1.5">
-          <label htmlFor="settings-branch" className="block text-sm font-medium text-foreground">
-            Default Branch
-          </label>
-          <input
-            id="settings-branch"
-            type="text"
-            value={defaultBranch}
-            onChange={(e) => setDefaultBranch(e.target.value)}
-            className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm font-mono text-foreground focus:outline-none focus:border-foreground"
-          />
-        </div>
+          {inspection && (
+            <div className="space-y-1.5 rounded-control border border-border bg-canvas p-3">
+              <button
+                type="button"
+                aria-pressed={rootDir === ''}
+                onClick={() => setRootDir('')}
+                className={cn(
+                  'flex w-full items-center justify-between rounded-control border px-2.5 py-1.5 text-xs',
+                  rootDir === ''
+                    ? 'border-border-strong bg-panel'
+                    : 'border-border bg-panel/60 text-muted',
+                )}
+              >
+                <span className="font-mono">/ (root)</span>
+                {rootDir === '' && <span className="font-medium text-accent">Selected</span>}
+              </button>
+              {inspection.directories.map((dir) => (
+                <button
+                  key={dir.path}
+                  type="button"
+                  aria-pressed={rootDir === dir.path}
+                  onClick={() => setRootDir(dir.path)}
+                  className={cn(
+                    'flex w-full items-center justify-between rounded-control border px-2.5 py-1.5 text-xs',
+                    rootDir === dir.path
+                      ? 'border-border-strong bg-panel'
+                      : 'border-border bg-panel/60 text-muted',
+                  )}
+                >
+                  <span className="font-mono">/{dir.path}</span>
+                  <span className="flex items-center gap-2">
+                    <span className="text-muted">
+                      {dir.manifests.length > 0
+                        ? dir.manifests.join(', ')
+                        : (dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest'))}
+                    </span>
+                    {rootDir === dir.path && (
+                      <span className="font-medium text-accent">Selected</span>
+                    )}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
 
-        <div className="space-y-1.5">
-          <label htmlFor="settings-root-dir" className="block text-sm font-medium text-foreground">
-            Root Directory
-          </label>
-          <div className="flex gap-2">
-            <input
-              id="settings-root-dir"
-              type="text"
-              placeholder="(repository root)"
-              value={rootDir}
-              onChange={(e) => setRootDir(e.target.value)}
-              className="flex-1 rounded-md border border-border bg-canvas px-3 py-2 text-sm font-mono text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
-            />
-            <button
-              type="button"
-              disabled={inspectMutation.isPending}
-              onClick={() =>
-                inspectMutation.mutate({
-                  repo_url: project.repo_url,
-                  branch: defaultBranch.trim() || undefined,
-                })
-              }
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-panel px-3 py-2 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
+          <div className="flex justify-end border-t border-border pt-4">
+            <Button
+              type="submit"
+              variant="primary"
+              size="md"
+              disabled={updateMutation.isPending}
+              aria-busy={updateMutation.isPending}
             >
-              <Search className="h-3.5 w-3.5" />
-              <span>{inspectMutation.isPending ? '...' : 'Inspect'}</span>
-            </button>
+              {updateMutation.isPending ? 'Saving...' : 'Save Changes'}
+            </Button>
           </div>
-        </div>
-      </div>
+        </Panel>
+      </form>
 
-      {inspection && (
-        <div className="rounded-md border border-border bg-canvas p-3 space-y-1.5">
-          <button
-            type="button"
-            onClick={() => setRootDir('')}
-            className={cn(
-              'w-full flex items-center justify-between rounded border px-2.5 py-1.5 text-xs cursor-pointer',
-              rootDir === '' ? 'border-foreground bg-panel' : 'border-border bg-panel/60 text-muted',
-            )}
-          >
-            <span className="inline-flex items-center gap-1.5 font-mono">
-              <Folder className="h-3.5 w-3.5" />/ (root)
-            </span>
-            {rootDir === '' && <Check className="h-3.5 w-3.5 text-accent" />}
-          </button>
-          {inspection.directories.map((dir) => (
-            <button
-              key={dir.path}
-              type="button"
-              onClick={() => setRootDir(dir.path)}
-              className={cn(
-                'w-full flex items-center justify-between rounded border px-2.5 py-1.5 text-xs cursor-pointer',
-                rootDir === dir.path
-                  ? 'border-foreground bg-panel'
-                  : 'border-border bg-panel/60 text-muted',
-              )}
-            >
-              <span className="inline-flex items-center gap-1.5 font-mono">
-                <Folder className="h-3.5 w-3.5" />/{dir.path}
-              </span>
-              <span className="inline-flex items-center gap-2">
-                <span className="text-muted">
-                  {dir.manifests.length > 0
-                    ? dir.manifests.join(', ')
-                    : dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest')}
-                </span>
-                {rootDir === dir.path && <Check className="h-3.5 w-3.5 text-accent" />}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      <div className="pt-4 border-t border-border flex justify-end">
-        <button
-          type="submit"
-          disabled={updateMutation.isPending}
-          className="rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-        >
-          {updateMutation.isPending ? 'Saving...' : 'Save Changes'}
-        </button>
-      </div>
-    </form>
-
-      <div className="rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <Panel className="flex flex-col justify-between gap-4 p-6 sm:flex-row sm:items-center">
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-sm font-semibold text-foreground">Auto-Deploy on Push</h3>
-            <span
-              className={cn(
-                'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
-                project.github_installation_id != null
-                  ? 'bg-status-healthy/15 text-status-healthy'
-                  : 'bg-canvas text-muted border border-border',
-              )}
-            >
-              {project.github_installation_id != null ? 'GitHub App Connected' : 'Not Connected'}
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-panel px-2.5 py-0.5 text-xs font-medium text-foreground">
+              <span
+                className={cn(
+                  'h-1.5 w-1.5 shrink-0 rounded-full',
+                  appConnected ? 'bg-status-healthy' : 'bg-status-queued',
+                )}
+              />
+              {appConnected ? 'GitHub App Connected' : 'Not Connected'}
             </span>
           </div>
           <p className="mt-1 text-xs text-muted">
-            {project.github_installation_id != null ? (
+            {appConnected ? (
               <>
-                Pushes to <span className="font-mono text-foreground">{project.default_branch}</span>{' '}
+                Pushes to{' '}
+                <span className="font-mono text-foreground">{project.default_branch}</span>{' '}
                 automatically trigger a build and deployment.
               </>
             ) : (
@@ -282,11 +326,13 @@ export function ProjectSettingsPage() {
           </p>
         </div>
         {GITHUB_APP_INSTALL_URL && (
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
+            className="shrink-0"
             onClick={() =>
               openGitHubAppPopup(
-                project.github_installation_id != null
+                appConnected
                   ? `https://github.com/settings/installations/${project.github_installation_id}`
                   : GITHUB_APP_INSTALL_URL,
                 () => {
@@ -295,58 +341,43 @@ export function ProjectSettingsPage() {
                 },
               )
             }
-            className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
           >
-            <span>
-              {project.github_installation_id != null
-                ? 'Manage GitHub App'
-                : 'Install GitHub App'}
-            </span>
-            <ExternalLink className="h-3.5 w-3.5" />
-          </button>
+            {appConnected ? 'Manage GitHub App' : 'Install GitHub App'}
+          </Button>
         )}
-      </div>
+      </Panel>
 
-      <div className="rounded-lg border border-status-failed/30 bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <Panel className="flex flex-col justify-between gap-4 border-danger-border p-6 sm:flex-row sm:items-center">
         <div>
           <h3 className="text-sm font-semibold text-foreground">Danger Zone</h3>
           <p className="mt-1 text-xs text-muted">
-            Permanently delete <span className="font-mono text-foreground">{project.name}</span> and its
-            build, deployment, and environment history.
+            Permanently delete <span className="font-mono text-foreground">{project.name}</span>{' '}
+            and its build, deployment, and environment history.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex shrink-0 items-center gap-2">
           {confirmDelete ? (
             <>
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(false)}
-                className="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-foreground cursor-pointer"
-              >
+              <Button variant="secondary" size="sm" onClick={() => setConfirmDelete(false)}>
                 Cancel
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
                 disabled={deleteMutation.isPending}
+                aria-busy={deleteMutation.isPending}
                 onClick={() => deleteMutation.mutate()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-status-failed px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>{deleteMutation.isPending ? 'Deleting...' : 'Confirm Delete'}</span>
-              </button>
+                {deleteMutation.isPending ? 'Deleting...' : 'Confirm Delete'}
+              </Button>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmDelete(true)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-status-failed/40 bg-panel px-3 py-1.5 text-xs font-medium text-status-failed hover:bg-status-failed/5 cursor-pointer"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Delete Project</span>
-            </button>
+            <Button variant="secondary-danger" size="sm" onClick={() => setConfirmDelete(true)}>
+              Delete Project
+            </Button>
           )}
         </div>
-      </div>
+      </Panel>
     </div>
   );
 }

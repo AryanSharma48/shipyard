@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useParams } from '@tanstack/react-router';
-import { Cloud, Info, RefreshCw } from 'lucide-react';
 import { LogViewer, type LogLineItem } from '@/components/logs/log-viewer';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/input';
+import { Panel } from '@/components/ui/panel';
 import { queryKeys } from '@/lib/queryKeys';
-import { cn } from '@/lib/utils';
 import { api } from '@/services/api';
 
 function formatLogTimestamp(ms: number): string {
@@ -37,13 +39,9 @@ export function ProjectLogsPage() {
 
   return (
     <div className="space-y-4">
-      {/* Info bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-panel px-4 py-3 text-xs">
+      <Panel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
         <div className="flex flex-wrap items-center gap-3 text-muted">
-          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-            <Cloud className="h-3.5 w-3.5 text-muted" />
-            CloudWatch Runtime Logs
-          </span>
+          <span className="font-medium text-foreground">CloudWatch Runtime Logs</span>
           {data?.log_group && (
             <span className="font-mono">
               {data.log_group} / {data.stream_prefix}
@@ -52,57 +50,57 @@ export function ProjectLogsPage() {
         </div>
 
         <div className="flex items-center gap-2">
-          <select
+          <Select
             value={environment}
             onChange={(e) => setEnvironment(e.target.value)}
             aria-label="Log environment"
-            className="rounded border border-border bg-canvas px-2.5 py-1 text-xs font-medium text-foreground focus:outline-none focus:border-foreground/40"
           >
             <option value="production">production</option>
             <option value="staging">staging</option>
-          </select>
+          </Select>
 
-          <button
-            type="button"
+          <Button
+            variant={autoTail ? 'primary' : 'secondary'}
+            size="sm"
+            aria-pressed={autoTail}
+            data-state={autoTail ? 'on' : 'off'}
             onClick={() => setAutoTail((prev) => !prev)}
-            className={cn(
-              'rounded border px-2.5 py-1 text-xs font-medium cursor-pointer',
-              autoTail
-                ? 'border-accent bg-accent text-white'
-                : 'border-border bg-panel text-foreground hover:border-foreground/30',
-            )}
           >
             {autoTail ? 'Auto-tail: On (5s)' : 'Auto-tail: Off'}
-          </button>
+          </Button>
 
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => logsQuery.refetch()}
             disabled={logsQuery.isFetching}
-            className="inline-flex items-center gap-1.5 rounded border border-border bg-panel px-2.5 py-1 text-xs font-medium text-foreground hover:border-foreground/30 disabled:opacity-50 cursor-pointer"
+            aria-busy={logsQuery.isFetching}
           >
-            <RefreshCw className={cn('h-3.5 w-3.5', logsQuery.isFetching && 'animate-spin')} />
-            <span>Refresh</span>
-          </button>
+            Refresh
+          </Button>
         </div>
-      </div>
+      </Panel>
 
-      {/* Unconfigured AWS banner */}
       {data && !data.configured && (
-        <div className="flex items-start gap-2.5 rounded-lg border border-border bg-panel px-4 py-3 text-xs text-muted">
-          <Info className="h-4 w-4 shrink-0 mt-0.5 text-foreground" />
-          <p className="leading-relaxed">
-            AWS CloudWatch credentials (<span className="font-mono text-foreground">AWS_ACCESS_KEY_ID</span> /{' '}
-            <span className="font-mono text-foreground">AWS_SECRET_ACCESS_KEY</span>) are not configured on
-            this control plane instance. Runtime container logs are streamed from CloudWatch in AWS mode.
-          </p>
-        </div>
+        <Alert variant="info">
+          AWS CloudWatch credentials (
+          <span className="font-mono text-foreground">AWS_ACCESS_KEY_ID</span> /{' '}
+          <span className="font-mono text-foreground">AWS_SECRET_ACCESS_KEY</span>) are not
+          configured on this control plane instance. Runtime container logs are streamed from
+          CloudWatch in AWS mode.
+        </Alert>
       )}
 
       {logsQuery.isError ? (
-        <div className="rounded-lg border border-border bg-panel p-6 text-sm text-status-failed">
-          Failed to fetch runtime logs from CloudWatch.
-        </div>
+        <Alert
+          variant="danger"
+          className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center"
+        >
+          <p>Failed to fetch runtime logs from CloudWatch.</p>
+          <Button variant="secondary" size="sm" onClick={() => logsQuery.refetch()}>
+            Retry
+          </Button>
+        </Alert>
       ) : (
         <LogViewer
           title="Container Output"

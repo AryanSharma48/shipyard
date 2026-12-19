@@ -12,6 +12,7 @@ AGENTS.md
 *.tfvars
 .terraform.lock.hcl
 .commandcode*
+/design/
 
 # Frontend (apps/web)
 frontend.md

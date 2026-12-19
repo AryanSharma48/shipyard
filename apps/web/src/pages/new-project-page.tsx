@@ -1,33 +1,20 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type FormEvent,
+} from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import {
-  AlertCircle,
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  Copy,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  FileText,
-  Folder,
-  GitBranch,
-  GitCommit,
-  KeyRound,
-  Loader2,
-  Lock,
-  Plus,
-  RefreshCw,
-  Rocket,
-  Search,
-  Sparkles,
-  Upload,
-  X,
-} from 'lucide-react';
 import { toast } from 'sonner';
 import { StatusBadge } from '@/components/common/status-badge';
+import { Alert } from '@/components/ui/alert';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { PageHeader } from '@/components/ui/page-header';
+import { Panel } from '@/components/ui/panel';
 import { parseDotEnv, POSIX_ENV_KEY_RE, type ParsedEnvEntry } from '@/lib/env-parser';
 import { notifyAndCloseIfGitHubPopup, openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
@@ -110,32 +97,25 @@ function StepTab({
   subtitle: string;
   state: StepState;
 }) {
+  const stateLabel =
+    state === 'active' ? 'In progress' : state === 'done' ? 'Done' : state === 'failed' ? 'Failed' : 'Pending';
+
   return (
     <div
       data-step-state={state}
       className={cn(
-        'flex items-center gap-3 rounded-lg border px-3.5 py-3 transition-colors',
-        state === 'active' && 'border-foreground bg-panel shadow-[0_1px_2px_rgba(0,0,0,0.05)]',
-        state === 'done' && 'border-status-healthy/40 bg-status-healthy/5',
-        state === 'failed' && 'border-red-300 bg-red-50/70',
+        'rounded-card border px-3.5 py-3 transition-colors duration-150',
+        state === 'active' && 'border-border-strong bg-panel shadow-card',
+        state === 'done' && 'border-success-border bg-success-surface',
+        state === 'failed' && 'border-danger-border bg-danger-surface',
         state === 'pending' && 'border-border bg-canvas/60 opacity-70',
       )}
     >
-      <div className="shrink-0">
-        {state === 'active' ? (
-          <Loader2 className="h-4 w-4 animate-spin text-accent" />
-        ) : state === 'done' ? (
-          <CheckCircle2 className="h-4 w-4 text-status-healthy" />
-        ) : state === 'failed' ? (
-          <AlertCircle className="h-4 w-4 text-status-failed" />
-        ) : (
-          <span className="block h-3.5 w-3.5 rounded-full border-2 border-border" />
-        )}
-      </div>
-      <div className="min-w-0">
+      <div className="flex items-center justify-between gap-2">
         <p className="text-xs font-semibold text-foreground">{label}</p>
-        <p className="text-[11px] text-muted truncate">{subtitle}</p>
+        <span className="text-[11px] font-medium text-muted">{stateLabel}</span>
       </div>
+      <p className="mt-0.5 truncate text-[11px] text-muted">{subtitle}</p>
     </div>
   );
 }
@@ -209,7 +189,10 @@ function FirstDeploymentProgress({ session }: { session: DeploySession }) {
   const elapsed = isBuildActive
     ? formatElapsed(build?.started_at ?? build?.created_at, now)
     : isDeployActive
-      ? formatElapsed(linkedDeployment?.started_at ?? linkedDeployment?.created_at ?? build?.finished_at, now)
+      ? formatElapsed(
+          linkedDeployment?.started_at ?? linkedDeployment?.created_at ?? build?.finished_at,
+          now,
+        )
       : null;
 
   return (
@@ -217,54 +200,41 @@ function FirstDeploymentProgress({ session }: { session: DeploySession }) {
       <div>
         <Link
           to="/dashboard"
-          className="inline-flex items-center gap-1.5 text-xs text-muted hover:text-foreground mb-3"
+          className="mb-3 inline-flex items-center text-xs text-muted hover:text-foreground"
         >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Back to projects</span>
+          Back to projects
         </Link>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 className="font-sans font-bold text-2xl sm:text-3xl tracking-[-0.03em] text-foreground">
+            <h1 className="font-serif text-3xl font-medium tracking-[-0.02em] text-foreground sm:text-4xl">
               {project.name}
             </h1>
-            <p className="mt-1 text-xs font-mono text-muted">{project.repo_url}</p>
+            <p className="mt-1 font-mono text-xs text-muted">{project.repo_url}</p>
           </div>
           {build && (
-            <div className="flex items-center gap-2 text-xs font-mono text-muted">
-              <span className="inline-flex items-center gap-1">
-                <GitBranch className="h-3.5 w-3.5" />
-                {build.branch}
-              </span>
-              {build.commit_sha && (
-                <span className="inline-flex items-center gap-1">
-                  <GitCommit className="h-3.5 w-3.5" />
-                  {shortSha(build.commit_sha)}
-                </span>
-              )}
+            <div className="flex items-center gap-3 font-mono text-xs text-muted">
+              <span>{build.branch}</span>
+              {build.commit_sha && <span>{shortSha(build.commit_sha)}</span>}
             </div>
           )}
         </div>
       </div>
 
       {envError && (
-        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900">
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
-          <p className="leading-relaxed">
-            Environment variables could not be saved ({envError}). You can add them anytime from{' '}
-            <Link
-              to="/projects/$projectId/env"
-              params={{ projectId: project.id }}
-              className="font-medium underline"
-            >
-              Project Environment Variables
-            </Link>
-            .
-          </p>
-        </div>
+        <Alert variant="warning">
+          Environment variables could not be saved ({envError}). You can add them anytime from{' '}
+          <Link
+            to="/projects/$projectId/env"
+            params={{ projectId: project.id }}
+            className="font-medium underline"
+          >
+            Project Environment Variables
+          </Link>
+          .
+        </Alert>
       )}
 
-      {/* 3-stage deployment tabs */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3" role="status" aria-live="polite">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3" role="status" aria-live="polite">
         <StepTab
           label="Building"
           subtitle={
@@ -300,169 +270,149 @@ function FirstDeploymentProgress({ session }: { session: DeploySession }) {
         />
       </div>
 
-      {/* Stage detail card */}
       {isLive ? (
-        <div className="rounded-lg border border-status-healthy/40 bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-5">
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-status-healthy/15 text-status-healthy">
-              <Sparkles className="h-5 w-5" />
-            </div>
-            <div className="min-w-0 space-y-1">
-              <h2 className="text-lg font-bold tracking-[-0.02em] text-foreground">
-                Your app is live!
-              </h2>
-              <p className="text-sm text-muted">
-                {project.name} has been built, deployed, and passed health checks. You can manage
-                deployments, logs, and environment variables from the project dashboard.
-              </p>
-            </div>
+        <Panel className="space-y-5 border-success-border p-6">
+          <div className="space-y-1">
+            <h2 className="font-serif text-2xl font-medium tracking-[-0.02em] text-foreground">
+              Your app is live!
+            </h2>
+            <p className="text-sm text-muted">
+              {project.name} has been built, deployed, and passed health checks. You can manage
+              deployments, logs, and environment variables from the project dashboard.
+            </p>
           </div>
 
-          <div className="rounded-md border border-border bg-canvas px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-col justify-between gap-3 rounded-control border border-border bg-canvas px-4 py-3 sm:flex-row sm:items-center">
             <a
               href={liveUrl}
               target="_blank"
               rel="noreferrer"
-              className="font-mono text-sm text-accent hover:underline truncate"
+              className="truncate font-mono text-sm text-accent underline-offset-2 hover:underline"
             >
               {liveUrl}
             </a>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={() => {
                   navigator.clipboard.writeText(liveUrl);
                   toast.success('Live URL copied.');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
               >
-                <Copy className="h-3.5 w-3.5 text-muted" />
-                <span>Copy URL</span>
-              </button>
+                Copy URL
+              </Button>
               <a
                 href={liveUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+                className={buttonVariants({ variant: 'secondary', size: 'sm' })}
               >
-                <span>Open App</span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                Open App
               </a>
             </div>
           </div>
 
-          <div className="pt-2 border-t border-border flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
             <Link
               to="/projects/$projectId/builds"
               params={{ projectId: project.id }}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-foreground"
+              className={buttonVariants({ variant: 'secondary', size: 'sm' })}
             >
-              <FileText className="h-3.5 w-3.5" />
-              <span>See Logs</span>
+              See Logs
             </Link>
             <Link
               to="/projects/$projectId"
               params={{ projectId: project.id }}
-              className="inline-flex items-center gap-1.5 rounded-md bg-foreground px-4 py-2 text-xs font-medium text-canvas hover:opacity-90"
+              className={buttonVariants({ variant: 'primary', size: 'sm' })}
             >
-              <span>Continue to Dashboard</span>
-              <ArrowRight className="h-3.5 w-3.5" />
+              Continue to Dashboard
             </Link>
           </div>
-        </div>
+        </Panel>
       ) : isBuildFailed || isDeployFailed ? (
-        <div className="rounded-lg border border-red-200 bg-panel p-6 space-y-4">
-          <div className="flex items-start gap-3">
-            <AlertCircle className="h-5 w-5 shrink-0 mt-0.5 text-status-failed" />
-            <div className="space-y-1 min-w-0">
-              <div className="flex items-center gap-2">
+        <Panel className="space-y-4 border-danger-border p-6">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-foreground">
+                {isBuildFailed ? 'Build failed' : 'Deployment failed'}
+              </h2>
+              {build && isBuildFailed && <StatusBadge status={build.status} />}
+              {linkedDeployment && isDeployFailed && (
+                <StatusBadge status={linkedDeployment.status} />
+              )}
+            </div>
+            <p className="text-xs leading-relaxed text-muted">
+              {buildError ||
+                (isBuildFailed ? build?.failure_reason : linkedDeployment?.failure_reason) ||
+                'Check the build logs in the project dashboard for details.'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-border pt-4">
+            <Link
+              to="/projects/$projectId/builds"
+              params={{ projectId: project.id }}
+              className={buttonVariants({ variant: 'secondary', size: 'sm' })}
+            >
+              See Logs
+            </Link>
+            <Link
+              to="/projects/$projectId"
+              params={{ projectId: project.id }}
+              className={buttonVariants({ variant: 'primary', size: 'sm' })}
+            >
+              Go to Dashboard
+            </Link>
+          </div>
+        </Panel>
+      ) : (
+        <Panel className="space-y-5 p-6">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-semibold text-foreground">
-                  {isBuildFailed ? 'Build failed' : 'Deployment failed'}
+                  {isBuildActive
+                    ? buildStatus === 'building'
+                      ? 'Building your application...'
+                      : 'Build queued...'
+                    : deployStatus === 'verifying'
+                      ? 'Verifying deployment health...'
+                      : 'Deploying your application...'}
                 </h2>
-                {build && isBuildFailed && <StatusBadge status={build.status} />}
-                {linkedDeployment && isDeployFailed && (
+                {isBuildActive && build && <StatusBadge status={build.status} />}
+                {isDeployActive && linkedDeployment && (
                   <StatusBadge status={linkedDeployment.status} />
                 )}
               </div>
-              <p className="text-xs text-muted leading-relaxed">
-                {buildError ||
-                  (isBuildFailed ? build?.failure_reason : linkedDeployment?.failure_reason) ||
-                  'Check the build logs in the project dashboard for details.'}
+              <p className="text-xs leading-relaxed text-muted">
+                {isBuildActive
+                  ? 'Building your container image. Your live URL will appear here once the deployment is healthy.'
+                  : 'Image built — starting your container and running health checks.'}
               </p>
             </div>
-          </div>
-
-          <div className="pt-2 border-t border-border flex flex-wrap items-center justify-end gap-2.5">
-            <Link
-              to="/projects/$projectId/builds"
-              params={{ projectId: project.id }}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-canvas px-3.5 py-2 text-xs font-medium text-foreground hover:border-foreground/40"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span>See Logs</span>
-            </Link>
-            <Link
-              to="/projects/$projectId"
-              params={{ projectId: project.id }}
-              className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover"
-            >
-              <span>Go to Dashboard</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-        </div>
-      ) : (
-        <div className="rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-5">
-          <div className="flex items-start justify-between gap-4">
-            <div className="flex items-start gap-3 min-w-0">
-              <Loader2 className="h-5 w-5 animate-spin text-accent shrink-0 mt-0.5" />
-              <div className="space-y-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base font-semibold text-foreground">
-                    {isBuildActive
-                      ? buildStatus === 'building'
-                        ? 'Building your application...'
-                        : 'Build queued...'
-                      : deployStatus === 'verifying'
-                        ? 'Verifying deployment health...'
-                        : 'Deploying your application...'}
-                  </h2>
-                  {isBuildActive && build && <StatusBadge status={build.status} />}
-                  {isDeployActive && linkedDeployment && (
-                    <StatusBadge status={linkedDeployment.status} />
-                  )}
-                </div>
-                <p className="text-xs text-muted leading-relaxed">
-                  {isBuildActive
-                    ? 'Building your container image. Your live URL will appear here once the deployment is healthy.'
-                    : 'Image built — starting your container and running health checks.'}
-                </p>
-              </div>
-            </div>
             {elapsed && (
-              <span className="text-xs font-mono tabular-nums text-muted shrink-0">{elapsed}</span>
+              <span className="shrink-0 font-mono text-xs tabular-nums text-muted">{elapsed}</span>
             )}
           </div>
 
-          <div className="pt-3 border-t border-border flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
             <Link
               to="/projects/$projectId/builds"
               params={{ projectId: project.id }}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-canvas px-3.5 py-2 text-xs font-medium text-foreground hover:border-foreground/40"
+              className={buttonVariants({ variant: 'secondary', size: 'sm' })}
             >
-              <FileText className="h-3.5 w-3.5" />
-              <span>See Logs</span>
+              See Logs
             </Link>
             <Link
               to="/projects/$projectId"
               params={{ projectId: project.id }}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-foreground"
+              className="text-xs font-medium text-muted hover:text-foreground"
             >
-              <span>Go to Dashboard</span>
-              <ArrowRight className="h-3.5 w-3.5" />
+              Go to Dashboard
             </Link>
           </div>
-        </div>
+        </Panel>
       )}
     </div>
   );
@@ -712,8 +662,21 @@ export function NewProjectPage() {
     }
   };
 
+  const normalizedRootDir = rootDir
+    .trim()
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+|\/+$/g, '');
+  const selectedRootDeployable = !inspection
+    ? true
+    : normalizedRootDir === '' || normalizedRootDir === '.'
+      ? inspection.root_deployable
+      : inspection.directories.some((d) => d.path === normalizedRootDir && d.deployable);
+  const selectedRootUndeployable = Boolean(inspection) && !selectedRootDeployable;
+  const hasDeployableSubdirs = Boolean(inspection?.directories.some((d) => d.deployable));
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (selectedRootUndeployable) return;
     const trimmedName = name.trim();
     const trimmedRepo = repoUrl.trim();
     if (!trimmedName || !trimmedRepo) {
@@ -763,23 +726,19 @@ export function NewProjectPage() {
       <div>
         <Link
           to="/dashboard"
-          className="inline-flex items-center gap-1.5 text-xs text-muted hover:text-foreground mb-3"
+          className="mb-3 inline-flex items-center text-xs text-muted hover:text-foreground"
         >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Back to projects</span>
+          Back to projects
         </Link>
-        <h1 className="font-sans font-bold text-2xl sm:text-3xl tracking-[-0.03em] text-foreground">
-          New Project
-        </h1>
-        <p className="mt-1 text-sm text-muted leading-relaxed">
-          Select a GitHub repository to auto-detect its directories, add environment variables, and
-          start your first deployment.
-        </p>
+        <PageHeader
+          title="New Project"
+          description="Select a GitHub repository to auto-detect its directories, add environment variables, and start your first deployment."
+        />
       </div>
 
       {installation?.installed ? (
-        <div className="rounded-lg border border-border bg-panel p-4 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <Panel className="space-y-3 p-4">
+          <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
             <div>
               <p className="text-sm font-medium text-foreground">Import from GitHub</p>
               <p className="text-xs text-muted">
@@ -787,54 +746,53 @@ export function NewProjectPage() {
               </p>
             </div>
             {installation.installation_id != null && (
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
+                className="shrink-0 self-start sm:self-auto"
                 onClick={() =>
                   openGitHubAppPopup(
                     `https://github.com/settings/installations/${installation.installation_id}`,
-                    () => queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
+                    () =>
+                      queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
                   )
                 }
-                className="inline-flex items-center gap-1.5 shrink-0 text-xs font-medium text-muted hover:text-foreground cursor-pointer"
               >
-                <span>Configure Repo Access</span>
-                <ExternalLink className="h-3.5 w-3.5" />
-              </button>
+                Configure Repo Access
+              </Button>
             )}
           </div>
 
           {installation.repositories.length > 5 && (
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-              <input
-                type="text"
-                value={repoFilter}
-                onChange={(e) => setRepoFilter(e.target.value)}
-                placeholder="Filter repositories..."
-                className="w-full rounded-md border border-border bg-canvas pl-8 pr-3 py-1.5 text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
-              />
-            </div>
+            <Input
+              type="text"
+              value={repoFilter}
+              onChange={(e) => setRepoFilter(e.target.value)}
+              placeholder="Filter repositories..."
+              className="py-1.5 text-xs"
+            />
           )}
 
           {filteredRepos.length > 0 ? (
-            <div className="max-h-56 overflow-y-auto divide-y divide-border rounded-md border border-border bg-canvas">
+            <div className="max-h-56 divide-y divide-border overflow-y-auto rounded-control border border-border bg-canvas">
               {filteredRepos.map((repo) => (
                 <button
                   key={repo.full_name}
                   type="button"
+                  aria-pressed={repoUrl === repo.html_url}
                   onClick={() => handleSelectRepo(repo)}
                   className={cn(
-                    'w-full flex items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-panel transition-colors cursor-pointer',
+                    'flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors duration-150 hover:bg-panel',
                     repoUrl === repo.html_url && 'bg-panel',
                   )}
                 >
-                  <span className="inline-flex items-center gap-1.5 font-mono text-foreground truncate">
-                    {repo.private && <Lock className="h-3 w-3 shrink-0 text-muted" />}
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-foreground">
                     <span className="truncate">{repo.full_name}</span>
+                    {repo.private && <span className="text-muted">(private)</span>}
                   </span>
-                  <span className="inline-flex items-center gap-2 shrink-0 text-muted">
+                  <span className="inline-flex shrink-0 items-center gap-2 text-muted">
                     <span className="font-mono">{repo.default_branch}</span>
-                    <span className="rounded border border-border px-1.5 py-0.5 text-[10px]">
+                    <span className="rounded border border-border-strong px-1.5 py-0.5 text-[10px]">
                       Import
                     </span>
                   </span>
@@ -848,10 +806,10 @@ export function NewProjectPage() {
                 : 'No repositories match that filter.'}
             </p>
           )}
-        </div>
+        </Panel>
       ) : (
         GITHUB_APP_INSTALL_URL && (
-          <div className="rounded-lg border border-border bg-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <Panel className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center">
             <div>
               <p className="text-sm font-medium text-foreground">Enable Auto-Deploy on Push</p>
               <p className="mt-0.5 text-xs text-muted">
@@ -859,327 +817,321 @@ export function NewProjectPage() {
                 every push to your default branch (and to access private repos).
               </p>
             </div>
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
+              className="shrink-0"
               onClick={() =>
                 openGitHubAppPopup(GITHUB_APP_INSTALL_URL, () =>
                   queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
                 )
               }
-              className="inline-flex items-center gap-1.5 shrink-0 rounded-md border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
             >
-              <span>Install GitHub App</span>
-              <ExternalLink className="h-3.5 w-3.5" />
-            </button>
-          </div>
+              Install GitHub App
+            </Button>
+          </Panel>
         )
       )}
 
-      <form
-        onSubmit={handleSubmit}
-        className="rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-5"
-      >
-        {/* Repo URL (auto-inspected) */}
-        <div className="space-y-2">
-          <label htmlFor="repo-url" className="block text-sm font-medium text-foreground">
-            GitHub Repository URL
-          </label>
-          <input
-            id="repo-url"
-            type="url"
-            required
-            placeholder="https://github.com/owner/repo"
-            value={repoUrl}
-            onChange={(e) => {
-              setRepoUrl(e.target.value);
-              if (!name.trim()) {
-                const guessed = suggestNameFromRepoUrl(e.target.value);
-                if (guessed) setName(guessed);
-              }
-            }}
-            className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm font-mono text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
-          />
+      <form onSubmit={handleSubmit}>
+        <Panel className="space-y-5 p-6">
+          <div className="space-y-2">
+            <label htmlFor="repo-url" className="block text-sm font-medium text-foreground">
+              GitHub Repository URL
+            </label>
+            <Input
+              id="repo-url"
+              type="url"
+              required
+              placeholder="https://github.com/owner/repo"
+              value={repoUrl}
+              onChange={(e) => {
+                setRepoUrl(e.target.value);
+                if (!name.trim()) {
+                  const guessed = suggestNameFromRepoUrl(e.target.value);
+                  if (guessed) setName(guessed);
+                }
+              }}
+              className="font-mono"
+            />
 
-          {inspectMutation.isPending && (
-            <div className="flex items-center gap-2 text-xs text-muted">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-              <span>Inspecting repository directories...</span>
-            </div>
-          )}
+            {inspectMutation.isPending && (
+              <p className="text-xs text-muted">Inspecting repository directories...</p>
+            )}
 
-          {!inspectMutation.isPending && inspectError && (
-            <div className="flex items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-              <span className="truncate">{inspectError}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  const key = normalizeInspectKey(repoUrl, branch);
-                  if (key) runInspect(repoUrl, branch, key);
-                }}
-                className="inline-flex items-center gap-1 font-medium underline shrink-0 cursor-pointer"
+            {!inspectMutation.isPending && inspectError && (
+              <Alert
+                variant="danger"
+                className="flex items-center justify-between gap-2 px-3 py-2"
               >
-                <RefreshCw className="h-3 w-3" />
-                <span>Retry</span>
-              </button>
-            </div>
-          )}
-        </div>
+                <span className="truncate">{inspectError}</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="shrink-0"
+                  onClick={() => {
+                    const key = normalizeInspectKey(repoUrl, branch);
+                    if (key) runInspect(repoUrl, branch, key);
+                  }}
+                >
+                  Retry
+                </Button>
+              </Alert>
+            )}
+          </div>
 
-        {/* Inspection Results */}
-        {inspection && (
-          <div className="rounded-md border border-border bg-canvas p-4 space-y-3">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-foreground">Detected Directories</span>
-              <span className="font-mono text-muted">branch: {inspection.branch}</span>
-            </div>
+          {inspection && (
+            <div className="space-y-3 rounded-control border border-border bg-canvas p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-foreground">Detected Directories</span>
+                <span className="font-mono text-muted">branch: {inspection.branch}</span>
+              </div>
 
-            <div className="space-y-1.5">
-              <button
-                type="button"
-                onClick={() => setRootDir('')}
-                className={cn(
-                  'w-full flex items-center justify-between rounded-md border px-3 py-2 text-left text-xs cursor-pointer',
-                  rootDir === ''
-                    ? 'border-foreground bg-panel text-foreground'
-                    : 'border-border bg-panel/60 text-muted hover:text-foreground',
-                )}
-              >
-                <div className="flex items-center gap-2">
-                  <Folder className="h-3.5 w-3.5" />
-                  <span className="font-mono">/ (repository root)</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-muted">
-                    {inspection.root_has_dockerfile
-                      ? 'Dockerfile'
-                      : inspection.root_deployable
-                        ? inspection.root_lockfiles.join(', ') || 'Deployable'
-                        : 'Not directly deployable'}
-                  </span>
-                  {rootDir === '' && <Check className="h-3.5 w-3.5 text-accent" />}
-                </div>
-              </button>
-
-              {inspection.directories.map((dir) => (
+              <div className="space-y-1.5">
                 <button
-                  key={dir.path}
                   type="button"
-                  onClick={() => setRootDir(dir.path)}
+                  aria-pressed={rootDir === ''}
+                  onClick={() => setRootDir('')}
                   className={cn(
-                    'w-full flex items-center justify-between rounded-md border px-3 py-2 text-left text-xs cursor-pointer',
-                    rootDir === dir.path
-                      ? 'border-foreground bg-panel text-foreground'
+                    'flex w-full items-center justify-between rounded-control border px-3 py-2 text-left text-xs transition-colors duration-150',
+                    rootDir === ''
+                      ? 'border-border-strong bg-panel text-foreground'
                       : 'border-border bg-panel/60 text-muted hover:text-foreground',
                   )}
                 >
-                  <div className="flex items-center gap-2">
-                    <Folder className="h-3.5 w-3.5" />
-                    <span className="font-mono">/{dir.path}</span>
-                  </div>
-                  <div className="flex items-center gap-2">
+                  <span className="font-mono">/ (repository root)</span>
+                  <span className="flex items-center gap-2">
                     <span className="text-muted">
-                      {dir.manifests.length > 0
-                        ? dir.manifests.join(', ')
-                        : (dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest'))}
+                      {inspection.root_has_dockerfile
+                        ? 'Dockerfile'
+                        : inspection.root_deployable
+                          ? inspection.root_lockfiles.join(', ') || 'Deployable'
+                          : 'Not directly deployable'}
                     </span>
-                    {rootDir === dir.path && <Check className="h-3.5 w-3.5 text-accent" />}
-                  </div>
+                    {rootDir === '' && <span className="font-medium text-accent">Selected</span>}
+                  </span>
                 </button>
-              ))}
+
+                {inspection.directories.map((dir) => (
+                  <button
+                    key={dir.path}
+                    type="button"
+                    aria-pressed={rootDir === dir.path}
+                    onClick={() => setRootDir(dir.path)}
+                    className={cn(
+                      'flex w-full items-center justify-between rounded-control border px-3 py-2 text-left text-xs transition-colors duration-150',
+                      rootDir === dir.path
+                        ? 'border-border-strong bg-panel text-foreground'
+                        : 'border-border bg-panel/60 text-muted hover:text-foreground',
+                    )}
+                  >
+                    <span className="font-mono">/{dir.path}</span>
+                    <span className="flex items-center gap-2">
+                      <span className="text-muted">
+                        {dir.manifests.length > 0
+                          ? dir.manifests.join(', ')
+                          : (dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest'))}
+                      </span>
+                      {rootDir === dir.path && (
+                        <span className="font-medium text-accent">Selected</span>
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              {selectedRootUndeployable && (
+                <Alert variant="warning">
+                  {hasDeployableSubdirs
+                    ? 'The selected root directory is not directly deployable (no Dockerfile, package.json, requirements.txt, or pyproject.toml found). Select one of the deployable directories above to continue.'
+                    : 'No deployable directory was detected in this repository. Add a Dockerfile, package.json, requirements.txt, or pyproject.toml to deploy.'}
+                </Alert>
+              )}
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Project Name */}
-        <div className="space-y-2">
-          <label htmlFor="project-name" className="block text-sm font-medium text-foreground">
-            Project Name
-          </label>
-          <input
-            id="project-name"
-            type="text"
-            required
-            placeholder="orders-api"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
-          />
-          <p className="text-xs text-muted">
-            Live URL:{' '}
-            <code className="font-mono text-foreground">
-              {api.appUrl(name.trim() || 'your-project')}
-            </code>
-          </p>
-        </div>
-
-        {/* Branch & Root Dir */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <label htmlFor="default-branch" className="block text-sm font-medium text-foreground">
-              Default Branch
+            <label htmlFor="project-name" className="block text-sm font-medium text-foreground">
+              Project Name
             </label>
-            <div className="relative">
-              <GitBranch className="h-4 w-4 text-muted absolute left-3 top-2.5" />
-              <input
+            <Input
+              id="project-name"
+              type="text"
+              required
+              placeholder="orders-api"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+            <p className="text-xs text-muted">
+              Live URL:{' '}
+              <code className="font-mono text-foreground">
+                {api.appUrl(name.trim() || 'your-project')}
+              </code>
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <label
+                htmlFor="default-branch"
+                className="block text-sm font-medium text-foreground"
+              >
+                Default Branch
+              </label>
+              <Input
                 id="default-branch"
                 type="text"
                 value={branch}
                 onChange={(e) => setBranch(e.target.value)}
-                className="w-full rounded-md border border-border bg-canvas pl-9 pr-3 py-2 text-sm font-mono text-foreground focus:outline-none focus:border-foreground"
+                className="font-mono"
               />
             </div>
-          </div>
 
-          <div className="space-y-2">
-            <label htmlFor="root-dir" className="block text-sm font-medium text-foreground">
-              Root Directory <span className="text-muted font-normal">(optional)</span>
-            </label>
-            <input
-              id="root-dir"
-              type="text"
-              placeholder="apps/api"
-              value={rootDir}
-              onChange={(e) => setRootDir(e.target.value)}
-              className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm font-mono text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
-            />
-          </div>
-        </div>
-
-        {/* Environment Variables */}
-        <div className="space-y-3 pt-2 border-t border-border">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <KeyRound className="h-3.5 w-3.5 text-muted" />
-              <span className="text-sm font-medium text-foreground">Environment Variables</span>
-              <span className="text-xs text-muted">(optional)</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".env,.env.*,text/plain"
-                onChange={handleEnvFileUpload}
-                aria-label="Import .env file"
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-canvas px-2.5 py-1 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
-              >
-                <Upload className="h-3 w-3" />
-                <span>Import .env</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setEnvDrafts((prev) => [...prev, createDraftRow()])}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-canvas px-2.5 py-1 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
-              >
-                <Plus className="h-3 w-3" />
-                <span>Add Variable</span>
-              </button>
-            </div>
-          </div>
-
-          {envDrafts.length === 0 ? (
-            <p className="text-xs text-muted">
-              Add production secrets or paste <code className="font-mono text-foreground">.env</code>{' '}
-              lines before your first build starts.
-            </p>
-          ) : (
             <div className="space-y-2">
-              {envDrafts.map((row) => {
-                const keyTrimmed = row.key.trim();
-                const keyInvalid = keyTrimmed.length > 0 && !POSIX_ENV_KEY_RE.test(keyTrimmed);
-                return (
-                  <div key={row.id} className="flex flex-col sm:flex-row sm:items-start gap-2">
-                    <div className="sm:w-48 shrink-0 space-y-1">
-                      <input
-                        type="text"
-                        value={row.key}
-                        onChange={(e) =>
-                          setEnvDrafts((prev) =>
-                            prev.map((r) =>
-                              r.id === row.id ? { ...r, key: e.target.value.toUpperCase() } : r,
-                            ),
-                          )
-                        }
-                        onPaste={(e) => handleEnvKeyPaste(row.id, e)}
-                        placeholder="KEY"
-                        aria-label="Variable key"
-                        className="w-full rounded border border-border bg-canvas px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
-                      />
-                      {keyInvalid && (
-                        <p className="text-[11px] text-status-failed">
-                          Must match [A-Za-z_][A-Za-z0-9_]*
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="flex-1 min-w-0 relative">
-                      <input
-                        type={row.showValue ? 'text' : 'password'}
-                        value={row.value}
-                        onChange={(e) =>
-                          setEnvDrafts((prev) =>
-                            prev.map((r) => (r.id === row.id ? { ...r, value: e.target.value } : r)),
-                          )
-                        }
-                        placeholder="Value"
-                        aria-label="Variable value"
-                        className="w-full rounded border border-border bg-canvas px-2.5 py-1.5 pr-8 font-mono text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-foreground"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setEnvDrafts((prev) =>
-                            prev.map((r) =>
-                              r.id === row.id ? { ...r, showValue: !r.showValue } : r,
-                            ),
-                          )
-                        }
-                        aria-label={row.showValue ? 'Hide value' : 'Show value'}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-foreground cursor-pointer"
-                      >
-                        {row.showValue ? (
-                          <EyeOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Eye className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setEnvDrafts((prev) => prev.filter((r) => r.id !== row.id))}
-                      aria-label="Remove variable"
-                      className="rounded border border-border bg-canvas p-1.5 text-muted hover:text-foreground cursor-pointer shrink-0 self-start"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
+              <label htmlFor="root-dir" className="block text-sm font-medium text-foreground">
+                Root Directory <span className="font-normal text-muted">(optional)</span>
+              </label>
+              <Input
+                id="root-dir"
+                type="text"
+                placeholder="apps/api"
+                value={rootDir}
+                onChange={(e) => setRootDir(e.target.value)}
+                className="font-mono"
+              />
             </div>
-          )}
-        </div>
+          </div>
 
-        <div className="pt-2 flex items-center justify-end gap-3 border-t border-border">
-          <Link
-            to="/dashboard"
-            className="rounded-md border border-border bg-panel px-4 py-2 text-sm font-medium text-muted hover:text-foreground"
-          >
-            Cancel
-          </Link>
-          <button
-            type="submit"
-            disabled={createMutation.isPending}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-          >
-            <Rocket className="h-4 w-4" />
-            <span>{createMutation.isPending ? 'Starting Deployment...' : 'Start Deployment'}</span>
-          </button>
-        </div>
+          <div className="space-y-3 border-t border-border pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-sm font-medium text-foreground">Environment Variables</span>
+                <span className="text-xs text-muted">(optional)</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".env,.env.*,text/plain"
+                  onChange={handleEnvFileUpload}
+                  aria-label="Import .env file"
+                  className="hidden"
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Import .env
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setEnvDrafts((prev) => [...prev, createDraftRow()])}
+                >
+                  Add Variable
+                </Button>
+              </div>
+            </div>
+
+            {envDrafts.length === 0 ? (
+              <p className="text-xs text-muted">
+                Add production secrets or paste{' '}
+                <code className="font-mono text-foreground">.env</code> lines before your first
+                build starts.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {envDrafts.map((row) => {
+                  const keyTrimmed = row.key.trim();
+                  const keyInvalid = keyTrimmed.length > 0 && !POSIX_ENV_KEY_RE.test(keyTrimmed);
+                  return (
+                    <div key={row.id} className="flex flex-col gap-2 sm:flex-row sm:items-start">
+                      <div className="shrink-0 space-y-1 sm:w-48">
+                        <Input
+                          type="text"
+                          value={row.key}
+                          onChange={(e) =>
+                            setEnvDrafts((prev) =>
+                              prev.map((r) =>
+                                r.id === row.id ? { ...r, key: e.target.value.toUpperCase() } : r,
+                              ),
+                            )
+                          }
+                          onPaste={(e) => handleEnvKeyPaste(row.id, e)}
+                          placeholder="KEY"
+                          aria-label="Variable key"
+                          className="px-2.5 py-1.5 font-mono text-xs"
+                        />
+                        {keyInvalid && (
+                          <p className="text-[11px] text-status-failed">
+                            Must match [A-Za-z_][A-Za-z0-9_]*
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="relative min-w-0 flex-1">
+                        <Input
+                          type={row.showValue ? 'text' : 'password'}
+                          value={row.value}
+                          onChange={(e) =>
+                            setEnvDrafts((prev) =>
+                              prev.map((r) =>
+                                r.id === row.id ? { ...r, value: e.target.value } : r,
+                              ),
+                            )
+                          }
+                          placeholder="Value"
+                          aria-label="Variable value"
+                          className="px-2.5 py-1.5 pr-14 font-mono text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEnvDrafts((prev) =>
+                              prev.map((r) =>
+                                r.id === row.id ? { ...r, showValue: !r.showValue } : r,
+                              ),
+                            )
+                          }
+                          aria-label={row.showValue ? 'Hide value' : 'Show value'}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted hover:text-foreground"
+                        >
+                          {row.showValue ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
+
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        aria-label="Remove variable"
+                        className="shrink-0 self-start"
+                        onClick={() => setEnvDrafts((prev) => prev.filter((r) => r.id !== row.id))}
+                      >
+                        Remove
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-end gap-3 border-t border-border pt-4">
+            <Link to="/dashboard" className={buttonVariants({ variant: 'secondary', size: 'md' })}>
+              Cancel
+            </Link>
+            <Button
+              type="submit"
+              variant="primary"
+              size="md"
+              disabled={createMutation.isPending || selectedRootUndeployable}
+              aria-busy={createMutation.isPending}
+            >
+              {createMutation.isPending ? 'Starting Deployment...' : 'Start Deployment'}
+            </Button>
+          </div>
+        </Panel>
       </form>
     </div>
   );

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useParams } from '@tanstack/react-router';
-import { ExternalLink, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Panel } from '@/components/ui/panel';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, safeHttpUrl, shortSha } from '@/lib/utils';
 import { api, type Deployment } from '@/services/api';
@@ -85,42 +87,78 @@ export function ProjectDeploymentsPage() {
     },
   });
 
+  const triggerBuildMutation = useMutation({
+    mutationFn: () => api.triggerProjectBuild(projectId),
+    onSuccess: (created) => {
+      toast.success(`Build queued for ${created.branch} @ ${shortSha(created.commit_sha)}`);
+      queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(projectId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.builds.list(projectId) });
+    },
+    onError: (err: Error) => {
+      toast.error(err.message || 'Failed to trigger build.');
+    },
+  });
+
   if (deploymentsQuery.isLoading) {
     return (
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-5 space-y-2.5">
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
+        <div className="space-y-2.5 lg:col-span-5">
           {[1, 2, 3].map((i) => (
-            <div key={i} className="rounded-lg border border-border bg-panel p-4 space-y-3">
+            <Panel key={i} className="space-y-3 p-4">
               <Skeleton className="h-4 w-24" />
               <Skeleton className="h-3.5 w-40" />
-            </div>
+            </Panel>
           ))}
         </div>
-        <div className="lg:col-span-7 rounded-lg border border-border bg-panel p-6 space-y-4">
+        <Panel className="space-y-4 p-6 lg:col-span-7">
           <Skeleton className="h-5 w-32" />
           <Skeleton className="h-24 w-full" />
-        </div>
+        </Panel>
       </div>
+    );
+  }
+
+  if (deploymentsQuery.isError) {
+    return (
+      <Alert
+        variant="danger"
+        className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center"
+      >
+        <p>Failed to load deployments for this project.</p>
+        <Button variant="secondary" size="sm" onClick={() => deploymentsQuery.refetch()}>
+          Retry
+        </Button>
+      </Alert>
     );
   }
 
   if (deployments.length === 0) {
     return (
-      <div className="rounded-lg border border-border bg-panel p-10 text-center space-y-2">
-        <p className="text-sm font-medium text-foreground">No deployments yet</p>
-        <p className="text-xs text-muted max-w-md mx-auto">
-          Push a commit to your repository&apos;s default branch (with GitHub webhook configured) to
-          trigger an automated CodeBuild and ECS Fargate Spot deployment.
-        </p>
-      </div>
+      <Panel className="space-y-4 p-10 text-center">
+        <div className="space-y-2">
+          <p className="text-sm font-medium text-foreground">No deployments yet</p>
+          <p className="mx-auto max-w-md text-xs text-muted">
+            Push a commit to your repository&apos;s default branch (with GitHub webhook configured)
+            or trigger a manual build to start a CodeBuild and ECS Fargate Spot deployment.
+          </p>
+        </div>
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={() => triggerBuildMutation.mutate()}
+          disabled={triggerBuildMutation.isPending}
+          aria-busy={triggerBuildMutation.isPending}
+        >
+          {triggerBuildMutation.isPending ? 'Queueing...' : 'Trigger Build'}
+        </Button>
+      </Panel>
     );
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Left panel: Deployment list */}
-      <div className="lg:col-span-5 rounded-lg border border-border bg-panel overflow-hidden">
-        <div className="px-4 py-3 border-b border-border text-xs font-semibold uppercase tracking-wider text-muted">
+    <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+      <Panel className="overflow-hidden lg:col-span-5">
+        <div className="border-b border-border px-4 py-3 text-xs font-semibold text-muted">
           Releases ({deployments.length})
         </div>
         <div className="divide-y divide-border">
@@ -130,39 +168,40 @@ export function ProjectDeploymentsPage() {
               <button
                 key={dep.id}
                 type="button"
+                aria-pressed={isSelected}
+                data-state={isSelected ? 'selected' : undefined}
                 onClick={() => {
                   setSelectedId(dep.id);
                   setConfirmRollbackId(null);
                 }}
                 className={cn(
-                  'w-full text-left px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer',
+                  'flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors duration-150',
                   isSelected ? 'bg-canvas' : 'hover:bg-canvas/50',
                 )}
               >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2">
+                <span className="min-w-0 space-y-1">
+                  <span className="flex items-center gap-2">
                     <StatusBadge status={dep.status} />
-                    <span className="text-xs font-mono text-foreground">
+                    <span className="font-mono text-xs text-foreground">
                       {dep.commit_sha.slice(0, 7)}
                     </span>
-                  </div>
-                  <p className="text-xs text-muted font-mono truncate">
+                  </span>
+                  <span className="block truncate font-mono text-xs text-muted">
                     {dep.environment} · {dep.target_type}
-                  </p>
-                </div>
-                <span className="text-xs text-muted shrink-0">
+                  </span>
+                </span>
+                <span className="shrink-0 text-xs tabular-nums text-muted">
                   {formatRelativeTime(dep.created_at)}
                 </span>
               </button>
             );
           })}
         </div>
-      </div>
+      </Panel>
 
-      {/* Right panel: Selected deployment detail */}
       {selected && (
-        <div className="lg:col-span-7 rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-border">
+        <Panel className="space-y-5 p-6 lg:col-span-7">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
             <div className="space-y-1">
               <div className="flex items-center gap-2.5">
                 <StatusBadge status={selected.status} />
@@ -179,48 +218,46 @@ export function ProjectDeploymentsPage() {
               <div className="flex items-center gap-2">
                 {confirmRollbackId === selected.id ? (
                   <>
-                    <button
-                      type="button"
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       onClick={() => setConfirmRollbackId(null)}
-                      className="rounded-md border border-border px-2.5 py-1.5 text-xs text-muted hover:text-foreground cursor-pointer"
                     >
                       Cancel
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
                       disabled={rollbackMutation.isPending}
+                      aria-busy={rollbackMutation.isPending}
                       onClick={() => rollbackMutation.mutate(selected.id)}
-                      className="rounded-md bg-status-failed px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
                     >
                       {rollbackMutation.isPending ? 'Rolling back...' : 'Confirm Rollback'}
-                    </button>
+                    </Button>
                   </>
                 ) : (
-                  <button
-                    type="button"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() => setConfirmRollbackId(selected.id)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/40 cursor-pointer"
                   >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>
-                      {selectedStatus === 'superseded' ? 'Rollback to this release' : 'Rollback'}
-                    </span>
-                  </button>
+                    {selectedStatus === 'superseded' ? 'Rollback to this release' : 'Rollback'}
+                  </Button>
                 )}
               </div>
             )}
           </div>
 
           {selected.failure_reason && (
-            <div className="rounded-md border border-status-failed/30 bg-status-failed/5 p-3 text-xs text-status-failed font-mono">
+            <Alert variant="danger" className="font-mono">
               {selected.failure_reason}
-            </div>
+            </Alert>
           )}
 
           <dl className="grid grid-cols-2 gap-4 text-xs">
             <div>
               <dt className="text-muted">Deployment ID</dt>
-              <dd className="mt-0.5 font-mono text-foreground truncate">{selected.id}</dd>
+              <dd className="mt-0.5 truncate font-mono text-foreground">{selected.id}</dd>
             </div>
             <div>
               <dt className="text-muted">Runtime Target</dt>
@@ -235,10 +272,9 @@ export function ProjectDeploymentsPage() {
                       href={safeHttpUrl(selected.target_url)}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 font-mono text-foreground underline"
+                      className="font-mono text-foreground underline underline-offset-2"
                     >
-                      <span>{selected.target_url}</span>
-                      <ExternalLink className="h-3 w-3" />
+                      {selected.target_url}
                     </a>
                   ) : (
                     <span className="font-mono text-foreground">{selected.target_url}</span>
@@ -247,7 +283,7 @@ export function ProjectDeploymentsPage() {
               </div>
             )}
           </dl>
-        </div>
+        </Panel>
       )}
     </div>
   );

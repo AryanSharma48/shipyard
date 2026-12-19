@@ -1,5 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Panel } from '@/components/ui/panel';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -35,35 +37,26 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-[320px] flex items-center justify-center p-6">
-          <div className="w-full max-w-md rounded-lg border border-border bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.05)] space-y-4">
-            <div className="flex items-center gap-2.5 text-status-failed">
-              <AlertTriangle className="h-5 w-5 shrink-0" />
-              <h2 className="font-sans text-lg font-semibold tracking-[-0.015em] text-foreground">
-                {this.props.fallbackTitle ?? 'Something went wrong'}
-              </h2>
-            </div>
-            <p className="text-xs font-mono text-muted bg-canvas border border-border rounded p-3 break-words">
+        <div className="flex min-h-[320px] items-center justify-center p-6">
+          <Panel
+            role="alert"
+            className="w-full max-w-md space-y-4 p-6"
+          >
+            <h2 className="font-serif text-xl font-medium tracking-[-0.015em] text-foreground">
+              {this.props.fallbackTitle ?? 'Something went wrong'}
+            </h2>
+            <Alert variant="danger" className="break-words font-mono">
               {this.state.message}
-            </p>
+            </Alert>
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={this.handleReset}
-                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-foreground hover:border-foreground/30 cursor-pointer"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>Try again</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="inline-flex items-center rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-panel hover:opacity-90 cursor-pointer"
-              >
+              <Button variant="secondary" size="sm" onClick={this.handleReset}>
+                Try again
+              </Button>
+              <Button variant="primary" size="sm" onClick={() => window.location.reload()}>
                 Reload page
-              </button>
+              </Button>
             </div>
-          </div>
+          </Panel>
         </div>
       );
     }
