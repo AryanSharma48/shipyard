@@ -152,6 +152,13 @@ export interface UpsertEnvVarsRequest {
 
 export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
 
+export interface AdminUserProject {
+  id: string;
+  name: string;
+  repo_url: string;
+  latest_deployment_status: string | null;
+}
+
 export interface AccessRequest {
   github_id: number;
   username: string;
@@ -161,6 +168,7 @@ export interface AccessRequest {
   status: AccessRequestStatus;
   created_at: string;
   reviewed_at: string | null;
+  projects?: AdminUserProject[];
 }
 
 const PUBLIC_BASE_URL = (

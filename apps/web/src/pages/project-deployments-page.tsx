@@ -5,8 +5,6 @@ import { ExternalLink, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
-import { LogViewer, rawContentToLogLines } from '@/components/logs/log-viewer';
-import { useBuildLogs } from '@/hooks/use-build-logs';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, safeHttpUrl, shortSha } from '@/lib/utils';
 import { api, type Deployment } from '@/services/api';
@@ -61,10 +59,7 @@ export function ProjectDeploymentsPage() {
     deployments.find((d) => d.id === selectedId) ?? deployments[0];
 
   const selectedStatus = selected?.status.toLowerCase();
-  const isSelectedActive = Boolean(selectedStatus && ACTIVE_STATUSES.has(selectedStatus));
   const canRollback = selectedStatus === 'superseded' || selectedStatus === 'failed';
-
-  const logsQuery = useBuildLogs(selected?.build_id, isSelectedActive);
 
   const rollbackMutation = useMutation({
     mutationFn: api.rollbackDeployment,
@@ -104,7 +99,6 @@ export function ProjectDeploymentsPage() {
         <div className="lg:col-span-7 rounded-lg border border-border bg-panel p-6 space-y-4">
           <Skeleton className="h-5 w-32" />
           <Skeleton className="h-24 w-full" />
-          <Skeleton className="h-48 w-full" />
         </div>
       </div>
     );
@@ -253,28 +247,6 @@ export function ProjectDeploymentsPage() {
               </div>
             )}
           </dl>
-
-          {/* Linked Build Logs */}
-          <LogViewer
-            title="Build Logs"
-            subtitle={
-              selected.build_id
-                ? `${logsQuery.data?.is_live ? 'CloudWatch · Live' : 'Build'} · ${shortSha(selected.commit_sha)}`
-                : undefined
-            }
-            lines={rawContentToLogLines(logsQuery.data?.content ?? '')}
-            truncated={logsQuery.data?.truncated ?? false}
-            isLoading={Boolean(selected.build_id) && logsQuery.isLoading}
-            isLive={Boolean(logsQuery.data?.is_live)}
-            emptyMessage={
-              !selected.build_id
-                ? 'No build attached to this deployment.'
-                : isSelectedActive
-                  ? 'Waiting for build logs to start streaming...'
-                  : 'No build log output recorded yet.'
-            }
-            downloadFilename={`shipyard-deploy-${shortSha(selected.commit_sha)}.log`}
-          />
         </div>
       )}
     </div>

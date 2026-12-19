@@ -587,3 +587,114 @@ async fn oauth_callback_allows_case_insensitive_entry_in_comma_separated_allowli
         .unwrap();
     assert!(location.starts_with("http://localhost:5173/auth/callback?code="));
 }
+
+#[tokio::test]
+async fn admin_access_requests_includes_approved_user_projects_and_status() {
+    use chrono::Utc;
+    use shipyard_api::auth::AuthUser;
+    use shipyard_api::models::{
+        AccessRequestStatus, Deployment, DeploymentStatus, Project, TargetType,
+    };
+    use uuid::Uuid;
+
+    let state = AppState::in_memory().with_oauth_config(OAuthConfig {
+        github_client_id: Some("gh-client-123".to_string()),
+        github_client_secret: Some("gh-secret-456".to_string()),
+        allowed_github_username: Some("AryanSharma48".to_string()),
+        jwt_secret: Some("super-secret-jwt-key".to_string()),
+        frontend_base_url: "http://localhost:5173".to_string(),
+        github_oauth_base: "http://127.0.0.1:9".to_string(),
+    });
+
+    let approved_user = AuthUser {
+        github_id: 202,
+        username: "accepted-dev".to_string(),
+        avatar_url: None,
+        email: None,
+    };
+    state
+        .store
+        .upsert_access_request(&approved_user, None)
+        .await
+        .unwrap();
+    state
+        .store
+        .update_access_request_status(202, AccessRequestStatus::Approved)
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let project_id = Uuid::new_v4();
+    state
+        .store
+        .create_project(Project {
+            id: project_id,
+            name: "orders-api".to_string(),
+            repo_url: "https://github.com/accepted-dev/orders-api".to_string(),
+            default_branch: "main".to_string(),
+            root_dir: None,
+            owner_github_id: Some(202),
+            owner_username: Some("accepted-dev".to_string()),
+            github_installation_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .create_deployment(Deployment {
+            id: Uuid::new_v4(),
+            project_id,
+            build_id: None,
+            environment: "production".to_string(),
+            target_type: TargetType::AwsEcsFargate,
+            commit_sha: "abcdef1234567".to_string(),
+            status: DeploymentStatus::Healthy,
+            target_url: Some("https://orders-api.shipyardcloud.site/".to_string()),
+            created_at: now,
+            started_at: Some(now),
+            finished_at: Some(now),
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+
+    let admin_jwt = sign_jwt(
+        &AuthUser {
+            github_id: 1,
+            username: "AryanSharma48".to_string(),
+            avatar_url: None,
+            email: None,
+        },
+        "super-secret-jwt-key",
+        3600,
+    )
+    .unwrap();
+
+    let app = create_app(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin/access-requests")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(list[0]["username"], "accepted-dev");
+    assert_eq!(list[0]["projects"][0]["name"], "orders-api");
+    assert_eq!(
+        list[0]["projects"][0]["repo_url"],
+        "https://github.com/accepted-dev/orders-api"
+    );
+    assert_eq!(
+        list[0]["projects"][0]["latest_deployment_status"],
+        "healthy"
+    );
+}

@@ -28,12 +28,6 @@ export function DashboardLayout() {
     }
   }, [meQuery.data, setUser]);
 
-  const healthQuery = useQuery({
-    queryKey: queryKeys.health(),
-    queryFn: api.health,
-    refetchInterval: 30_000,
-  });
-
   const projectsQuery = useQuery({
     queryKey: queryKeys.projects.list(),
     queryFn: api.listProjects,
@@ -51,8 +45,6 @@ export function DashboardLayout() {
     }
   };
 
-  const apiHealthy = healthQuery.data?.status === 'ok';
-
   return (
     <div className="min-h-screen bg-canvas text-foreground flex flex-col">
       {/* TopBar */}
@@ -62,20 +54,6 @@ export function DashboardLayout() {
             <ShipyardLogo className="h-7 w-7" />
             <span className="text-[15px]">Shipyard</span>
           </Link>
-          <span className="text-border select-none">/</span>
-          <div className="flex items-center gap-1.5 text-xs text-muted">
-            <span
-              className={cn(
-                'h-2 w-2 rounded-full',
-                healthQuery.isLoading
-                  ? 'bg-status-queued'
-                  : apiHealthy
-                    ? 'bg-status-healthy'
-                    : 'bg-status-failed',
-              )}
-            />
-            <span>{healthQuery.isLoading ? 'Checking API' : apiHealthy ? 'API Online' : 'API Offline'}</span>
-          </div>
         </div>
 
         <div className="flex items-center gap-3">

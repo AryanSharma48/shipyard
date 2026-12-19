@@ -36,6 +36,7 @@ vi.mock('@/services/api', () => ({
     listAccessRequests: () => listAccessRequestsMock(),
     approveAccessRequest: (...args: unknown[]) => approveAccessRequestMock(...args),
     rejectAccessRequest: (...args: unknown[]) => rejectAccessRequestMock(...args),
+    appUrl: (name: string) => `https://${name}.shipyardcloud.site/`,
   },
 }));
 
@@ -151,5 +152,54 @@ describe('StatusPage 403 allowlist and Request Access flow', () => {
     await waitFor(() => {
       expect(approveAccessRequestMock).toHaveBeenCalledWith(99);
     });
+  });
+
+  it('shows projects, deployment status, and links for approved users on AdminPage', async () => {
+    listAccessRequestsMock.mockResolvedValue([
+      {
+        github_id: 101,
+        username: 'accepted-dev',
+        avatar_url: null,
+        email: null,
+        note: null,
+        status: 'approved',
+        created_at: new Date().toISOString(),
+        reviewed_at: new Date().toISOString(),
+        projects: [
+          {
+            id: 'proj-1',
+            name: 'orders-api',
+            repo_url: 'https://github.com/accepted-dev/orders-api',
+            latest_deployment_status: 'healthy',
+          },
+          {
+            id: 'proj-2',
+            name: 'draft-app',
+            repo_url: 'https://github.com/accepted-dev/draft-app',
+            latest_deployment_status: null,
+          },
+        ],
+      },
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AdminPage />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('@accepted-dev')).toBeInTheDocument();
+    expect(screen.getByText('orders-api')).toBeInTheDocument();
+    expect(screen.getByText('Healthy')).toBeInTheDocument();
+    expect(screen.getByText('draft-app')).toBeInTheDocument();
+    expect(screen.getByText('No deploys')).toBeInTheDocument();
+
+    const liveLinks = screen.getAllByRole('link', { name: /live app/i });
+    expect(liveLinks[0]).toHaveAttribute('href', 'https://orders-api.shipyardcloud.site/');
+    const repoLinks = screen.getAllByRole('link', { name: /repo/i });
+    expect(repoLinks[0]).toHaveAttribute('href', 'https://github.com/accepted-dev/orders-api');
   });
 });
