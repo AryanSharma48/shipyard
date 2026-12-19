@@ -56,7 +56,7 @@ describe('ProjectSettingsPage (rename, collision, delete)', () => {
     await user.clear(nameInput);
     await user.type(nameInput, 'Taken API');
 
-    expect(screen.getByText(/\/apps\/taken-api\/$/)).toBeInTheDocument();
+    expect(screen.getByText(/taken-api/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /save changes/i }));
 

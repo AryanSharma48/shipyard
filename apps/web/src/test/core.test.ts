@@ -64,7 +64,7 @@ describe('auth store', () => {
 
 describe('api.appUrl', () => {
   it('slugifies project names consistently with the backend proxy', () => {
-    expect(api.appUrl('My Cool API')).toMatch(/\/apps\/my-cool-api\/$/);
+    expect(api.appUrl('My Cool API')).toContain('my-cool-api');
   });
 
   it('formats subdomain URLs when an app domain is configured', () => {

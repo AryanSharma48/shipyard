@@ -227,7 +227,8 @@ impl GitHubAppClient {
         }))
     }
 
-    /// Lists up to 100 repositories accessible to the given installation ID.
+    /// Lists all repositories accessible to the given installation ID, paginating
+    /// through 100-repo pages (capped at 20 pages = 2,000 repos as a safety bound).
     pub async fn list_installation_repos(
         &self,
         installation_id: i64,
@@ -235,33 +236,47 @@ impl GitHubAppClient {
         let Some(token) = self.create_installation_token(installation_id).await? else {
             return Ok(Vec::new());
         };
-        let url = format!("{}/installation/repositories?per_page=100", self.api_base);
-        let resp = self
-            .http
-            .get(&url)
-            .header("User-Agent", "shipyard-cloud")
-            .header("Accept", "application/vnd.github+json")
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|err| {
-                ApiError::Internal(format!("GitHub installation repos request failed: {err}"))
+
+        const PAGE_SIZE: u32 = 100;
+        const MAX_PAGES: u32 = 20;
+        let mut repos = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let url = format!(
+                "{}/installation/repositories?per_page={PAGE_SIZE}&page={page}",
+                self.api_base
+            );
+            let resp = self
+                .http
+                .get(&url)
+                .header("User-Agent", "shipyard-cloud")
+                .header("Accept", "application/vnd.github+json")
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|err| {
+                    ApiError::Internal(format!("GitHub installation repos request failed: {err}"))
+                })?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(ApiError::Internal(format!(
+                    "GitHub installation repos returned HTTP {status}: {body}"
+                )));
+            }
+
+            let parsed: InstallationReposResponse = resp.json().await.map_err(|err| {
+                ApiError::Internal(format!(
+                    "Failed to parse GitHub installation repos response: {err}"
+                ))
             })?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Internal(format!(
-                "GitHub installation repos returned HTTP {status}: {body}"
-            )));
+            let page_len = parsed.repositories.len();
+            repos.extend(parsed.repositories);
+            if (page_len as u32) < PAGE_SIZE {
+                break;
+            }
         }
-
-        let parsed: InstallationReposResponse = resp.json().await.map_err(|err| {
-            ApiError::Internal(format!(
-                "Failed to parse GitHub installation repos response: {err}"
-            ))
-        })?;
-        Ok(parsed.repositories)
+        Ok(repos)
     }
 
     /// Returns a cached 1-hour installation access token or mints a fresh one if expired/missing.
