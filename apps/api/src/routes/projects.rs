@@ -282,7 +282,15 @@ pub async fn update_project(
     Json(payload): Json<UpdateProjectRequest>,
 ) -> Result<Json<Project>, ApiError> {
     payload.validate()?;
-    get_owned_project(&state, id, auth_user.as_deref()).await?;
+    let existing = get_owned_project(&state, id, auth_user.as_deref()).await?;
+
+    if let Some(requested_mode) = payload.project_mode
+        && requested_mode != existing.project_mode
+    {
+        return Err(ApiError::BadRequest(
+            "Project mode cannot be changed after creation".to_string(),
+        ));
+    }
 
     let name = match payload.name {
         Some(raw_name) => {

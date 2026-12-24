@@ -120,6 +120,16 @@ async fn create_and_update_project_modes_and_validation() {
     assert!(!updated.edge_cache_enabled);
     assert!(updated.strip_api_prefix);
 
+    // 2b. Changing project_mode after creation is rejected (400)
+    let change_mode_req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/projects/{}", created.id))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "project_mode": "static" }).to_string()))
+        .unwrap();
+    let change_mode_resp = app.clone().oneshot(change_mode_req).await.unwrap();
+    assert_eq!(change_mode_resp.status(), StatusCode::BAD_REQUEST);
+
     let bad_dir_req = Request::builder()
         .method("POST")
         .uri("/projects")

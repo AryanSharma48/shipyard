@@ -65,7 +65,7 @@ function createDraftRow(key = '', value = ''): DraftEnvRow {
 function suggestNameFromRepoUrl(url: string): string {
   const cleaned = url.trim().replace(/\/+$/, '').replace(/\.git$/, '');
   const parts = cleaned.split('/');
-  return parts[parts.length - 1] || '';
+  return (parts[parts.length - 1] || '').toLowerCase();
 }
 
 function initialRepoUrlFromSearch(): string {
@@ -436,12 +436,12 @@ export function NewProjectPage() {
   const [frontendRootDir, setFrontendRootDir] = useState('');
   const [frontendBuildOutput, setFrontendBuildOutput] = useState('');
   const [backendRootDir, setBackendRootDir] = useState('');
-  const [stripApiPrefix, setStripApiPrefix] = useState(false);
   const [edgeCacheEnabled, setEdgeCacheEnabled] = useState(true);
   const [subdomain, setSubdomain] = useState('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [repoFilter, setRepoFilter] = useState('');
+  const [useManualUrl, setUseManualUrl] = useState(() => Boolean(initialRepoUrl.current));
   const [envDrafts, setEnvDrafts] = useState<DraftEnvRow[]>([]);
   const [deploySession, setDeploySession] = useState<DeploySession | null>(null);
 
@@ -743,10 +743,10 @@ export function NewProjectPage() {
         default_branch: branch.trim() || 'main',
         root_dir: rootDir.trim() ? rootDir.trim() : null,
         project_mode: projectMode,
-        ...(includesFrontend && frontendRepoUrl.trim()
+        ...(projectMode === 'fullstack' && frontendRepoUrl.trim()
           ? { frontend_repo_url: frontendRepoUrl.trim() }
           : {}),
-        ...(includesFrontend && frontendRootDir.trim()
+        ...(projectMode === 'fullstack' && frontendRootDir.trim()
           ? { frontend_root_dir: frontendRootDir.trim() }
           : {}),
         ...(includesFrontend && frontendBuildOutput.trim()
@@ -755,7 +755,6 @@ export function NewProjectPage() {
         ...(projectMode === 'fullstack' && backendRootDir.trim()
           ? { backend_root_dir: backendRootDir.trim() }
           : {}),
-        ...(includesBackend ? { strip_api_prefix: stripApiPrefix } : {}),
         ...(includesBackend ? { edge_cache_enabled: edgeCacheEnabled } : {}),
         ...(subdomain.trim() ? { subdomain: subdomain.trim() } : {}),
       },
@@ -768,188 +767,180 @@ export function NewProjectPage() {
   }
 
   const installation = installationQuery.data;
+  const showRepoPicker = Boolean(installation?.installed) && !useManualUrl;
   const filteredRepos = (installation?.repositories ?? []).filter((r) =>
     r.full_name.toLowerCase().includes(repoFilter.trim().toLowerCase()),
   );
+  const includesBackend = projectMode === 'backend' || projectMode === 'fullstack';
+  const parsedRepo = parseRepoInput(repoUrl);
+  const livePreviewUrl = api.appUrl(subdomain.trim() || name.trim() || 'your-project');
+  const activeVarCount = envDrafts.filter((r) => r.key.trim().length > 0).length;
+  const modeSummaryLabel =
+    projectMode === 'static'
+      ? 'Static frontend'
+      : projectMode === 'fullstack'
+        ? 'Full-stack app'
+        : 'Backend server';
+  const runtimeSummaryLabel =
+    projectMode === 'static'
+      ? 'Static hosting'
+      : projectMode === 'fullstack'
+        ? 'Static + server'
+        : 'Managed container';
 
   return (
-    <div className="max-w-2xl space-y-6">
+    <div className="space-y-6">
       <div>
         <Link
           to="/dashboard"
-          className="mb-3 inline-flex items-center text-xs text-muted hover:text-foreground"
+          className="mb-2 inline-flex items-center text-xs font-medium text-accent hover:underline"
         >
           Back to projects
         </Link>
         <PageHeader
-          title="New Project"
-          description="Select a GitHub repository to auto-detect its directories, add environment variables, and start your first deployment."
+          title="New project"
+          description="Pick a repository, check the settings, and start your first deployment."
         />
       </div>
 
-      {installation?.installed ? (
-        <Panel className="space-y-3 p-4">
-          <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
-            <div>
-              <p className="text-sm font-medium text-foreground">Import from GitHub</p>
-              <p className="text-xs text-muted">
-                Pick a repository granted to the Shipyard GitHub App, or paste any URL below.
-              </p>
-            </div>
-            {installation.installation_id != null && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="shrink-0 self-start sm:self-auto"
-                onClick={() =>
-                  openGitHubAppPopup(
-                    `https://github.com/settings/installations/${installation.installation_id}`,
-                    () =>
-                      queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
-                  )
-                }
-              >
-                Configure Repo Access
-              </Button>
-            )}
-          </div>
-
-          {installation.repositories.length > 5 && (
-            <Input
-              type="text"
-              value={repoFilter}
-              onChange={(e) => setRepoFilter(e.target.value)}
-              placeholder="Filter repositories..."
-              className="py-1.5 text-xs"
-            />
-          )}
-
-          {filteredRepos.length > 0 ? (
-            <div className="max-h-56 divide-y divide-border overflow-y-auto rounded-control border border-border bg-canvas">
-              {filteredRepos.map((repo) => (
+      <form
+        onSubmit={handleSubmit}
+        className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_17.5rem]"
+      >
+        <Panel className="divide-y divide-border">
+          {/* 1. Repository */}
+          <section className="space-y-4 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-foreground">1. Repository</h2>
+              {installation?.installed && installation.installation_id != null ? (
                 <button
-                  key={repo.full_name}
                   type="button"
-                  aria-pressed={repoUrl === repo.html_url}
-                  onClick={() => handleSelectRepo(repo)}
-                  className={cn(
-                    'flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors duration-150 hover:bg-panel',
-                    repoUrl === repo.html_url && 'bg-panel',
-                  )}
+                  onClick={() =>
+                    openGitHubAppPopup(
+                      `https://github.com/settings/installations/${installation.installation_id}`,
+                      () =>
+                        queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
+                    )
+                  }
+                  className="text-xs font-medium text-accent hover:underline"
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-foreground">
-                    <span className="truncate">{repo.full_name}</span>
-                    {repo.private && <span className="text-muted">(private)</span>}
-                  </span>
-                  <span className="inline-flex shrink-0 items-center gap-2 text-muted">
-                    <span className="font-mono">{repo.default_branch}</span>
-                    <span className="rounded border border-border-strong px-1.5 py-0.5 text-[10px]">
-                      Import
-                    </span>
-                  </span>
+                  Configure repo access
                 </button>
-              ))}
-            </div>
-          ) : (
-            <p className="text-xs text-muted">
-              {installation.repositories.length === 0
-                ? 'No repositories are selected for the GitHub App yet. Click "Configure Repo Access" to grant repositories.'
-                : 'No repositories match that filter.'}
-            </p>
-          )}
-        </Panel>
-      ) : (
-        GITHUB_APP_INSTALL_URL && (
-          <Panel className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center">
-            <div>
-              <p className="text-sm font-medium text-foreground">Enable Auto-Deploy on Push</p>
-              <p className="mt-0.5 text-xs text-muted">
-                Install the Shipyard GitHub App on your repository to automatically redeploy on
-                every push to your default branch (and to access private repos).
-              </p>
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              className="shrink-0"
-              onClick={() =>
-                openGitHubAppPopup(GITHUB_APP_INSTALL_URL, () =>
-                  queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
-                )
-              }
-            >
-              Install GitHub App
-            </Button>
-          </Panel>
-        )
-      )}
-
-      <form onSubmit={handleSubmit}>
-        <Panel className="space-y-5 p-6">
-          <div className="space-y-2">
-            <span className="block text-sm font-medium text-foreground">Project Mode</span>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Project Mode">
-              {(
-                [
-                  {
-                    value: 'static' as const,
-                    title: 'Static Frontend',
-                    detail: '24/7 on Cloudflare R2',
-                  },
-                  {
-                    value: 'backend' as const,
-                    title: 'Backend Server',
-                    detail: 'Container on Fargate Spot',
-                  },
-                  {
-                    value: 'fullstack' as const,
-                    title: 'Full-Stack App',
-                    detail: 'R2 frontend + Fargate API',
-                  },
-                ]
-              ).map((option) => {
-                const selected = projectMode === option.value;
-                return (
+              ) : (
+                GITHUB_APP_INSTALL_URL && (
                   <button
-                    key={option.value}
                     type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    onClick={() => setProjectMode(option.value)}
-                    className={cn(
-                      'rounded-control border px-3 py-2.5 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel',
-                      selected
-                        ? 'border-border-strong bg-panel text-foreground shadow-card'
-                        : 'border-border bg-canvas text-muted hover:border-border-strong hover:text-foreground',
-                    )}
+                    onClick={() =>
+                      openGitHubAppPopup(GITHUB_APP_INSTALL_URL, () =>
+                        queryClient.invalidateQueries({ queryKey: queryKeys.github.installation() }),
+                      )
+                    }
+                    className="text-xs font-medium text-accent hover:underline"
                   >
-                    <p className="text-xs font-semibold text-foreground">{option.title}</p>
-                    <p className="mt-0.5 text-[11px] text-muted">{option.detail}</p>
+                    Install GitHub App
                   </button>
-                );
-              })}
+                )
+              )}
             </div>
-          </div>
 
-          <div className="space-y-2">
-            <label htmlFor="repo-url" className="block text-sm font-medium text-foreground">
-              {projectMode === 'fullstack' ? 'Backend Repository URL' : 'GitHub Repository URL'}
-            </label>
-            <Input
-              id="repo-url"
-              type="url"
-              required
-              placeholder="https://github.com/owner/repo"
-              value={repoUrl}
-              onChange={(e) => {
-                setRepoUrl(e.target.value);
-                if (!name.trim()) {
-                  const guessed = suggestNameFromRepoUrl(e.target.value);
-                  if (guessed) setName(guessed);
-                }
-              }}
-              className="font-mono"
-            />
+            {showRepoPicker ? (
+              <div className="space-y-3">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <Input
+                    type="text"
+                    value={repoFilter}
+                    onChange={(e) => setRepoFilter(e.target.value)}
+                    placeholder="Filter repositories..."
+                    aria-label="Filter repositories"
+                    className="flex-1 text-xs"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    className="shrink-0 text-xs"
+                    onClick={() => setUseManualUrl(true)}
+                  >
+                    Paste a URL instead
+                  </Button>
+                </div>
+
+                {filteredRepos.length > 0 ? (
+                  <div className="max-h-60 divide-y divide-border overflow-y-auto rounded-control border border-border bg-panel">
+                    {filteredRepos.map((repo) => {
+                      const selected = repoUrl === repo.html_url;
+                      return (
+                        <button
+                          key={repo.full_name}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => handleSelectRepo(repo)}
+                          className={cn(
+                            'flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-xs transition-colors duration-150',
+                            selected ? 'bg-accent/[0.08]' : 'bg-panel hover:bg-canvas',
+                          )}
+                        >
+                          <span className="inline-flex min-w-0 items-center gap-2.5 truncate font-mono text-foreground">
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                'h-4 w-4 shrink-0 rounded-full bg-panel transition-colors duration-150',
+                                selected
+                                  ? 'border-[5px] border-accent'
+                                  : 'border border-border-strong',
+                              )}
+                            />
+                            <span className="truncate">{repo.full_name}</span>
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-3 text-muted">
+                            <span>{repo.private ? 'Private' : 'Public'}</span>
+                            <span className="font-mono">{repo.default_branch}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted">
+                    {installation?.repositories.length === 0
+                      ? 'No repositories are selected for the GitHub App yet. Click "Configure repo access" to grant repositories.'
+                      : 'No repositories match that filter.'}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <label htmlFor="repo-url" className="block text-xs font-medium text-foreground">
+                  {projectMode === 'fullstack' ? 'Backend Repository URL' : 'GitHub Repository URL'}
+                </label>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <Input
+                    id="repo-url"
+                    type="url"
+                    required
+                    placeholder="https://github.com/owner/repo"
+                    value={repoUrl}
+                    onChange={(e) => {
+                      setRepoUrl(e.target.value);
+                      if (!name.trim()) {
+                        const guessed = suggestNameFromRepoUrl(e.target.value);
+                        if (guessed) setName(guessed);
+                      }
+                    }}
+                    className="flex-1 font-mono"
+                  />
+                  {installation?.installed && (
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="shrink-0 text-xs"
+                      onClick={() => setUseManualUrl(false)}
+                    >
+                      Choose from GitHub
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {inspectMutation.isPending && (
               <p className="text-xs text-muted">Inspecting repository directories...</p>
@@ -974,140 +965,247 @@ export function NewProjectPage() {
                 </Button>
               </Alert>
             )}
-          </div>
 
-          {inspection && (
-            <div className="space-y-3 rounded-control border border-border bg-canvas p-4">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-foreground">Detected Directories</span>
-                <span className="font-mono text-muted">branch: {inspection.branch}</span>
-              </div>
+            {inspection && (
+              <div className="space-y-3 rounded-control border border-border bg-canvas p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-foreground">Detected Directories</span>
+                  <span className="font-mono text-muted">branch: {inspection.branch}</span>
+                </div>
 
-              <div className="space-y-1.5">
-                <button
-                  type="button"
-                  aria-pressed={rootDir === ''}
-                  onClick={() => setRootDir('')}
-                  className={cn(
-                    'flex w-full items-center justify-between rounded-control border px-3 py-2 text-left text-xs transition-colors duration-150',
-                    rootDir === ''
-                      ? 'border-border-strong bg-panel text-foreground'
-                      : 'border-border bg-panel/60 text-muted hover:text-foreground',
-                  )}
-                >
-                  <span className="font-mono">/ (repository root)</span>
-                  <span className="flex items-center gap-2">
-                    <span className="text-muted">
-                      {inspection.root_has_dockerfile
-                        ? 'Dockerfile'
-                        : inspection.root_deployable
-                          ? inspection.root_lockfiles.join(', ') || 'Deployable'
-                          : 'Not directly deployable'}
-                    </span>
-                    {rootDir === '' && <span className="font-medium text-accent">Selected</span>}
-                  </span>
-                </button>
-
-                {inspection.directories.map((dir) => (
+                <div className="space-y-1.5">
                   <button
-                    key={dir.path}
                     type="button"
-                    aria-pressed={rootDir === dir.path}
-                    onClick={() => setRootDir(dir.path)}
+                    aria-pressed={rootDir === ''}
+                    onClick={() => setRootDir('')}
                     className={cn(
                       'flex w-full items-center justify-between rounded-control border px-3 py-2 text-left text-xs transition-colors duration-150',
-                      rootDir === dir.path
+                      rootDir === ''
                         ? 'border-border-strong bg-panel text-foreground'
                         : 'border-border bg-panel/60 text-muted hover:text-foreground',
                     )}
                   >
-                    <span className="font-mono">/{dir.path}</span>
+                    <span className="font-mono">/ (repository root)</span>
                     <span className="flex items-center gap-2">
                       <span className="text-muted">
-                        {dir.manifests.length > 0
-                          ? dir.manifests.join(', ')
-                          : (dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest'))}
+                        {inspection.root_has_dockerfile
+                          ? 'Dockerfile'
+                          : inspection.root_deployable
+                            ? inspection.root_lockfiles.join(', ') || 'Deployable'
+                            : 'Not directly deployable'}
                       </span>
-                      {rootDir === dir.path && (
-                        <span className="font-medium text-accent">Selected</span>
-                      )}
+                      {rootDir === '' && <span className="font-medium text-accent">Selected</span>}
                     </span>
                   </button>
-                ))}
+
+                  {inspection.directories.map((dir) => (
+                    <button
+                      key={dir.path}
+                      type="button"
+                      aria-pressed={rootDir === dir.path}
+                      onClick={() => setRootDir(dir.path)}
+                      className={cn(
+                        'flex w-full items-center justify-between rounded-control border px-3 py-2 text-left text-xs transition-colors duration-150',
+                        rootDir === dir.path
+                          ? 'border-border-strong bg-panel text-foreground'
+                          : 'border-border bg-panel/60 text-muted hover:text-foreground',
+                      )}
+                    >
+                      <span className="font-mono">/{dir.path}</span>
+                      <span className="flex items-center gap-2">
+                        <span className="text-muted">
+                          {dir.manifests.length > 0
+                            ? dir.manifests.join(', ')
+                            : (dir.runtime ?? (dir.deployable ? 'Deployable' : 'No manifest'))}
+                        </span>
+                        {rootDir === dir.path && (
+                          <span className="font-medium text-accent">Selected</span>
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                {selectedRootUndeployable && (
+                  <Alert variant="warning">
+                    {hasDeployableSubdirs
+                      ? 'The selected root directory is not directly deployable (no Dockerfile, package.json, requirements.txt, or pyproject.toml found). Select one of the deployable directories above to continue.'
+                      : 'No deployable directory was detected in this repository. Add a Dockerfile, package.json, requirements.txt, or pyproject.toml to deploy.'}
+                  </Alert>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* 2. Project type */}
+          <section className="space-y-3 p-6">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-foreground">2. Project type</h2>
+              <p className="text-xs text-muted">
+                Choose carefully. Project mode cannot be changed after the project is created.
+              </p>
+            </div>
+
+            <div
+              className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+              role="radiogroup"
+              aria-label="Project type"
+            >
+              {(
+                [
+                  {
+                    value: 'static' as const,
+                    title: 'Static frontend',
+                    detail: '24/7 static site hosting',
+                  },
+                  {
+                    value: 'backend' as const,
+                    title: 'Backend server',
+                    detail: 'Long-running server app',
+                  },
+                  {
+                    value: 'fullstack' as const,
+                    title: 'Full-stack app',
+                    detail: 'Frontend and backend on one URL',
+                  },
+                ]
+              ).map((option) => {
+                const selected = projectMode === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setProjectMode(option.value)}
+                    className={cn(
+                      'rounded-control border px-3.5 py-3 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel',
+                      selected
+                        ? 'border-accent bg-accent/[0.08] text-foreground'
+                        : 'border-border bg-panel text-muted hover:border-border-strong hover:text-foreground',
+                    )}
+                  >
+                    <p className="text-xs font-semibold text-foreground">{option.title}</p>
+                    <p className="mt-0.5 text-[11px] text-muted">{option.detail}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 3. Settings */}
+          <section className="space-y-4 p-6">
+            <h2 className="text-base font-semibold text-foreground">3. Settings</h2>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <label htmlFor="project-name" className="block text-xs font-medium text-foreground">
+                  Project name
+                </label>
+                <Input
+                  id="project-name"
+                  type="text"
+                  required
+                  placeholder="la-crosta"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
               </div>
 
-              {selectedRootUndeployable && (
-                <Alert variant="warning">
-                  {hasDeployableSubdirs
-                    ? 'The selected root directory is not directly deployable (no Dockerfile, package.json, requirements.txt, or pyproject.toml found). Select one of the deployable directories above to continue.'
-                    : 'No deployable directory was detected in this repository. Add a Dockerfile, package.json, requirements.txt, or pyproject.toml to deploy.'}
-                </Alert>
-              )}
-            </div>
-          )}
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="custom-subdomain"
+                  className="block text-xs font-medium text-foreground"
+                >
+                  Custom subdomain <span className="font-normal text-muted">(optional)</span>
+                </label>
+                <Input
+                  id="custom-subdomain"
+                  type="text"
+                  placeholder="my-app"
+                  value={subdomain}
+                  onChange={(e) => setSubdomain(e.target.value.toLowerCase())}
+                  className="font-mono"
+                />
+              </div>
 
-          <div className="space-y-2">
-            <label htmlFor="project-name" className="block text-sm font-medium text-foreground">
-              Project Name
-            </label>
-            <Input
-              id="project-name"
-              type="text"
-              required
-              placeholder="orders-api"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-            <p className="text-xs text-muted">
-              Live URL:{' '}
-              <code className="font-mono text-foreground">
-                {api.appUrl(name.trim() || 'your-project')}
-              </code>
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <label
-                htmlFor="default-branch"
-                className="block text-sm font-medium text-foreground"
-              >
-                Default Branch
-              </label>
-              <Input
-                id="default-branch"
-                type="text"
-                value={branch}
-                onChange={(e) => setBranch(e.target.value)}
-                className="font-mono"
-              />
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="default-branch"
+                  className="block text-xs font-medium text-foreground"
+                >
+                  Default branch
+                </label>
+                <Input
+                  id="default-branch"
+                  type="text"
+                  value={branch}
+                  onChange={(e) => setBranch(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
             </div>
 
-            <div className="space-y-2">
-              <label htmlFor="root-dir" className="block text-sm font-medium text-foreground">
-                Root Directory <span className="font-normal text-muted">(optional)</span>
-              </label>
-              <Input
-                id="root-dir"
-                type="text"
-                placeholder="apps/api"
-                value={rootDir}
-                onChange={(e) => setRootDir(e.target.value)}
-                className="font-mono"
-              />
-            </div>
-          </div>
+            {projectMode === 'backend' && (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="root-dir" className="block text-xs font-medium text-foreground">
+                    Root directory <span className="font-normal text-muted">(optional)</span>
+                  </label>
+                  <Input
+                    id="root-dir"
+                    type="text"
+                    placeholder="apps/api"
+                    value={rootDir}
+                    onChange={(e) => setRootDir(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+              </div>
+            )}
 
-          {(projectMode === 'static' || projectMode === 'fullstack') && (
-            <div className="space-y-4 rounded-control border border-border bg-canvas p-4">
-              <p className="text-xs font-semibold text-foreground">Static Frontend Configuration</p>
-              {projectMode === 'fullstack' && (
+            {projectMode === 'static' && (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="root-dir" className="block text-xs font-medium text-foreground">
+                    Root directory <span className="font-normal text-muted">(optional)</span>
+                  </label>
+                  <Input
+                    id="root-dir"
+                    type="text"
+                    placeholder="apps/web"
+                    value={rootDir}
+                    onChange={(e) => setRootDir(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="frontend-build-output"
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    Build output directory <span className="font-normal text-muted">(optional)</span>
+                  </label>
+                  <Input
+                    id="frontend-build-output"
+                    type="text"
+                    placeholder="dist"
+                    value={frontendBuildOutput}
+                    onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+              </div>
+            )}
+
+            {projectMode === 'fullstack' && (
+              <div className="space-y-4">
                 <div className="space-y-1.5">
                   <label
                     htmlFor="frontend-repo-url"
                     className="block text-xs font-medium text-foreground"
                   >
-                    Frontend Repository URL{' '}
+                    Frontend repository URL{' '}
                     <span className="font-normal text-muted">(optional for monorepo)</span>
                   </label>
                   <Input
@@ -1119,134 +1217,105 @@ export function NewProjectPage() {
                     className="font-mono text-xs"
                   />
                 </div>
-              )}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="frontend-root-dir"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    Frontend Root Directory{' '}
-                    <span className="font-normal text-muted">(optional)</span>
-                  </label>
-                  <Input
-                    id="frontend-root-dir"
-                    type="text"
-                    placeholder="apps/web"
-                    value={frontendRootDir}
-                    onChange={(e) => setFrontendRootDir(e.target.value)}
-                    className="font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="frontend-build-output"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    Build Output Directory{' '}
-                    <span className="font-normal text-muted">(optional)</span>
-                  </label>
-                  <Input
-                    id="frontend-build-output"
-                    type="text"
-                    placeholder="dist"
-                    value={frontendBuildOutput}
-                    onChange={(e) => setFrontendBuildOutput(e.target.value)}
-                    className="font-mono text-xs"
-                  />
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="frontend-root-dir"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Frontend root directory{' '}
+                      <span className="font-normal text-muted">(optional)</span>
+                    </label>
+                    <Input
+                      id="frontend-root-dir"
+                      type="text"
+                      placeholder="apps/web"
+                      value={frontendRootDir}
+                      onChange={(e) => setFrontendRootDir(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="backend-root-dir"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Backend root directory{' '}
+                      <span className="font-normal text-muted">(optional)</span>
+                    </label>
+                    <Input
+                      id="backend-root-dir"
+                      type="text"
+                      placeholder="apps/api"
+                      value={backendRootDir}
+                      onChange={(e) => setBackendRootDir(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="frontend-build-output"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Build output directory{' '}
+                      <span className="font-normal text-muted">(optional)</span>
+                    </label>
+                    <Input
+                      id="frontend-build-output"
+                      type="text"
+                      placeholder="dist"
+                      value={frontendBuildOutput}
+                      onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
                 </div>
               </div>
-              {projectMode === 'fullstack' && (
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="backend-root-dir"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    Backend Root Directory{' '}
-                    <span className="font-normal text-muted">(optional)</span>
-                  </label>
-                  <Input
-                    id="backend-root-dir"
-                    type="text"
-                    placeholder="apps/api"
-                    value={backendRootDir}
-                    onChange={(e) => setBackendRootDir(e.target.value)}
-                    className="font-mono text-xs"
-                  />
-                </div>
-              )}
-            </div>
-          )}
+            )}
+          </section>
 
-          <div className="space-y-1.5">
-            <label htmlFor="custom-subdomain" className="block text-sm font-medium text-foreground">
-              Custom Subdomain <span className="font-normal text-muted">(optional)</span>
-            </label>
-            <Input
-              id="custom-subdomain"
-              type="text"
-              placeholder="my-app"
-              value={subdomain}
-              onChange={(e) => setSubdomain(e.target.value.toLowerCase())}
-              className="font-mono"
-            />
-          </div>
+          {/* 4. API routing (backend & fullstack only) */}
+          {includesBackend && (
+            <section className="space-y-3 p-6">
+              <h2 className="text-base font-semibold text-foreground">4. API routing</h2>
 
-          {(projectMode === 'backend' || projectMode === 'fullstack') && (
-            <div className="space-y-3 rounded-control border border-border bg-canvas p-4">
               <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
                 <input
                   type="checkbox"
                   checked={edgeCacheEnabled}
                   onChange={(e) => setEdgeCacheEnabled(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+                  className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel"
                 />
                 <span>
                   <span className="block font-semibold text-foreground">
-                    Enable edge caching for GET /api/* responses
+                    Cache GET API responses
                   </span>
-                  <span className="block text-muted">
-                    Caches GET API responses at the edge by default to reduce backend wakes and
-                    latency. Uncheck to opt out.
+                  <span className="mt-0.5 block text-muted">
+                    On by default to make responses faster and reduce overall limit consumption.
+                    Uncheck to turn off.
                   </span>
                 </span>
               </label>
 
               {edgeCacheEnabled && (
-                <Alert variant="warning" role="note">
-                  Edge caching is on by default for GET /api/* routes. Return{' '}
-                  <code className="font-mono">Cache-Control: private, no-store</code> on
-                  user-specific or sensitive endpoints—or turn this toggle off—to avoid serving
-                  cached responses across requests.
-                </Alert>
+                <div className="sm:pl-6">
+                  <Alert variant="warning" role="note">
+                    Caching is on by default for GET /api/* routes. It can cause old or shared data
+                    in responses for private or live routes. Return{' '}
+                    <code className="font-mono">Cache-Control: private, no-store</code> on those
+                    routes, or turn this off.
+                  </Alert>
+                </div>
               )}
-
-              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
-                <input
-                  type="checkbox"
-                  checked={stripApiPrefix}
-                  onChange={(e) => setStripApiPrefix(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
-                />
-                <span>
-                  <span className="block font-medium text-foreground">
-                    Strip /api prefix when forwarding to backend
-                  </span>
-                  <span className="block text-muted">
-                    Leave off if your server routes already start with{' '}
-                    <code className="font-mono">/api</code>.
-                  </span>
-                </span>
-              </label>
-            </div>
+            </section>
           )}
 
-          <div className="space-y-3 border-t border-border pt-4">
+          {/* 5. Environment variables */}
+          <section className="space-y-3 p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm font-medium text-foreground">Environment Variables</span>
-                <span className="text-xs text-muted">(optional)</span>
-              </div>
+              <h2 className="text-base font-semibold text-foreground">
+                {includesBackend ? '5.' : '4.'} Environment variables
+              </h2>
               <div className="flex items-center gap-2">
                 <input
                   ref={fileInputRef}
@@ -1268,14 +1337,14 @@ export function NewProjectPage() {
                   size="sm"
                   onClick={() => setEnvDrafts((prev) => [...prev, createDraftRow()])}
                 >
-                  Add Variable
+                  Add variable
                 </Button>
               </div>
             </div>
 
             {envDrafts.length === 0 ? (
               <p className="text-xs text-muted">
-                Add production secrets or paste{' '}
+                Optional. Add production secrets or paste{' '}
                 <code className="font-mono text-foreground">.env</code> lines before your first
                 build starts.
               </p>
@@ -1354,23 +1423,78 @@ export function NewProjectPage() {
                 })}
               </div>
             )}
-          </div>
-
-          <div className="flex items-center justify-end gap-3 border-t border-border pt-4">
-            <Link to="/dashboard" className={buttonVariants({ variant: 'secondary', size: 'md' })}>
-              Cancel
-            </Link>
-            <Button
-              type="submit"
-              variant="primary"
-              size="md"
-              disabled={createMutation.isPending || selectedRootUndeployable}
-              aria-busy={createMutation.isPending}
-            >
-              {createMutation.isPending ? 'Starting Deployment...' : 'Start Deployment'}
-            </Button>
-          </div>
+          </section>
         </Panel>
+
+        {/* Sticky summary card */}
+        <aside className="lg:sticky lg:top-20">
+          <div className="overflow-hidden rounded-card border border-border bg-panel shadow-card">
+            <div className="bg-foreground px-4 py-4 text-panel">
+              <p className="text-[11px] text-panel/70">Your app will be live at</p>
+              <p className="mt-1 break-all font-mono text-sm font-medium leading-snug text-panel">
+                {livePreviewUrl}
+              </p>
+            </div>
+
+            <dl className="divide-y divide-border px-4 text-xs">
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <dt className="text-muted">Repository</dt>
+                <dd className="truncate font-medium text-foreground">
+                  {parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}` : 'Not selected'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <dt className="text-muted">Branch</dt>
+                <dd className="font-mono font-medium text-foreground">{branch.trim() || 'main'}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <dt className="text-muted">Type</dt>
+                <dd className="font-medium text-foreground">{modeSummaryLabel}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <dt className="text-muted">Hosting</dt>
+                <dd className="font-medium text-foreground">{runtimeSummaryLabel}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <dt className="text-muted">Variables</dt>
+                <dd className="font-mono font-medium tabular-nums text-foreground">
+                  {activeVarCount}
+                </dd>
+              </div>
+              {includesBackend && (
+                <div className="flex items-center justify-between gap-3 py-2.5">
+                  <dt className="text-muted">Edge caching</dt>
+                  <dd className="font-medium text-foreground">
+                    {edgeCacheEnabled ? 'On' : 'Off'}
+                  </dd>
+                </div>
+              )}
+            </dl>
+
+            <div className="space-y-2 border-t border-border p-4">
+              <Button
+                type="submit"
+                variant="primary"
+                size="md"
+                className="w-full"
+                disabled={createMutation.isPending || selectedRootUndeployable}
+                aria-busy={createMutation.isPending}
+              >
+                {createMutation.isPending ? 'Starting Deployment...' : 'Start deployment'}
+              </Button>
+              <Link
+                to="/dashboard"
+                className={buttonVariants({
+                  variant: 'secondary',
+                  size: 'md',
+                  className: 'w-full',
+                })}
+              >
+                Cancel
+              </Link>
+            </div>
+          </div>
+        </aside>
       </form>
     </div>
   );

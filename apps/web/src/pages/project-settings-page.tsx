@@ -168,9 +168,6 @@ export function ProjectSettingsPage() {
       default_branch: defaultBranch.trim() || project.default_branch,
       root_dir: rootDir.trim() ? rootDir.trim() : null,
     };
-    if (projectMode !== (project.project_mode ?? 'backend')) {
-      payload.project_mode = projectMode;
-    }
     const nextFeRepo = frontendRepoUrl.trim() || null;
     if (nextFeRepo !== (project.frontend_repo_url ?? null)) {
       payload.frontend_repo_url = nextFeRepo;
@@ -274,41 +271,43 @@ export function ProjectSettingsPage() {
               />
             </div>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="settings-root-dir"
-                className="block text-sm font-medium text-foreground"
-              >
-                Root Directory
-              </label>
-              <div className="flex gap-2">
-                <Input
-                  id="settings-root-dir"
-                  type="text"
-                  placeholder="(repository root)"
-                  value={rootDir}
-                  onChange={(e) => setRootDir(e.target.value)}
-                  className="flex-1 font-mono"
-                />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={inspectMutation.isPending}
-                  aria-busy={inspectMutation.isPending}
-                  onClick={() =>
-                    inspectMutation.mutate({
-                      repo_url: project.repo_url,
-                      branch: defaultBranch.trim() || undefined,
-                    })
-                  }
+            {projectMode !== 'fullstack' && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="settings-root-dir"
+                  className="block text-sm font-medium text-foreground"
                 >
-                  {inspectMutation.isPending ? 'Inspecting…' : 'Inspect'}
-                </Button>
+                  Root Directory
+                </label>
+                <div className="flex gap-2">
+                  <Input
+                    id="settings-root-dir"
+                    type="text"
+                    placeholder="(repository root)"
+                    value={rootDir}
+                    onChange={(e) => setRootDir(e.target.value)}
+                    className="flex-1 font-mono"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={inspectMutation.isPending}
+                    aria-busy={inspectMutation.isPending}
+                    onClick={() =>
+                      inspectMutation.mutate({
+                        repo_url: project.repo_url,
+                        branch: defaultBranch.trim() || undefined,
+                      })
+                    }
+                  >
+                    {inspectMutation.isPending ? 'Inspecting…' : 'Inspect'}
+                  </Button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
-          {inspection && (
+          {projectMode !== 'fullstack' && inspection && (
             <div className="space-y-1.5 rounded-control border border-border bg-canvas p-3">
               <button
                 type="button"
@@ -355,19 +354,24 @@ export function ProjectSettingsPage() {
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <label htmlFor="settings-mode" className="block text-sm font-medium text-foreground">
-                Project Mode
+              <label htmlFor="settings-mode" className="block text-sm font-medium text-muted">
+                Project Mode (locked)
               </label>
-              <select
+              <Input
                 id="settings-mode"
-                value={projectMode}
-                onChange={(e) => setProjectMode(e.target.value as ProjectMode)}
-                className="w-full rounded-control border border-border-strong bg-panel px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel"
-              >
-                <option value="static">Static Frontend (R2)</option>
-                <option value="backend">Backend Server (Fargate)</option>
-                <option value="fullstack">Full-Stack (R2 + Fargate)</option>
-              </select>
+                type="text"
+                disabled
+                value={
+                  projectMode === 'static'
+                    ? 'Static Frontend'
+                    : projectMode === 'fullstack'
+                      ? 'Full-Stack'
+                      : 'Backend Server'
+                }
+              />
+              <p className="text-[11px] text-muted">
+                Project mode cannot be changed after creation.
+              </p>
             </div>
             <div className="space-y-1.5">
               <label
@@ -387,27 +391,44 @@ export function ProjectSettingsPage() {
             </div>
           </div>
 
-          {(projectMode === 'static' || projectMode === 'fullstack') && (
+          {projectMode === 'static' && (
+            <div className="space-y-1.5">
+              <label
+                htmlFor="settings-frontend-output"
+                className="block text-sm font-medium text-foreground"
+              >
+                Build Output Directory <span className="font-normal text-muted">(optional)</span>
+              </label>
+              <Input
+                id="settings-frontend-output"
+                type="text"
+                placeholder="dist (auto-detected)"
+                value={frontendBuildOutput}
+                onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+          )}
+
+          {projectMode === 'fullstack' && (
             <div className="space-y-4 rounded-control border border-border bg-canvas p-4">
-              <p className="text-xs font-semibold text-foreground">Static Frontend Settings</p>
-              {projectMode === 'fullstack' && (
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="settings-frontend-repo"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    Frontend Repository URL
-                  </label>
-                  <Input
-                    id="settings-frontend-repo"
-                    type="url"
-                    placeholder="Leave blank for monorepo"
-                    value={frontendRepoUrl}
-                    onChange={(e) => setFrontendRepoUrl(e.target.value)}
-                    className="font-mono text-xs"
-                  />
-                </div>
-              )}
+              <p className="text-xs font-semibold text-foreground">Full-Stack Configuration</p>
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="settings-frontend-repo"
+                  className="block text-xs font-medium text-foreground"
+                >
+                  Frontend Repository URL
+                </label>
+                <Input
+                  id="settings-frontend-repo"
+                  type="url"
+                  placeholder="Leave blank for monorepo"
+                  value={frontendRepoUrl}
+                  onChange={(e) => setFrontendRepoUrl(e.target.value)}
+                  className="font-mono text-xs"
+                />
+              </div>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label
@@ -427,24 +448,6 @@ export function ProjectSettingsPage() {
                 </div>
                 <div className="space-y-1.5">
                   <label
-                    htmlFor="settings-frontend-output"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    Build Output Directory
-                  </label>
-                  <Input
-                    id="settings-frontend-output"
-                    type="text"
-                    placeholder="dist"
-                    value={frontendBuildOutput}
-                    onChange={(e) => setFrontendBuildOutput(e.target.value)}
-                    className="font-mono text-xs"
-                  />
-                </div>
-              </div>
-              {projectMode === 'fullstack' && (
-                <div className="space-y-1.5">
-                  <label
                     htmlFor="settings-backend-root"
                     className="block text-xs font-medium text-foreground"
                   >
@@ -459,7 +462,23 @@ export function ProjectSettingsPage() {
                     className="font-mono text-xs"
                   />
                 </div>
-              )}
+              </div>
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="settings-frontend-output"
+                  className="block text-xs font-medium text-foreground"
+                >
+                  Build Output Directory
+                </label>
+                <Input
+                  id="settings-frontend-output"
+                  type="text"
+                  placeholder="dist (auto-detected)"
+                  value={frontendBuildOutput}
+                  onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                  className="font-mono text-xs"
+                />
+              </div>
             </div>
           )}
 
@@ -474,41 +493,43 @@ export function ProjectSettingsPage() {
                 />
                 <span>
                   <span className="block font-semibold text-foreground">
-                    Enable edge caching for GET /api/* responses
+                    Cache GET API responses
                   </span>
                   <span className="block text-muted">
-                    Opt-out caching at the edge. Uncheck to send every GET request directly to
-                    Fargate.
+                    On by default to make responses faster and reduce overall limit consumption.
+                    Uncheck to turn off.
                   </span>
                 </span>
               </label>
 
               {edgeCacheEnabled && (
                 <Alert variant="warning" role="note">
-                  Edge caching is enabled by default. Send{' '}
-                  <code className="font-mono">Cache-Control: private, no-store</code> on
-                  user-specific or sensitive routes—or disable this toggle—to avoid leaking cached
-                  responses across users.
+                  Caching is on by default for GET /api/* routes. It can cause old or shared data
+                  in responses for private or live routes. Return{' '}
+                  <code className="font-mono">Cache-Control: private, no-store</code> on those
+                  routes, or turn this off.
                 </Alert>
               )}
 
-              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
-                <input
-                  type="checkbox"
-                  checked={stripApiPrefix}
-                  onChange={(e) => setStripApiPrefix(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
-                />
-                <span>
-                  <span className="block font-medium text-foreground">
-                    Strip /api prefix when forwarding to backend
+              {projectMode === 'fullstack' && (
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={stripApiPrefix}
+                    onChange={(e) => setStripApiPrefix(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+                  />
+                  <span>
+                    <span className="block font-medium text-foreground">
+                      Strip /api prefix when forwarding to backend
+                    </span>
+                    <span className="block text-muted">
+                      Leave off if your backend routes already start with{' '}
+                      <code className="font-mono">/api</code>.
+                    </span>
                   </span>
-                  <span className="block text-muted">
-                    Leave off if your backend routes already start with{' '}
-                    <code className="font-mono">/api</code>.
-                  </span>
-                </span>
-              </label>
+                </label>
+              )}
             </div>
           )}
 

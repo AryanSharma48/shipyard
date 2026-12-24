@@ -325,7 +325,7 @@ export function ProjectBuildsPage() {
               </div>
               <div className="sm:col-span-2">
                 <dt className="text-muted">
-                  {selected.build_target === 'frontend' ? 'R2 Artifact Prefix' : 'ECR Image Digest'}
+                  {selected.build_target === 'frontend' ? 'Static Asset Path' : 'ECR Image Digest'}
                 </dt>
                 <dd className="mt-0.5 flex items-center gap-2">
                   <span className="truncate font-mono text-foreground">
@@ -348,7 +348,7 @@ export function ProjectBuildsPage() {
                         navigator.clipboard.writeText(value);
                         toast.success(
                           selected.build_target === 'frontend'
-                            ? 'R2 artifact prefix copied.'
+                            ? 'Static asset path copied.'
                             : 'Image digest copied.',
                         );
                       }}

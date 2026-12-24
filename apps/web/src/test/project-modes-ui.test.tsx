@@ -118,8 +118,16 @@ describe('Project modes web UI', () => {
 
     wrap(<NewProjectPage />);
 
-    // Edge cache warning is shown by default when backend is included
-    expect(screen.getByText(/Edge caching is on by default/i)).toBeInTheDocument();
+    // Numbered sections and sticky summary card are rendered
+    expect(screen.getByRole('heading', { name: '1. Repository' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '2. Project type' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '3. Settings' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '4. API routing' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '5. Environment variables' })).toBeInTheDocument();
+    expect(screen.getByText('Your app will be live at')).toBeInTheDocument();
+
+    // Caching warning is shown by default when backend is included
+    expect(screen.getByText(/Caching is on by default/i)).toBeInTheDocument();
 
     // Switch to Full-Stack mode
     await user.click(screen.getByRole('radio', { name: /Full-Stack App/i }));
@@ -134,9 +142,9 @@ describe('Project modes web UI', () => {
           project_mode: 'fullstack',
           frontend_repo_url: 'https://github.com/acme/shop-web',
           edge_cache_enabled: true,
-          strip_api_prefix: false,
         }),
       );
+      expect(screen.queryByLabelText(/Strip \/api prefix/i)).not.toBeInTheDocument();
       expect(buildSpy).toHaveBeenCalledWith('proj-fs', { target: 'frontend' });
       expect(buildSpy).toHaveBeenCalledWith('proj-fs', { target: 'backend' });
     });
@@ -152,10 +160,16 @@ describe('Project modes web UI', () => {
     });
 
     wrap(<NewProjectPage />);
-    expect(screen.getByText(/Edge caching is on by default/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Project mode cannot be changed after the project is created/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Caching is on by default/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('radio', { name: /Static Frontend/i }));
-    expect(screen.queryByText(/Edge caching is on by default/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Caching is on by default/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Frontend Root Directory/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Root Directory/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Build Output Directory/i)).toBeInTheDocument();
   });
 
   it('opts out of edge caching and enables strip_api_prefix in settings', async () => {
@@ -169,9 +183,10 @@ describe('Project modes web UI', () => {
 
     wrap(<ProjectSettingsPage />);
 
-    const cacheCheckbox = await screen.findByLabelText(/Enable edge caching/i);
+    const cacheCheckbox = await screen.findByLabelText(/Cache GET API responses/i);
+    expect(screen.getByLabelText(/Project Mode \(locked\)/i)).toBeDisabled();
     await user.click(cacheCheckbox);
-    expect(screen.queryByText(/Edge caching is enabled by default/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Caching is on by default/i)).not.toBeInTheDocument();
 
     await user.click(screen.getByLabelText(/Strip \/api prefix/i));
     await user.click(screen.getByRole('button', { name: /Save Changes/i }));
@@ -215,7 +230,7 @@ describe('Project modes web UI', () => {
 
     wrap(<ProjectBuildsPage />);
 
-    expect(await screen.findByText('R2 Artifact Prefix')).toBeInTheDocument();
+    expect(await screen.findByText('Static Asset Path')).toBeInTheDocument();
     expect(screen.getByText('proj-fs/b-fe/')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Build frontend/i }));
