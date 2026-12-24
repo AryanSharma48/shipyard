@@ -1,6 +1,7 @@
 use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
 use crate::models::normalize_root_dir;
+use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -258,8 +259,89 @@ pub enum DetectedRuntime {
     Python(PythonProjectConfig),
 }
 
+enum PackageJsonHosting {
+    Static(&'static str),
+    Server,
+    Ambiguous,
+}
+
+fn classify_package_json_hosting(pkg_json: &str) -> PackageJsonHosting {
+    let Ok(json) = serde_json::from_str::<Value>(pkg_json) else {
+        return PackageJsonHosting::Ambiguous;
+    };
+    if !json.is_object() {
+        return PackageJsonHosting::Ambiguous;
+    }
+    if let Some(out) = detect_static_output_dir_from_value(&json) {
+        return PackageJsonHosting::Static(out);
+    }
+
+    let has_build = json
+        .get("scripts")
+        .and_then(|v| v.as_object())
+        .and_then(|s| s.get("build"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_build {
+        return PackageJsonHosting::Server;
+    }
+
+    let has_dep = |name: &str| {
+        json.get("dependencies").and_then(|d| d.get(name)).is_some()
+            || json
+                .get("devDependencies")
+                .and_then(|d| d.get(name))
+                .is_some()
+    };
+
+    // Static bundlers that also define a non-dev `start` script (e.g. `serve -s dist`) or `main`
+    // may be either a static SPA or a custom server — prompt the user instead of guessing.
+    // Next.js repos without `next start` (e.g. `output: 'export'` static exports) are also ambiguous.
+    let raw_start = json
+        .get("scripts")
+        .and_then(|v| v.as_object())
+        .and_then(|s| s.get("start"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if has_dep("next") {
+        let uses_next_start =
+            raw_start.is_some_and(|s| s == "next start" || s.starts_with("next start "));
+        return if uses_next_start {
+            PackageJsonHosting::Server
+        } else {
+            PackageJsonHosting::Ambiguous
+        };
+    }
+
+    let has_ssr_framework = has_dep("nuxt")
+        || has_dep("@sveltejs/kit")
+        || has_dep("@remix-run/node")
+        || has_dep("@remix-run/serve")
+        || has_dep("@react-router/serve");
+    if !has_ssr_framework {
+        if has_dep("astro") {
+            let has_ssr_adapter = has_dep("@astrojs/node")
+                || has_dep("@astrojs/vercel")
+                || has_dep("@astrojs/cloudflare")
+                || has_dep("@astrojs/netlify");
+            if !has_ssr_adapter {
+                return PackageJsonHosting::Ambiguous;
+            }
+        } else if has_dep("react-scripts") || has_dep("vite") || has_dep("parcel") {
+            return PackageJsonHosting::Ambiguous;
+        }
+    }
+
+    PackageJsonHosting::Server
+}
+
 fn detect_static_output_dir(pkg_json: &str) -> Option<&'static str> {
     let json: Value = serde_json::from_str(pkg_json).ok()?;
+    detect_static_output_dir_from_value(&json)
+}
+
+fn detect_static_output_dir_from_value(json: &Value) -> Option<&'static str> {
     let scripts = json.get("scripts").and_then(|v| v.as_object())?;
     let has_build = scripts
         .get("build")
@@ -339,6 +421,12 @@ pub struct DetectedDirectory {
     pub lockfiles: Vec<String>,
     pub manifests: Vec<String>,
     pub deployable: bool,
+    #[serde(default)]
+    pub is_static: Option<bool>,
+    #[serde(default)]
+    pub build_output_dir: Option<String>,
+    #[serde(default)]
+    pub runtime_ambiguous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +436,14 @@ pub struct RepoInspection {
     pub root_has_dockerfile: bool,
     pub root_lockfiles: Vec<String>,
     pub root_deployable: bool,
+    #[serde(default)]
+    pub root_runtime: Option<String>,
+    #[serde(default)]
+    pub root_is_static: Option<bool>,
+    #[serde(default)]
+    pub root_build_output_dir: Option<String>,
+    #[serde(default)]
+    pub root_runtime_ambiguous: bool,
     pub needs_root_dir_selection: bool,
     pub suggested_root_dir: Option<String>,
     pub directories: Vec<DetectedDirectory>,
@@ -401,6 +497,10 @@ fn inspect_dir_files(path: &str, file_names: &BTreeSet<String>) -> DetectedDirec
     };
 
     let deployable = runtime.is_some();
+    let is_static = match runtime.as_deref() {
+        Some("dockerfile") | Some("python") => Some(false),
+        _ => None,
+    };
     DetectedDirectory {
         path: path.to_string(),
         runtime,
@@ -408,6 +508,9 @@ fn inspect_dir_files(path: &str, file_names: &BTreeSet<String>) -> DetectedDirec
         lockfiles,
         manifests,
         deployable,
+        is_static,
+        build_output_dir: None,
+        runtime_ambiguous: false,
     }
 }
 
@@ -497,6 +600,10 @@ pub fn inspect_repo_paths(repo_url: &str, branch: &str, blob_paths: &[String]) -
         root_has_dockerfile: root.has_dockerfile,
         root_lockfiles: root.lockfiles,
         root_deployable: root.deployable,
+        root_runtime: root.runtime,
+        root_is_static: root.is_static,
+        root_build_output_dir: None,
+        root_runtime_ambiguous: false,
         needs_root_dir_selection,
         suggested_root_dir,
         directories,
@@ -642,11 +749,53 @@ pub fn inspect_local_dir(repo_dir: &Path) -> Result<RepoInspection, ApiError> {
     let mut blob_paths = Vec::new();
     collect_local_blob_paths(repo_dir, "", &mut blob_paths)?;
 
-    Ok(inspect_repo_paths(
-        &repo_dir.display().to_string(),
-        "local",
-        &blob_paths,
-    ))
+    let mut inspection = inspect_repo_paths(&repo_dir.display().to_string(), "local", &blob_paths);
+
+    if inspection.root_runtime.as_deref() == Some("node") {
+        let pkg_path = repo_dir.join("package.json");
+        match fs::read_to_string(&pkg_path) {
+            Ok(pkg) => match classify_package_json_hosting(&pkg) {
+                PackageJsonHosting::Static(out) => {
+                    inspection.root_is_static = Some(true);
+                    inspection.root_build_output_dir = Some(out.to_string());
+                }
+                PackageJsonHosting::Server => {
+                    inspection.root_is_static = Some(false);
+                }
+                PackageJsonHosting::Ambiguous => {
+                    inspection.root_runtime_ambiguous = true;
+                }
+            },
+            Err(_) => {
+                inspection.root_runtime_ambiguous = true;
+            }
+        }
+    }
+
+    for dir in &mut inspection.directories {
+        if dir.runtime.as_deref() == Some("node") {
+            let pkg_path = repo_dir.join(&dir.path).join("package.json");
+            match fs::read_to_string(&pkg_path) {
+                Ok(pkg) => match classify_package_json_hosting(&pkg) {
+                    PackageJsonHosting::Static(out) => {
+                        dir.is_static = Some(true);
+                        dir.build_output_dir = Some(out.to_string());
+                    }
+                    PackageJsonHosting::Server => {
+                        dir.is_static = Some(false);
+                    }
+                    PackageJsonHosting::Ambiguous => {
+                        dir.runtime_ambiguous = true;
+                    }
+                },
+                Err(_) => {
+                    dir.runtime_ambiguous = true;
+                }
+            }
+        }
+    }
+
+    Ok(inspection)
 }
 
 pub fn filter_python_rel_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -766,6 +915,68 @@ pub fn validate_git_ref(git_ref: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+const MAX_INSPECTED_NODE_SUBDIRS: usize = 8;
+
+async fn fetch_github_tree_blobs_for_inspect(
+    http: &reqwest::Client,
+    github_api_base: &str,
+    access_token: Option<&str>,
+    owner: &str,
+    repo: &str,
+    git_ref: &str,
+) -> Result<Vec<String>, ApiError> {
+    let base = github_api_base.trim_end_matches('/');
+    let tree_url = format!("{base}/repos/{owner}/{repo}/git/trees/{git_ref}?recursive=1");
+    let tree_text = match github_get_checked(
+        http,
+        &tree_url,
+        "application/vnd.github+json",
+        access_token,
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(GitHubFetchFailure::Http {
+            status,
+            is_rate_limited: false,
+            ..
+        }) if status == StatusCode::NOT_FOUND || status == StatusCode::UNPROCESSABLE_ENTITY => {
+            return Err(ApiError::NotFound(format!(
+                "Repository '{owner}/{repo}' or branch '{git_ref}' was not found"
+            )));
+        }
+        Err(GitHubFetchFailure::Http {
+            status,
+            is_rate_limited: false,
+            ..
+        }) if status == StatusCode::CONFLICT => {
+            return Err(ApiError::BadRequest(format!(
+                "GitHub repository '{owner}/{repo}' is empty"
+            )));
+        }
+        Err(GitHubFetchFailure::Http {
+            status,
+            is_rate_limited: false,
+            ..
+        }) if status == StatusCode::UNAUTHORIZED => {
+            return Err(ApiError::Unauthorized(
+                "GitHub authentication failed while inspecting repository".to_string(),
+            ));
+        }
+        Err(GitHubFetchFailure::Http {
+            status,
+            is_rate_limited: false,
+            ..
+        }) if status == StatusCode::FORBIDDEN => {
+            return Err(ApiError::Forbidden(format!(
+                "Access denied for GitHub repository '{owner}/{repo}'"
+            )));
+        }
+        Err(err) => return Err(err.into_api_error(&tree_url)),
+    };
+    parse_github_tree_blobs(&tree_text)
+}
+
 async fn fetch_github_tree_blobs(
     http: &reqwest::Client,
     github_api_base: &str,
@@ -778,7 +989,11 @@ async fn fetch_github_tree_blobs(
     let tree_url = format!("{base}/repos/{owner}/{repo}/git/trees/{git_ref}?recursive=1");
     let tree_text =
         github_get(http, &tree_url, "application/vnd.github+json", access_token).await?;
-    let tree_json: Value = serde_json::from_str(&tree_text)
+    parse_github_tree_blobs(&tree_text)
+}
+
+fn parse_github_tree_blobs(tree_text: &str) -> Result<Vec<String>, ApiError> {
+    let tree_json: Value = serde_json::from_str(tree_text)
         .map_err(|err| ApiError::Internal(format!("Invalid GitHub tree JSON response: {err}")))?;
     let entries = tree_json
         .pointer("/tree")
@@ -815,13 +1030,44 @@ pub async fn inspect_github_repo(
         }
         None => {
             let repo_meta_url = format!("{base}/repos/{owner}/{repo}");
-            let meta_text = github_get(
+            let meta_text = match github_get_checked(
                 http,
                 &repo_meta_url,
                 "application/vnd.github+json",
                 access_token,
             )
-            .await?;
+            .await
+            {
+                Ok(text) => text,
+                Err(GitHubFetchFailure::Http {
+                    status,
+                    is_rate_limited: false,
+                    ..
+                }) if status == StatusCode::NOT_FOUND => {
+                    return Err(ApiError::NotFound(format!(
+                        "GitHub repository '{owner}/{repo}' was not found or is private"
+                    )));
+                }
+                Err(GitHubFetchFailure::Http {
+                    status,
+                    is_rate_limited: false,
+                    ..
+                }) if status == StatusCode::UNAUTHORIZED => {
+                    return Err(ApiError::Unauthorized(
+                        "GitHub authentication failed while inspecting repository".to_string(),
+                    ));
+                }
+                Err(GitHubFetchFailure::Http {
+                    status,
+                    is_rate_limited: false,
+                    ..
+                }) if status == StatusCode::FORBIDDEN => {
+                    return Err(ApiError::Forbidden(format!(
+                        "Access denied for GitHub repository '{owner}/{repo}'"
+                    )));
+                }
+                Err(err) => return Err(err.into_api_error(&repo_meta_url)),
+            };
             let meta_json: Value = serde_json::from_str(&meta_text).map_err(|err| {
                 ApiError::Internal(format!("Invalid GitHub repository JSON response: {err}"))
             })?;
@@ -835,10 +1081,114 @@ pub async fn inspect_github_repo(
         }
     };
 
-    let blob_paths =
-        fetch_github_tree_blobs(http, base, access_token, &owner, &repo, &resolved_branch).await?;
+    let blob_paths = fetch_github_tree_blobs_for_inspect(
+        http,
+        base,
+        access_token,
+        &owner,
+        &repo,
+        &resolved_branch,
+    )
+    .await?;
 
-    Ok(inspect_repo_paths(repo_url, &resolved_branch, &blob_paths))
+    let mut inspection = inspect_repo_paths(repo_url, &resolved_branch, &blob_paths);
+
+    // Classify Node directories concurrently as static vs server (SSR/API) by reading package.json.
+    // If GitHub rate-limits, returns malformed JSON, or skips directories beyond the cap,
+    // mark `runtime_ambiguous = true` so the UI offers an explicit runtime selector.
+    let mut tasks: tokio::task::JoinSet<(Option<usize>, Result<String, ApiError>)> =
+        tokio::task::JoinSet::new();
+
+    if inspection.root_runtime.as_deref() == Some("node") {
+        let client = http.clone();
+        let pkg_url =
+            format!("{base}/repos/{owner}/{repo}/contents/package.json?ref={resolved_branch}");
+        let token = access_token.map(str::to_string);
+        tasks.spawn(async move {
+            let res = github_get(
+                &client,
+                &pkg_url,
+                "application/vnd.github.raw+json",
+                token.as_deref(),
+            )
+            .await;
+            (None, res)
+        });
+    }
+
+    let mut inspected_subdirs = 0usize;
+    for (idx, dir) in inspection.directories.iter_mut().enumerate() {
+        if dir.deployable && dir.runtime.as_deref() == Some("node") {
+            if inspected_subdirs >= MAX_INSPECTED_NODE_SUBDIRS {
+                dir.runtime_ambiguous = true;
+                continue;
+            }
+            inspected_subdirs += 1;
+            let client = http.clone();
+            let pkg_url = format!(
+                "{base}/repos/{owner}/{repo}/contents/{}/package.json?ref={resolved_branch}",
+                dir.path
+            );
+            let token = access_token.map(str::to_string);
+            tasks.spawn(async move {
+                let res = github_get(
+                    &client,
+                    &pkg_url,
+                    "application/vnd.github.raw+json",
+                    token.as_deref(),
+                )
+                .await;
+                (Some(idx), res)
+            });
+        }
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((target_idx, fetch_res)) = joined else {
+            continue;
+        };
+        let apply = |is_static: &mut Option<bool>,
+                     build_output_dir: &mut Option<String>,
+                     runtime_ambiguous: &mut bool,
+                     res: Result<String, ApiError>| {
+            match res {
+                Ok(pkg) => match classify_package_json_hosting(&pkg) {
+                    PackageJsonHosting::Static(out) => {
+                        *is_static = Some(true);
+                        *build_output_dir = Some(out.to_string());
+                    }
+                    PackageJsonHosting::Server => {
+                        *is_static = Some(false);
+                    }
+                    PackageJsonHosting::Ambiguous => {
+                        *runtime_ambiguous = true;
+                    }
+                },
+                Err(_) => {
+                    *runtime_ambiguous = true;
+                }
+            }
+        };
+        match target_idx {
+            None => apply(
+                &mut inspection.root_is_static,
+                &mut inspection.root_build_output_dir,
+                &mut inspection.root_runtime_ambiguous,
+                fetch_res,
+            ),
+            Some(idx) => {
+                let dir = &mut inspection.directories[idx];
+                apply(
+                    &mut dir.is_static,
+                    &mut dir.build_output_dir,
+                    &mut dir.runtime_ambiguous,
+                    fetch_res,
+                );
+            }
+        }
+    }
+
+    Ok(inspection)
 }
 
 /// Inspects a GitHub commit tree (optionally scoped to `root_dir`) and returns
@@ -985,58 +1335,104 @@ pub async fn detect_runtime_from_github(
 
 const MAX_GITHUB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+enum GitHubFetchFailure {
+    Api(ApiError),
+    Http {
+        status: StatusCode,
+        is_rate_limited: bool,
+        body: String,
+    },
+}
+
+impl GitHubFetchFailure {
+    fn into_api_error(self, url: &str) -> ApiError {
+        match self {
+            GitHubFetchFailure::Api(err) => err,
+            GitHubFetchFailure::Http { status, body, .. } => {
+                ApiError::Internal(format!("GitHub API '{url}' returned HTTP {status}: {body}"))
+            }
+        }
+    }
+}
+
 async fn github_get(
     http: &reqwest::Client,
     url: &str,
     accept: &str,
     access_token: Option<&str>,
 ) -> Result<String, ApiError> {
+    github_get_checked(http, url, accept, access_token)
+        .await
+        .map_err(|err| err.into_api_error(url))
+}
+
+async fn github_get_checked(
+    http: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    access_token: Option<&str>,
+) -> Result<String, GitHubFetchFailure> {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static("shipyard-cloud"));
     headers.insert(
         ACCEPT,
-        HeaderValue::from_str(accept)
-            .map_err(|err| ApiError::Internal(format!("Invalid GitHub Accept header: {err}")))?,
+        HeaderValue::from_str(accept).map_err(|err| {
+            GitHubFetchFailure::Api(ApiError::Internal(format!(
+                "Invalid GitHub Accept header: {err}"
+            )))
+        })?,
     );
     if let Some(token) = access_token {
         let val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|err| {
-            ApiError::Internal(format!("Invalid GitHub Authorization header: {err}"))
+            GitHubFetchFailure::Api(ApiError::Internal(format!(
+                "Invalid GitHub Authorization header: {err}"
+            )))
         })?;
         headers.insert(AUTHORIZATION, val);
     }
 
-    let mut resp = http
-        .get(url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|err| ApiError::Internal(format!("GitHub API request failed: {err}")))?;
+    let mut resp = http.get(url).headers(headers).send().await.map_err(|err| {
+        GitHubFetchFailure::Api(ApiError::Internal(format!(
+            "GitHub API request failed: {err}"
+        )))
+    })?;
     let status = resp.status();
+    let rate_limit_zero = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        == Some("0")
+        || resp.headers().contains_key("retry-after");
     if let Some(len) = resp.content_length()
         && len as usize > MAX_GITHUB_RESPONSE_BYTES
     {
-        return Err(ApiError::BadRequest(format!(
+        return Err(GitHubFetchFailure::Api(ApiError::BadRequest(format!(
             "GitHub API response exceeds {MAX_GITHUB_RESPONSE_BYTES} byte limit"
-        )));
+        ))));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| ApiError::Internal(format!("Failed reading GitHub API response: {err}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        GitHubFetchFailure::Api(ApiError::Internal(format!(
+            "Failed reading GitHub API response: {err}"
+        )))
+    })? {
         if buf.len().saturating_add(chunk.len()) > MAX_GITHUB_RESPONSE_BYTES {
-            return Err(ApiError::BadRequest(format!(
+            return Err(GitHubFetchFailure::Api(ApiError::BadRequest(format!(
                 "GitHub API response exceeds {MAX_GITHUB_RESPONSE_BYTES} byte limit"
-            )));
+            ))));
         }
         buf.extend_from_slice(&chunk);
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
     if !status.is_success() {
-        return Err(ApiError::Internal(format!(
-            "GitHub API '{url}' returned HTTP {status}: {text}"
-        )));
+        let is_rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::FORBIDDEN
+                && (rate_limit_zero || text.to_ascii_lowercase().contains("rate limit")));
+        return Err(GitHubFetchFailure::Http {
+            status,
+            is_rate_limited,
+            body: text,
+        });
     }
     Ok(text)
 }

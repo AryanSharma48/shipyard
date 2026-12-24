@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -125,6 +125,10 @@ describe('Project modes web UI', () => {
     expect(screen.getByRole('heading', { name: '4. API routing' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '5. Environment variables' })).toBeInTheDocument();
     expect(screen.getByText('Your app will be live at')).toBeInTheDocument();
+    const previewLink = screen.getByRole('link', { name: /your-project/i });
+    expect(previewLink).toHaveAttribute('target', '_blank');
+    expect(previewLink.textContent).not.toMatch(/^https?:\/\//i);
+    expect(previewLink.textContent).not.toMatch(/\/$/);
 
     // Caching warning is shown by default when backend is included
     expect(screen.getByText(/Caching is on by default/i)).toBeInTheDocument();
@@ -150,7 +154,7 @@ describe('Project modes web UI', () => {
     });
   });
 
-  it('hides edge cache warning for static mode', async () => {
+  it('auto-detects static site in Single app mode and hides API routing', async () => {
     const user = userEvent.setup();
     vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
       configured: false,
@@ -158,18 +162,208 @@ describe('Project modes web UI', () => {
       installation_id: null,
       repositories: [],
     });
+    vi.spyOn(api, 'inspectRepo').mockResolvedValue({
+      repo_url: 'https://github.com/acme/vite-site',
+      branch: 'main',
+      root_has_dockerfile: false,
+      root_lockfiles: ['package-lock.json'],
+      root_deployable: true,
+      root_runtime: 'node',
+      root_is_static: true,
+      root_build_output_dir: 'dist',
+      root_runtime_ambiguous: false,
+      needs_root_dir_selection: false,
+      suggested_root_dir: '.',
+      directories: [],
+    });
 
     wrap(<NewProjectPage />);
     expect(
       screen.getByText(/Project mode cannot be changed after the project is created/i),
     ).toBeInTheDocument();
-    expect(screen.getByText(/Caching is on by default/i)).toBeInTheDocument();
+    // Only 2 project type cards exist: Single app & Full-stack app
+    expect(screen.getByRole('radio', { name: /Single app/i })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Full-stack app/i })).toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: /Static frontend/i })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('radio', { name: /Static Frontend/i }));
+    await user.type(
+      screen.getByLabelText(/GitHub Repository URL/i),
+      'https://github.com/acme/vite-site',
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Static site \(dist\)/i)).toBeInTheDocument();
+    });
     expect(screen.queryByText(/Caching is on by default/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/Frontend Root Directory/i)).not.toBeInTheDocument();
-    expect(screen.getByLabelText(/Root Directory/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Build Output Directory/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Root directory/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Build output directory/i)).toBeInTheDocument();
+  });
+
+  it('shows Static site / Server app fallback options when GitHub inspection is rate-limited', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
+      configured: false,
+      installed: false,
+      installation_id: null,
+      repositories: [],
+    });
+    vi.spyOn(api, 'inspectRepo').mockRejectedValue(new Error('GitHub API rate limit exceeded'));
+    const createSpy = vi.spyOn(api, 'createProject').mockResolvedValue({
+      ...FULLSTACK_PROJECT,
+      project_mode: 'backend',
+    });
+    vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue({
+      id: 'b-py',
+      project_id: 'proj-fs',
+      commit_sha: 'abcdef1234567',
+      branch: 'main',
+      status: 'queued',
+      build_target: 'backend',
+      image_digest: null,
+      artifact_prefix: null,
+      created_at: '2026-01-01T00:00:00Z',
+      started_at: null,
+      finished_at: null,
+      failure_reason: null,
+    });
+    vi.spyOn(api, 'getBuild').mockResolvedValue({
+      id: 'b-py',
+      project_id: 'proj-fs',
+      commit_sha: 'abcdef1234567',
+      branch: 'main',
+      status: 'queued',
+      build_target: 'backend',
+      image_digest: null,
+      artifact_prefix: null,
+      created_at: '2026-01-01T00:00:00Z',
+      started_at: null,
+      finished_at: null,
+      failure_reason: null,
+    });
+
+    wrap(<NewProjectPage />);
+    await user.type(
+      screen.getByLabelText(/GitHub Repository URL/i),
+      'https://github.com/acme/py-service',
+    );
+
+    const fallbackGroup = await screen.findByRole('radiogroup', { name: /Fallback hosting/i });
+    const staticBtn = within(fallbackGroup).getByRole('radio', { name: /^Static site/i });
+    const serverBtn = within(fallbackGroup).getByRole('radio', { name: /^Server app/i });
+
+    // Start deployment stays disabled until user selects a fallback hosting mode
+    const submitBtn = screen.getByRole('button', { name: /Start deployment/i });
+    expect(submitBtn).toBeDisabled();
+
+    // Selecting Static site switches hosting to static and hides backend API caching
+    await user.click(staticBtn);
+    expect(submitBtn).not.toBeDisabled();
+    expect(screen.queryByText(/Caching is on by default/i)).not.toBeInTheDocument();
+
+    // Selecting Server app switches hosting to backend
+    await user.click(serverBtn);
+    expect(screen.getByText(/Caching is on by default/i)).toBeInTheDocument();
+    await user.click(submitBtn);
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          project_mode: 'backend',
+        }),
+      );
+    });
+  });
+
+  it('blocks submission and hides fallback runtime picker on hard 404 repo errors', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
+      configured: false,
+      installed: false,
+      installation_id: null,
+      repositories: [],
+    });
+    vi.spyOn(api, 'inspectRepo').mockRejectedValue({
+      response: {
+        status: 404,
+        data: { error: "GitHub repository 'acme/missing' was not found or is private" },
+      },
+    });
+    const createSpy = vi.spyOn(api, 'createProject');
+
+    wrap(<NewProjectPage />);
+    await user.type(
+      screen.getByLabelText(/GitHub Repository URL/i),
+      'https://github.com/acme/missing',
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/was not found or is private/i);
+    });
+    expect(screen.queryByRole('radiogroup', { name: /Fallback hosting/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Start deployment/i })).toBeDisabled();
+    expect(createSpy).not.toHaveBeenCalled();
+  });
+
+  it('validates deployability on pre-debounce submit and resets fallback selection when rootDir changes', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
+      configured: false,
+      installed: false,
+      installation_id: null,
+      repositories: [],
+    });
+    vi.spyOn(api, 'inspectRepo').mockResolvedValue({
+      repo_url: 'https://github.com/acme/empty-root',
+      branch: 'main',
+      root_has_dockerfile: false,
+      root_lockfiles: [],
+      root_deployable: false,
+      needs_root_dir_selection: true,
+      suggested_root_dir: null,
+      directories: [
+        {
+          path: 'web',
+          runtime: 'node',
+          has_dockerfile: false,
+          lockfiles: [],
+          manifests: ['package.json'],
+          deployable: true,
+          runtime_ambiguous: true,
+        },
+        {
+          path: 'api',
+          runtime: 'node',
+          has_dockerfile: false,
+          lockfiles: [],
+          manifests: ['package.json'],
+          deployable: true,
+          runtime_ambiguous: true,
+        },
+      ],
+    });
+    const createSpy = vi.spyOn(api, 'createProject');
+
+    wrap(<NewProjectPage />);
+    await user.type(
+      screen.getByLabelText(/GitHub Repository URL/i),
+      'https://github.com/acme/empty-root',
+    );
+    // Submit immediately before the 450ms auto-inspect debounce fires
+    await user.click(screen.getByRole('button', { name: /Start deployment/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Start deployment/i })).toBeDisabled();
+    });
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Pick ambiguous /web -> select Static site fallback -> switch to /api -> fallback selection clears
+    await user.click(screen.getByRole('button', { name: /\/web/i }));
+    const fallbackGroup = await screen.findByRole('radiogroup', { name: /Fallback hosting/i });
+    await user.click(within(fallbackGroup).getByRole('radio', { name: /^Static site/i }));
+    expect(screen.getByRole('button', { name: /Start deployment/i })).not.toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: /\/api/i }));
+    expect(screen.getByRole('button', { name: /Start deployment/i })).toBeDisabled();
   });
 
   it('opts out of edge caching and enables strip_api_prefix in settings', async () => {

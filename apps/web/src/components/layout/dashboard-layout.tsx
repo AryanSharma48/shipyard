@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
 import { Skeleton } from '@/components/common/skeleton';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { queryKeys } from '@/lib/queryKeys';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { cn, safeHttpUrl } from '@/lib/utils';
@@ -42,14 +42,6 @@ function NavContent({
           className={navLinkClass(pathname === '/dashboard')}
         >
           Projects
-        </Link>
-        <Link
-          to="/projects/new"
-          onClick={onNavigate}
-          aria-current={pathname === '/projects/new' ? 'page' : undefined}
-          className={navLinkClass(pathname === '/projects/new')}
-        >
-          New Project
         </Link>
         {isAdmin && (
           <Link
@@ -190,6 +182,16 @@ export function DashboardLayout() {
         </div>
 
         <div className="flex items-center gap-3">
+          <Link
+            to="/projects/new"
+            aria-current={pathname === '/projects/new' ? 'page' : undefined}
+            className={buttonVariants({
+              variant: pathname === '/projects/new' ? 'secondary' : 'primary',
+              size: 'sm',
+            })}
+          >
+            New Project
+          </Link>
           {user && (
             <div className="flex items-center gap-2 text-sm">
               {safeHttpUrl(user.avatar_url) ? (

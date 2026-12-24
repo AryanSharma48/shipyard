@@ -88,6 +88,9 @@ export interface DetectedDirectory {
   lockfiles: string[];
   manifests: string[];
   deployable: boolean;
+  is_static?: boolean | null;
+  build_output_dir?: string | null;
+  runtime_ambiguous?: boolean;
 }
 
 export interface RepoInspection {
@@ -96,6 +99,10 @@ export interface RepoInspection {
   root_has_dockerfile: boolean;
   root_lockfiles: string[];
   root_deployable: boolean;
+  root_runtime?: string | null;
+  root_is_static?: boolean | null;
+  root_build_output_dir?: string | null;
+  root_runtime_ambiguous?: boolean;
   needs_root_dir_selection: boolean;
   suggested_root_dir: string | null;
   directories: DetectedDirectory[];

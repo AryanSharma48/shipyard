@@ -823,3 +823,248 @@ fn static_buildspec_uses_presigned_staging_url_without_r2_credentials() {
     assert!(!spec.contains("aws s3 sync"));
     assert!(!spec.contains("docker push"));
 }
+
+#[test]
+fn inspect_local_dir_distinguishes_static_vite_from_ssr_nextjs() {
+    use shipyard_api::builder::inspect_local_dir;
+
+    let base = std::env::temp_dir().join(format!("shipyard-static-ssr-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(base.join("vite-web")).unwrap();
+    std::fs::create_dir_all(base.join("next-ssr")).unwrap();
+    std::fs::create_dir_all(base.join("broken-pkg")).unwrap();
+    std::fs::create_dir_all(base.join("vite-serve")).unwrap();
+    std::fs::create_dir_all(base.join("next-export")).unwrap();
+
+    std::fs::write(
+        base.join("vite-web/package.json"),
+        r#"{"name":"vite-web","scripts":{"build":"vite build"},"devDependencies":{"vite":"^6.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("next-ssr/package.json"),
+        r#"{"name":"next-ssr","scripts":{"build":"next build","start":"next start"},"dependencies":{"next":"15.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(base.join("broken-pkg/package.json"), "{ invalid json").unwrap();
+    std::fs::write(
+        base.join("vite-serve/package.json"),
+        r#"{"name":"vite-serve","scripts":{"build":"vite build","start":"serve -s dist"},"devDependencies":{"vite":"^6.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("next-export/package.json"),
+        r#"{"name":"next-export","scripts":{"build":"next build"},"dependencies":{"next":"15.0.0"}}"#,
+    )
+    .unwrap();
+
+    let inspection = inspect_local_dir(&base).unwrap();
+    let vite_dir = inspection
+        .directories
+        .iter()
+        .find(|d| d.path == "vite-web")
+        .unwrap();
+    assert_eq!(vite_dir.is_static, Some(true));
+    assert_eq!(vite_dir.build_output_dir.as_deref(), Some("dist"));
+    assert!(!vite_dir.runtime_ambiguous);
+
+    let next_dir = inspection
+        .directories
+        .iter()
+        .find(|d| d.path == "next-ssr")
+        .unwrap();
+    assert_eq!(next_dir.is_static, Some(false));
+    assert_eq!(next_dir.build_output_dir, None);
+    assert!(!next_dir.runtime_ambiguous);
+
+    let broken_dir = inspection
+        .directories
+        .iter()
+        .find(|d| d.path == "broken-pkg")
+        .unwrap();
+    assert_eq!(broken_dir.is_static, None);
+    assert!(broken_dir.runtime_ambiguous);
+
+    let vite_serve_dir = inspection
+        .directories
+        .iter()
+        .find(|d| d.path == "vite-serve")
+        .unwrap();
+    assert_eq!(vite_serve_dir.is_static, None);
+    assert!(vite_serve_dir.runtime_ambiguous);
+
+    let next_export_dir = inspection
+        .directories
+        .iter()
+        .find(|d| d.path == "next-export")
+        .unwrap();
+    assert_eq!(next_export_dir.is_static, None);
+    assert!(next_export_dir.runtime_ambiguous);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn inspect_github_repo_handles_cap_malformed_json_and_hard_404() {
+    use axum::Json;
+    use std::sync::atomic::AtomicUsize;
+
+    let pkg_fetches = Arc::new(AtomicUsize::new(0));
+    let pkg_fetches_handler = pkg_fetches.clone();
+
+    let gh_router = axum::Router::new()
+        .route(
+            "/repos/{owner}/{repo}",
+            get(|AxumPath((_owner, repo)): AxumPath<(String, String)>| async move {
+                if repo == "missing-repo" {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"message": "Not Found"})),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"default_branch": "main"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/git/trees/{git_ref}",
+            get(
+                |AxumPath((_owner, _repo, git_ref)): AxumPath<(String, String, String)>| async move {
+                    if git_ref == "bad-branch" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"message": "No commit found for SHA: bad-branch"})),
+                        );
+                    }
+                    // 9 deployable Node directories (app-0..app-8) to exercise the 8-subdir cap.
+                    let tree: Vec<Value> = (0..9)
+                        .map(|i| {
+                            json!({
+                                "path": format!("app-{i}/package.json"),
+                                "mode": "100644",
+                                "type": "blob"
+                            })
+                        })
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "sha": git_ref, "tree": tree })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/contents/{*path}",
+            get(move |AxumPath((_owner, _repo, path)): AxumPath<(String, String, String)>| {
+                let counter = pkg_fetches_handler.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    match path.as_str() {
+                        "app-0/package.json" => (
+                            StatusCode::OK,
+                            r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"^6.0.0"}}"#,
+                        ),
+                        "app-1/package.json" => (
+                            StatusCode::OK,
+                            r#"{"scripts":{"build":"next build","start":"next start"},"dependencies":{"next":"15.0.0"}}"#,
+                        ),
+                        "app-2/package.json" => (StatusCode::OK, "{ truncated json"),
+                        "app-3/package.json" => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"message":"API rate limit exceeded"}"#,
+                        ),
+                        "app-4/package.json" => (
+                            StatusCode::OK,
+                            r#"{"scripts":{"build":"vite build","start":"serve -s dist"},"devDependencies":{"vite":"^6.0.0"}}"#,
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            r#"{"scripts":{"start":"node index.js"}}"#,
+                        ),
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, gh_router).await.unwrap();
+    });
+
+    let state = AppState::in_memory().with_github_config(format!("http://{addr}"));
+    let app = create_app(state);
+
+    // 1. Missing repository returns 404 Not Found (hard error, not 500).
+    let missing_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects/inspect")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "repo_url": "https://github.com/acme/missing-repo" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+
+    // 2. Missing branch returns 404 Not Found.
+    let bad_branch_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/projects/inspect")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "repo_url": "https://github.com/acme/nine-apps",
+                        "branch": "bad-branch"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_branch_res.status(), StatusCode::NOT_FOUND);
+
+    // 3. Monorepo with 9 Node dirs fetches at most 8 package.json files concurrently and marks #9 ambiguous.
+    let ok_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/projects/inspect")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "repo_url": "https://github.com/acme/nine-apps" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    assert_eq!(pkg_fetches.load(Ordering::SeqCst), 8);
+    let body = read_json(ok_res).await;
+    let dirs = body["directories"].as_array().unwrap();
+    let find_dir = |name: &str| dirs.iter().find(|d| d["path"] == name).unwrap();
+
+    assert_eq!(find_dir("app-0")["is_static"], true);
+    assert_eq!(find_dir("app-0")["runtime_ambiguous"], false);
+    assert_eq!(find_dir("app-1")["is_static"], false);
+    assert_eq!(find_dir("app-1")["runtime_ambiguous"], false);
+    assert!(find_dir("app-2")["is_static"].is_null());
+    assert_eq!(find_dir("app-2")["runtime_ambiguous"], true);
+    assert!(find_dir("app-3")["is_static"].is_null());
+    assert_eq!(find_dir("app-3")["runtime_ambiguous"], true);
+    assert!(find_dir("app-4")["is_static"].is_null());
+    assert_eq!(find_dir("app-4")["runtime_ambiguous"], true);
+    assert!(find_dir("app-8")["is_static"].is_null());
+    assert_eq!(find_dir("app-8")["runtime_ambiguous"], true);
+}

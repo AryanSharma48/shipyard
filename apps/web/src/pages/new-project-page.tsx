@@ -431,7 +431,8 @@ export function NewProjectPage() {
   const [branch, setBranch] = useState('main');
   const [name, setName] = useState(() => suggestNameFromRepoUrl(initialRepoUrl.current));
   const [rootDir, setRootDir] = useState<string>('');
-  const [projectMode, setProjectMode] = useState<ProjectMode>('backend');
+  const [appLayout, setAppLayout] = useState<'single' | 'fullstack'>('single');
+  const [fallbackRuntime, setFallbackRuntime] = useState<'static' | 'backend' | null>(null);
   const [frontendRepoUrl, setFrontendRepoUrl] = useState('');
   const [frontendRootDir, setFrontendRootDir] = useState('');
   const [frontendBuildOutput, setFrontendBuildOutput] = useState('');
@@ -440,6 +441,7 @@ export function NewProjectPage() {
   const [subdomain, setSubdomain] = useState('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspectErrorStatus, setInspectErrorStatus] = useState<number | null>(null);
   const [repoFilter, setRepoFilter] = useState('');
   const [useManualUrl, setUseManualUrl] = useState(() => Boolean(initialRepoUrl.current));
   const [envDrafts, setEnvDrafts] = useState<DraftEnvRow[]>([]);
@@ -463,6 +465,8 @@ export function NewProjectPage() {
       if (requestId !== inspectRequestIdRef.current) return;
       setInspection(data);
       setInspectError(null);
+      setInspectErrorStatus(null);
+      setFallbackRuntime(null);
       if (data.branch) {
         setBranch(data.branch);
         const resolvedKey = normalizeInspectKey(data.repo_url, data.branch);
@@ -475,9 +479,17 @@ export function NewProjectPage() {
         setRootDir('');
       }
     },
-    onError: (err: { response?: { data?: { error?: string } }; message?: string }, vars) => {
+    onError: (
+      err: { response?: { status?: number; data?: { error?: string } }; message?: string },
+      vars,
+    ) => {
       if (vars.requestId !== inspectRequestIdRef.current) return;
+      const status = err.response?.status ?? null;
       setInspection(null);
+      setInspectErrorStatus(status);
+      if (status !== null && status >= 400 && status < 500 && status !== 429) {
+        setFallbackRuntime(null);
+      }
       setInspectError(
         err.response?.data?.error ?? err.message ?? 'Failed to inspect repository.',
       );
@@ -488,6 +500,7 @@ export function NewProjectPage() {
     lastInspectedKeyRef.current = key;
     const requestId = ++inspectRequestIdRef.current;
     setInspectError(null);
+    setInspectErrorStatus(null);
     inspectMutation.mutate({
       repo_url: targetRepoUrl.trim(),
       branch: targetBranch.trim() || undefined,
@@ -506,6 +519,7 @@ export function NewProjectPage() {
       lastInspectedKeyRef.current = null;
       setInspection(null);
       setInspectError(null);
+      setInspectErrorStatus(null);
       return;
     }
     if (key === lastInspectedKeyRef.current) return;
@@ -598,6 +612,7 @@ export function NewProjectPage() {
     setBranch(nextBranch);
     setName(suggestNameFromRepoUrl(repo.html_url));
     setRootDir('');
+    setFallbackRuntime(null);
     setInspection(null);
     const key = normalizeInspectKey(repo.html_url, nextBranch);
     if (key) {
@@ -698,17 +713,83 @@ export function NewProjectPage() {
     .trim()
     .replace(/^\.\/+/, '')
     .replace(/^\/+|\/+$/g, '');
+  const isRootSelected = normalizedRootDir === '' || normalizedRootDir === '.';
+  const selectedInspectedDir =
+    !inspection || isRootSelected
+      ? undefined
+      : inspection.directories.find((d) => d.path === normalizedRootDir);
   const selectedRootDeployable = !inspection
     ? true
-    : normalizedRootDir === '' || normalizedRootDir === '.'
+    : isRootSelected
       ? inspection.root_deployable
-      : inspection.directories.some((d) => d.path === normalizedRootDir && d.deployable);
-  const selectedRootUndeployable = Boolean(inspection) && !selectedRootDeployable;
+      : Boolean(selectedInspectedDir?.deployable);
+  const selectedRootUndeployable =
+    appLayout === 'single' && Boolean(inspection) && !selectedRootDeployable;
   const hasDeployableSubdirs = Boolean(inspection?.directories.some((d) => d.deployable));
 
-  const handleSubmit = (e: FormEvent) => {
+  const inspectedRuntime = !inspection
+    ? null
+    : isRootSelected
+      ? (inspection.root_runtime ?? (inspection.root_has_dockerfile ? 'dockerfile' : null))
+      : (selectedInspectedDir?.runtime ?? null);
+  const inspectedIsStatic = !inspection
+    ? null
+    : isRootSelected
+      ? (inspection.root_is_static ?? null)
+      : (selectedInspectedDir?.is_static ?? null);
+  const inspectedBuildOutput = !inspection
+    ? null
+    : isRootSelected
+      ? (inspection.root_build_output_dir ?? null)
+      : (selectedInspectedDir?.build_output_dir ?? null);
+  const inspectedAmbiguous = !inspection
+    ? false
+    : isRootSelected
+      ? Boolean(inspection.root_runtime_ambiguous)
+      : Boolean(selectedInspectedDir?.runtime_ambiguous);
+
+  const isHardInspectError =
+    Boolean(inspectError) &&
+    inspectErrorStatus !== null &&
+    inspectErrorStatus >= 400 &&
+    inspectErrorStatus < 500 &&
+    inspectErrorStatus !== 429;
+  const isRetryableInspectError = Boolean(inspectError) && !isHardInspectError;
+
+  const needsFallbackRuntime =
+    appLayout === 'single' && (isRetryableInspectError || inspectedAmbiguous);
+  const missingFallbackRuntime = needsFallbackRuntime && fallbackRuntime == null;
+
+  const projectMode: ProjectMode =
+    appLayout === 'fullstack'
+      ? 'fullstack'
+      : needsFallbackRuntime
+        ? fallbackRuntime === 'static'
+          ? 'static'
+          : 'backend'
+        : inspectedIsStatic === true
+          ? 'static'
+          : 'backend';
+
+  const normalizedFrontendDir = frontendRootDir
+    .trim()
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+|\/+$/g, '');
+  const fullstackFrontendIsNonStatic =
+    appLayout === 'fullstack' &&
+    !frontendRepoUrl.trim() &&
+    Boolean(inspection) &&
+    (normalizedFrontendDir === '' || normalizedFrontendDir === '.'
+      ? inspection?.root_is_static === false
+      : inspection?.directories.find((d) => d.path === normalizedFrontendDir)?.is_static === false);
+
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (selectedRootUndeployable) return;
+    if (selectedRootUndeployable || isHardInspectError) return;
+    if (missingFallbackRuntime) {
+      toast.error('Select Static site or Server app to continue.');
+      return;
+    }
     const trimmedName = name.trim();
     const trimmedRepo = repoUrl.trim();
     if (!trimmedName || !trimmedRepo) {
@@ -733,8 +814,54 @@ export function NewProjectPage() {
       envVariables[trimmedKey] = row.value;
     }
 
-    const includesBackend = projectMode === 'backend' || projectMode === 'fullstack';
-    const includesFrontend = projectMode === 'static' || projectMode === 'fullstack';
+    let resolvedMode: ProjectMode = projectMode;
+    if (appLayout === 'single' && !inspection && !needsFallbackRuntime) {
+      try {
+        const fresh = await api.inspectRepo({
+          repo_url: trimmedRepo,
+          branch: branch.trim() || undefined,
+        });
+        setInspection(fresh);
+        const rootSel = normalizedRootDir === '' || normalizedRootDir === '.';
+        const dirMatch = rootSel
+          ? undefined
+          : fresh.directories.find((d) => d.path === normalizedRootDir);
+        const deployable = rootSel ? fresh.root_deployable : Boolean(dirMatch?.deployable);
+        if (!deployable) {
+          toast.error('The selected root directory is not directly deployable.');
+          return;
+        }
+        const ambig = rootSel
+          ? Boolean(fresh.root_runtime_ambiguous)
+          : Boolean(dirMatch?.runtime_ambiguous);
+        if (ambig) {
+          toast.error('Could not auto-detect hosting type. Select Static site or Server app below.');
+          return;
+        }
+        const isStatic = rootSel ? fresh.root_is_static === true : dirMatch?.is_static === true;
+        resolvedMode = isStatic ? 'static' : 'backend';
+      } catch (err) {
+        const apiErr = err as {
+          response?: { status?: number; data?: { error?: string } };
+          message?: string;
+        };
+        const status = apiErr.response?.status ?? null;
+        const message =
+          apiErr.response?.data?.error ?? apiErr.message ?? 'Failed to inspect repository.';
+        setInspectErrorStatus(status);
+        setInspectError(message);
+        if (status !== null && status >= 400 && status < 500 && status !== 429) {
+          setFallbackRuntime(null);
+          toast.error(message);
+        } else {
+          toast.error('Could not auto-detect hosting type. Select Static site or Server app below.');
+        }
+        return;
+      }
+    }
+
+    const includesBackend = resolvedMode === 'backend' || resolvedMode === 'fullstack';
+    const includesFrontend = resolvedMode === 'static' || resolvedMode === 'fullstack';
 
     createMutation.mutate({
       project: {
@@ -742,17 +869,17 @@ export function NewProjectPage() {
         repo_url: trimmedRepo,
         default_branch: branch.trim() || 'main',
         root_dir: rootDir.trim() ? rootDir.trim() : null,
-        project_mode: projectMode,
-        ...(projectMode === 'fullstack' && frontendRepoUrl.trim()
+        project_mode: resolvedMode,
+        ...(resolvedMode === 'fullstack' && frontendRepoUrl.trim()
           ? { frontend_repo_url: frontendRepoUrl.trim() }
           : {}),
-        ...(projectMode === 'fullstack' && frontendRootDir.trim()
+        ...(resolvedMode === 'fullstack' && frontendRootDir.trim()
           ? { frontend_root_dir: frontendRootDir.trim() }
           : {}),
         ...(includesFrontend && frontendBuildOutput.trim()
           ? { frontend_build_output: frontendBuildOutput.trim() }
           : {}),
-        ...(projectMode === 'fullstack' && backendRootDir.trim()
+        ...(resolvedMode === 'fullstack' && backendRootDir.trim()
           ? { backend_root_dir: backendRootDir.trim() }
           : {}),
         ...(includesBackend ? { edge_cache_enabled: edgeCacheEnabled } : {}),
@@ -774,6 +901,7 @@ export function NewProjectPage() {
   const includesBackend = projectMode === 'backend' || projectMode === 'fullstack';
   const parsedRepo = parseRepoInput(repoUrl);
   const livePreviewUrl = api.appUrl(subdomain.trim() || name.trim() || 'your-project');
+  const liveDisplayUrl = livePreviewUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
   const activeVarCount = envDrafts.filter((r) => r.key.trim().length > 0).length;
   const modeSummaryLabel =
     projectMode === 'static'
@@ -783,10 +911,10 @@ export function NewProjectPage() {
         : 'Backend server';
   const runtimeSummaryLabel =
     projectMode === 'static'
-      ? 'Static hosting'
+      ? 'Static'
       : projectMode === 'fullstack'
-        ? 'Static + server'
-        : 'Managed container';
+        ? 'Static + Server'
+        : 'Server';
 
   return (
     <div className="space-y-6">
@@ -865,7 +993,7 @@ export function NewProjectPage() {
                 </div>
 
                 {filteredRepos.length > 0 ? (
-                  <div className="max-h-60 divide-y divide-border overflow-y-auto rounded-control border border-border bg-panel">
+                  <div className="max-h-[7.5rem] divide-y divide-border overflow-y-auto rounded-control border border-border bg-panel">
                     {filteredRepos.map((repo) => {
                       const selected = repoUrl === repo.html_url;
                       return (
@@ -875,7 +1003,7 @@ export function NewProjectPage() {
                           aria-pressed={selected}
                           onClick={() => handleSelectRepo(repo)}
                           className={cn(
-                            'flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-xs transition-colors duration-150',
+                            'flex h-10 w-full items-center justify-between gap-3 px-3.5 text-left text-xs transition-colors duration-150',
                             selected ? 'bg-accent/[0.08]' : 'bg-panel hover:bg-canvas',
                           )}
                         >
@@ -910,7 +1038,7 @@ export function NewProjectPage() {
             ) : (
               <div className="space-y-2">
                 <label htmlFor="repo-url" className="block text-xs font-medium text-foreground">
-                  {projectMode === 'fullstack' ? 'Backend Repository URL' : 'GitHub Repository URL'}
+                  {appLayout === 'fullstack' ? 'Backend Repository URL' : 'GitHub Repository URL'}
                 </label>
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                   <Input
@@ -921,6 +1049,7 @@ export function NewProjectPage() {
                     value={repoUrl}
                     onChange={(e) => {
                       setRepoUrl(e.target.value);
+                      setFallbackRuntime(null);
                       if (!name.trim()) {
                         const guessed = suggestNameFromRepoUrl(e.target.value);
                         if (guessed) setName(guessed);
@@ -977,7 +1106,10 @@ export function NewProjectPage() {
                   <button
                     type="button"
                     aria-pressed={rootDir === ''}
-                    onClick={() => setRootDir('')}
+                    onClick={() => {
+                      setRootDir('');
+                      setFallbackRuntime(null);
+                    }}
                     className={cn(
                       'flex w-full items-center justify-between rounded-control border px-3 py-2 text-left text-xs transition-colors duration-150',
                       rootDir === ''
@@ -1003,7 +1135,10 @@ export function NewProjectPage() {
                       key={dir.path}
                       type="button"
                       aria-pressed={rootDir === dir.path}
-                      onClick={() => setRootDir(dir.path)}
+                      onClick={() => {
+                        setRootDir(dir.path);
+                        setFallbackRuntime(null);
+                      }}
                       className={cn(
                         'flex w-full items-center justify-between rounded-control border px-3 py-2 text-left text-xs transition-colors duration-150',
                         rootDir === dir.path
@@ -1047,21 +1182,16 @@ export function NewProjectPage() {
             </div>
 
             <div
-              className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+              className="grid grid-cols-1 gap-3 sm:grid-cols-2"
               role="radiogroup"
               aria-label="Project type"
             >
               {(
                 [
                   {
-                    value: 'static' as const,
-                    title: 'Static frontend',
-                    detail: '24/7 static site hosting',
-                  },
-                  {
-                    value: 'backend' as const,
-                    title: 'Backend server',
-                    detail: 'Long-running server app',
+                    value: 'single' as const,
+                    title: 'Single app',
+                    detail: 'Auto-detects static site or server app',
                   },
                   {
                     value: 'fullstack' as const,
@@ -1070,14 +1200,17 @@ export function NewProjectPage() {
                   },
                 ]
               ).map((option) => {
-                const selected = projectMode === option.value;
+                const selected = appLayout === option.value;
                 return (
                   <button
                     key={option.value}
                     type="button"
                     role="radio"
                     aria-checked={selected}
-                    onClick={() => setProjectMode(option.value)}
+                    onClick={() => {
+                      setAppLayout(option.value);
+                      setFallbackRuntime(null);
+                    }}
                     className={cn(
                       'rounded-control border px-3.5 py-3 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel',
                       selected
@@ -1091,6 +1224,76 @@ export function NewProjectPage() {
                 );
               })}
             </div>
+
+            {appLayout === 'single' &&
+              inspection &&
+              !needsFallbackRuntime &&
+              !selectedRootUndeployable && (
+                <p className="text-xs text-muted">
+                  Auto-detected:{' '}
+                  <span className="font-medium text-foreground">
+                    {projectMode === 'static'
+                      ? `Static site${inspectedBuildOutput ? ` (${inspectedBuildOutput})` : ''}`
+                      : `Server app (${
+                          inspectedRuntime === 'python'
+                            ? 'Python'
+                            : inspectedRuntime === 'dockerfile'
+                              ? 'Docker'
+                              : 'Node'
+                        })`}
+                  </span>
+                </p>
+              )}
+
+            {needsFallbackRuntime && (
+              <div className="space-y-2 rounded-control border border-warning-border bg-warning-surface p-3">
+                <p className="text-xs font-medium text-warning-ink">
+                  Could not auto-detect hosting type. Select how this app should run:
+                </p>
+                <div
+                  className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+                  role="radiogroup"
+                  aria-label="Fallback hosting"
+                >
+                  {(
+                    [
+                      {
+                        value: 'static' as const,
+                        label: 'Static site',
+                        detail: 'HTML, CSS, and JS build output',
+                      },
+                      {
+                        value: 'backend' as const,
+                        label: 'Server app',
+                        detail: 'Python, Node, or Docker server',
+                      },
+                    ]
+                  ).map((opt) => {
+                    const active = fallbackRuntime === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => setFallbackRuntime(opt.value)}
+                        className={cn(
+                          'rounded-control border px-3 py-2 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                          active
+                            ? 'border-accent bg-panel text-foreground shadow-card'
+                            : 'border-border-strong bg-panel/80 text-muted hover:text-foreground',
+                        )}
+                      >
+                        <span className="block text-xs font-semibold text-foreground">
+                          {opt.label}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] text-muted">{opt.detail}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </section>
 
           {/* 3. Settings */}
@@ -1140,7 +1343,10 @@ export function NewProjectPage() {
                   id="default-branch"
                   type="text"
                   value={branch}
-                  onChange={(e) => setBranch(e.target.value)}
+                  onChange={(e) => {
+                    setBranch(e.target.value);
+                    setFallbackRuntime(null);
+                  }}
                   className="font-mono"
                 />
               </div>
@@ -1157,7 +1363,10 @@ export function NewProjectPage() {
                     type="text"
                     placeholder="apps/api"
                     value={rootDir}
-                    onChange={(e) => setRootDir(e.target.value)}
+                    onChange={(e) => {
+                      setRootDir(e.target.value);
+                      setFallbackRuntime(null);
+                    }}
                     className="font-mono"
                   />
                 </div>
@@ -1175,7 +1384,10 @@ export function NewProjectPage() {
                     type="text"
                     placeholder="apps/web"
                     value={rootDir}
-                    onChange={(e) => setRootDir(e.target.value)}
+                    onChange={(e) => {
+                      setRootDir(e.target.value);
+                      setFallbackRuntime(null);
+                    }}
                     className="font-mono"
                   />
                 </div>
@@ -1189,7 +1401,7 @@ export function NewProjectPage() {
                   <Input
                     id="frontend-build-output"
                     type="text"
-                    placeholder="dist"
+                    placeholder={inspectedBuildOutput ?? 'dist'}
                     value={frontendBuildOutput}
                     onChange={(e) => setFrontendBuildOutput(e.target.value)}
                     className="font-mono"
@@ -1270,6 +1482,13 @@ export function NewProjectPage() {
                     />
                   </div>
                 </div>
+                {fullstackFrontendIsNonStatic && (
+                  <Alert variant="warning" role="note">
+                    This frontend directory looks like a server app rather than a static site.
+                    Full-stack frontends must output static HTML, CSS, and JS files, or deploy a
+                    server-rendered app using Single app.
+                  </Alert>
+                )}
               </div>
             )}
           </section>
@@ -1431,9 +1650,27 @@ export function NewProjectPage() {
           <div className="overflow-hidden rounded-card border border-border bg-panel shadow-card">
             <div className="bg-foreground px-4 py-4 text-panel">
               <p className="text-[11px] text-panel/70">Your app will be live at</p>
-              <p className="mt-1 break-all font-mono text-sm font-medium leading-snug text-panel">
-                {livePreviewUrl}
-              </p>
+              <a
+                href={livePreviewUrl}
+                target="_blank"
+                rel="noreferrer"
+                title={liveDisplayUrl}
+                className="mt-1 inline-flex max-w-full items-center gap-1.5 font-mono text-xs font-medium leading-snug text-panel underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <span className="truncate">{liveDisplayUrl}</span>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-3.5 w-3.5 shrink-0 opacity-80"
+                >
+                  <path d="M4.5 11.5L11.5 4.5M6 4.5h5.5V10" />
+                </svg>
+              </a>
             </div>
 
             <dl className="divide-y divide-border px-4 text-xs">
@@ -1477,7 +1714,12 @@ export function NewProjectPage() {
                 variant="primary"
                 size="md"
                 className="w-full"
-                disabled={createMutation.isPending || selectedRootUndeployable}
+                disabled={
+                  createMutation.isPending ||
+                  selectedRootUndeployable ||
+                  missingFallbackRuntime ||
+                  isHardInspectError
+                }
                 aria-busy={createMutation.isPending}
               >
                 {createMutation.isPending ? 'Starting Deployment...' : 'Start deployment'}
