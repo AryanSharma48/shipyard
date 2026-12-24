@@ -24,12 +24,23 @@ export interface GitHubInstallationStatus {
   repositories: GitHubInstallationRepo[];
 }
 
+export type ProjectMode = 'static' | 'backend' | 'fullstack';
+export type BuildTarget = 'backend' | 'frontend';
+
 export interface Project {
   id: string;
   name: string;
   repo_url: string;
   default_branch: string;
   root_dir: string | null;
+  project_mode?: ProjectMode;
+  frontend_repo_url?: string | null;
+  frontend_root_dir?: string | null;
+  frontend_build_output?: string | null;
+  backend_root_dir?: string | null;
+  strip_api_prefix?: boolean;
+  edge_cache_enabled?: boolean;
+  subdomain?: string | null;
   owner_username: string | null;
   github_installation_id?: number | null;
   created_at: string;
@@ -41,12 +52,28 @@ export interface CreateProjectRequest {
   repo_url: string;
   default_branch?: string;
   root_dir?: string | null;
+  project_mode?: ProjectMode;
+  frontend_repo_url?: string | null;
+  frontend_root_dir?: string | null;
+  frontend_build_output?: string | null;
+  backend_root_dir?: string | null;
+  strip_api_prefix?: boolean;
+  edge_cache_enabled?: boolean;
+  subdomain?: string | null;
 }
 
 export interface UpdateProjectRequest {
   name?: string;
   default_branch?: string;
   root_dir?: string | null;
+  project_mode?: ProjectMode;
+  frontend_repo_url?: string | null;
+  frontend_root_dir?: string | null;
+  frontend_build_output?: string | null;
+  backend_root_dir?: string | null;
+  strip_api_prefix?: boolean;
+  edge_cache_enabled?: boolean;
+  subdomain?: string | null;
 }
 
 export interface InspectRepoRequest {
@@ -95,7 +122,9 @@ export interface Build {
   commit_sha: string;
   branch: string;
   status: string;
+  build_target?: BuildTarget;
   image_digest: string | null;
+  artifact_prefix?: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -114,6 +143,7 @@ export interface BuildLog {
 export interface TriggerBuildRequest {
   branch?: string;
   commit_sha?: string;
+  target?: BuildTarget;
 }
 
 export interface RuntimeLogEvent {

@@ -20,9 +20,38 @@ export function ProjectLayout() {
   });
 
   const triggerBuildMutation = useMutation({
-    mutationFn: () => api.triggerProjectBuild(projectId),
-    onSuccess: (created) => {
-      toast.success(`Build queued for ${created.branch} @ ${shortSha(created.commit_sha)}`);
+    mutationFn: async () => {
+      const mode = projectQuery.data?.project_mode ?? 'backend';
+      if (mode === 'fullstack') {
+        const [feRes, beRes] = await Promise.allSettled([
+          api.triggerProjectBuild(projectId, { target: 'frontend' }),
+          api.triggerProjectBuild(projectId, { target: 'backend' }),
+        ]);
+        const created = [
+          feRes.status === 'fulfilled' ? feRes.value : null,
+          beRes.status === 'fulfilled' ? beRes.value : null,
+        ].filter((b): b is NonNullable<typeof b> => b != null);
+        if (created.length === 0) {
+          throw new Error('Failed to queue frontend and backend builds.');
+        }
+        const partialError = feRes.status === 'rejected' || beRes.status === 'rejected';
+        return { created, partialError };
+      }
+      const created = await api.triggerProjectBuild(projectId, {
+        target: mode === 'static' ? 'frontend' : 'backend',
+      });
+      return { created: [created], partialError: false };
+    },
+    onSuccess: ({ created, partialError }) => {
+      if (created.length === 2) {
+        toast.success(`Frontend & backend builds queued @ ${shortSha(created[0].commit_sha)}`);
+      } else if (partialError) {
+        toast.warning(
+          `Only ${created[0].build_target ?? 'one'} build queued @ ${shortSha(created[0].commit_sha)}.`,
+        );
+      } else {
+        toast.success(`Build queued for ${created[0].branch} @ ${shortSha(created[0].commit_sha)}`);
+      }
       queryClient.invalidateQueries({ queryKey: queryKeys.builds.list(projectId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(projectId) });
     },
@@ -117,6 +146,11 @@ export function ProjectLayout() {
               </span>
               {project.root_dir && (
                 <span className="font-mono text-foreground">/{project.root_dir}</span>
+              )}
+              {project.project_mode && project.project_mode !== 'backend' && (
+                <span className="rounded-full border border-border-strong bg-panel px-2 py-0.5 text-[11px] font-medium text-foreground">
+                  {project.project_mode === 'static' ? 'Static' : 'Full-Stack'}
+                </span>
               )}
             </div>
           </div>

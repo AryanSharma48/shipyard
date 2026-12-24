@@ -10,7 +10,13 @@ import { Panel } from '@/components/ui/panel';
 import { openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn } from '@/lib/utils';
-import { api, GITHUB_APP_INSTALL_URL, type RepoInspection } from '@/services/api';
+import {
+  api,
+  GITHUB_APP_INSTALL_URL,
+  type ProjectMode,
+  type RepoInspection,
+  type UpdateProjectRequest,
+} from '@/services/api';
 
 export function ProjectSettingsPage() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
@@ -27,6 +33,14 @@ export function ProjectSettingsPage() {
   const [nameError, setNameError] = useState<string | null>(null);
   const [defaultBranch, setDefaultBranch] = useState('');
   const [rootDir, setRootDir] = useState('');
+  const [projectMode, setProjectMode] = useState<ProjectMode>('backend');
+  const [frontendRepoUrl, setFrontendRepoUrl] = useState('');
+  const [frontendRootDir, setFrontendRootDir] = useState('');
+  const [frontendBuildOutput, setFrontendBuildOutput] = useState('');
+  const [backendRootDir, setBackendRootDir] = useState('');
+  const [stripApiPrefix, setStripApiPrefix] = useState(false);
+  const [edgeCacheEnabled, setEdgeCacheEnabled] = useState(true);
+  const [subdomain, setSubdomain] = useState('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -34,6 +48,14 @@ export function ProjectSettingsPage() {
   const projectNameVal = project?.name;
   const projectBranchVal = project?.default_branch;
   const projectRootDirVal = project?.root_dir ?? '';
+  const projectModeVal: ProjectMode = project?.project_mode ?? 'backend';
+  const projectFrontendRepoVal = project?.frontend_repo_url ?? '';
+  const projectFrontendRootVal = project?.frontend_root_dir ?? '';
+  const projectFrontendOutputVal = project?.frontend_build_output ?? '';
+  const projectBackendRootVal = project?.backend_root_dir ?? '';
+  const projectStripPrefixVal = project?.strip_api_prefix ?? false;
+  const projectEdgeCacheVal = project?.edge_cache_enabled ?? true;
+  const projectSubdomainVal = project?.subdomain ?? '';
 
   useEffect(() => {
     if (projectIdVal) {
@@ -41,8 +63,29 @@ export function ProjectSettingsPage() {
       setNameError(null);
       setDefaultBranch(projectBranchVal ?? '');
       setRootDir(projectRootDirVal);
+      setProjectMode(projectModeVal);
+      setFrontendRepoUrl(projectFrontendRepoVal);
+      setFrontendRootDir(projectFrontendRootVal);
+      setFrontendBuildOutput(projectFrontendOutputVal);
+      setBackendRootDir(projectBackendRootVal);
+      setStripApiPrefix(projectStripPrefixVal);
+      setEdgeCacheEnabled(projectEdgeCacheVal);
+      setSubdomain(projectSubdomainVal);
     }
-  }, [projectIdVal, projectNameVal, projectBranchVal, projectRootDirVal]);
+  }, [
+    projectIdVal,
+    projectNameVal,
+    projectBranchVal,
+    projectRootDirVal,
+    projectModeVal,
+    projectFrontendRepoVal,
+    projectFrontendRootVal,
+    projectFrontendOutputVal,
+    projectBackendRootVal,
+    projectStripPrefixVal,
+    projectEdgeCacheVal,
+    projectSubdomainVal,
+  ]);
 
   const inspectMutation = useMutation({
     mutationFn: api.inspectRepo,
@@ -56,8 +99,7 @@ export function ProjectSettingsPage() {
   });
 
   const updateMutation = useMutation({
-    mutationFn: (payload: { name?: string; default_branch?: string; root_dir?: string | null }) =>
-      api.updateProject(projectId, payload),
+    mutationFn: (payload: UpdateProjectRequest) => api.updateProject(projectId, payload),
     onSuccess: (updated) => {
       setNameError(null);
       queryClient.setQueryData(queryKeys.projects.detail(projectId), updated);
@@ -121,11 +163,41 @@ export function ProjectSettingsPage() {
       setNameError('Project name cannot be empty.');
       return;
     }
-    updateMutation.mutate({
+    const payload: UpdateProjectRequest = {
       name: trimmedName !== project.name ? trimmedName : undefined,
       default_branch: defaultBranch.trim() || project.default_branch,
       root_dir: rootDir.trim() ? rootDir.trim() : null,
-    });
+    };
+    if (projectMode !== (project.project_mode ?? 'backend')) {
+      payload.project_mode = projectMode;
+    }
+    const nextFeRepo = frontendRepoUrl.trim() || null;
+    if (nextFeRepo !== (project.frontend_repo_url ?? null)) {
+      payload.frontend_repo_url = nextFeRepo;
+    }
+    const nextFeRoot = frontendRootDir.trim() || null;
+    if (nextFeRoot !== (project.frontend_root_dir ?? null)) {
+      payload.frontend_root_dir = nextFeRoot;
+    }
+    const nextFeOut = frontendBuildOutput.trim() || null;
+    if (nextFeOut !== (project.frontend_build_output ?? null)) {
+      payload.frontend_build_output = nextFeOut;
+    }
+    const nextBeRoot = backendRootDir.trim() || null;
+    if (nextBeRoot !== (project.backend_root_dir ?? null)) {
+      payload.backend_root_dir = nextBeRoot;
+    }
+    if (stripApiPrefix !== (project.strip_api_prefix ?? false)) {
+      payload.strip_api_prefix = stripApiPrefix;
+    }
+    if (edgeCacheEnabled !== (project.edge_cache_enabled ?? true)) {
+      payload.edge_cache_enabled = edgeCacheEnabled;
+    }
+    const nextSub = subdomain.trim().toLowerCase() || null;
+    if (nextSub !== (project.subdomain ?? null)) {
+      payload.subdomain = nextSub;
+    }
+    updateMutation.mutate(payload);
   };
 
   const appConnected = project.github_installation_id != null;
@@ -278,6 +350,165 @@ export function ProjectSettingsPage() {
                   </span>
                 </button>
               ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label htmlFor="settings-mode" className="block text-sm font-medium text-foreground">
+                Project Mode
+              </label>
+              <select
+                id="settings-mode"
+                value={projectMode}
+                onChange={(e) => setProjectMode(e.target.value as ProjectMode)}
+                className="w-full rounded-control border border-border-strong bg-panel px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel"
+              >
+                <option value="static">Static Frontend (R2)</option>
+                <option value="backend">Backend Server (Fargate)</option>
+                <option value="fullstack">Full-Stack (R2 + Fargate)</option>
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <label
+                htmlFor="settings-subdomain"
+                className="block text-sm font-medium text-foreground"
+              >
+                Custom Subdomain
+              </label>
+              <Input
+                id="settings-subdomain"
+                type="text"
+                placeholder="(uses project name)"
+                value={subdomain}
+                onChange={(e) => setSubdomain(e.target.value.toLowerCase())}
+                className="font-mono"
+              />
+            </div>
+          </div>
+
+          {(projectMode === 'static' || projectMode === 'fullstack') && (
+            <div className="space-y-4 rounded-control border border-border bg-canvas p-4">
+              <p className="text-xs font-semibold text-foreground">Static Frontend Settings</p>
+              {projectMode === 'fullstack' && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="settings-frontend-repo"
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    Frontend Repository URL
+                  </label>
+                  <Input
+                    id="settings-frontend-repo"
+                    type="url"
+                    placeholder="Leave blank for monorepo"
+                    value={frontendRepoUrl}
+                    onChange={(e) => setFrontendRepoUrl(e.target.value)}
+                    className="font-mono text-xs"
+                  />
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="settings-frontend-root"
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    Frontend Root Directory
+                  </label>
+                  <Input
+                    id="settings-frontend-root"
+                    type="text"
+                    placeholder="apps/web"
+                    value={frontendRootDir}
+                    onChange={(e) => setFrontendRootDir(e.target.value)}
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="settings-frontend-output"
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    Build Output Directory
+                  </label>
+                  <Input
+                    id="settings-frontend-output"
+                    type="text"
+                    placeholder="dist"
+                    value={frontendBuildOutput}
+                    onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                    className="font-mono text-xs"
+                  />
+                </div>
+              </div>
+              {projectMode === 'fullstack' && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="settings-backend-root"
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    Backend Root Directory
+                  </label>
+                  <Input
+                    id="settings-backend-root"
+                    type="text"
+                    placeholder="apps/api"
+                    value={backendRootDir}
+                    onChange={(e) => setBackendRootDir(e.target.value)}
+                    className="font-mono text-xs"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {(projectMode === 'backend' || projectMode === 'fullstack') && (
+            <div className="space-y-3 rounded-control border border-border bg-canvas p-4">
+              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={edgeCacheEnabled}
+                  onChange={(e) => setEdgeCacheEnabled(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+                />
+                <span>
+                  <span className="block font-semibold text-foreground">
+                    Enable edge caching for GET /api/* responses
+                  </span>
+                  <span className="block text-muted">
+                    Opt-out caching at the edge. Uncheck to send every GET request directly to
+                    Fargate.
+                  </span>
+                </span>
+              </label>
+
+              {edgeCacheEnabled && (
+                <Alert variant="warning" role="note">
+                  Edge caching is enabled by default. Send{' '}
+                  <code className="font-mono">Cache-Control: private, no-store</code> on
+                  user-specific or sensitive routes—or disable this toggle—to avoid leaking cached
+                  responses across users.
+                </Alert>
+              )}
+
+              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={stripApiPrefix}
+                  onChange={(e) => setStripApiPrefix(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+                />
+                <span>
+                  <span className="block font-medium text-foreground">
+                    Strip /api prefix when forwarding to backend
+                  </span>
+                  <span className="block text-muted">
+                    Leave off if your backend routes already start with{' '}
+                    <code className="font-mono">/api</code>.
+                  </span>
+                </span>
+              </label>
             </div>
           )}
 

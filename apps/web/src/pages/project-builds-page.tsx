@@ -11,7 +11,7 @@ import { Panel } from '@/components/ui/panel';
 import { useBuildLogs } from '@/hooks/use-build-logs';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
-import { api, type Build } from '@/services/api';
+import { api, type Build, type BuildTarget } from '@/services/api';
 
 const ACTIVE_BUILD_STATUSES = new Set(['queued', 'building']);
 const ACTIVE_DEPLOY_STATUSES = new Set([
@@ -96,11 +96,47 @@ export function ProjectBuildsPage() {
 
   const buildLogsQuery = useBuildLogs(selected?.id, isSelectedActive);
 
+  const projectMode = projectQuery.data?.project_mode ?? 'backend';
+
   const triggerBuildMutation = useMutation({
-    mutationFn: () => api.triggerProjectBuild(projectId),
-    onSuccess: (created) => {
-      toast.success(`Build queued for ${created.branch} @ ${shortSha(created.commit_sha)}`);
-      setSelectedId(created.id);
+    mutationFn: async (target?: BuildTarget) => {
+      if (target) {
+        const created = await api.triggerProjectBuild(projectId, { target });
+        return { created: [created], partialError: false };
+      }
+      if (projectMode === 'fullstack') {
+        const [feRes, beRes] = await Promise.allSettled([
+          api.triggerProjectBuild(projectId, { target: 'frontend' }),
+          api.triggerProjectBuild(projectId, { target: 'backend' }),
+        ]);
+        const created = [
+          feRes.status === 'fulfilled' ? feRes.value : null,
+          beRes.status === 'fulfilled' ? beRes.value : null,
+        ].filter((b): b is Build => b != null);
+        if (created.length === 0) {
+          throw new Error('Failed to queue frontend and backend builds.');
+        }
+        return {
+          created,
+          partialError: feRes.status === 'rejected' || beRes.status === 'rejected',
+        };
+      }
+      const created = await api.triggerProjectBuild(projectId, {
+        target: projectMode === 'static' ? 'frontend' : 'backend',
+      });
+      return { created: [created], partialError: false };
+    },
+    onSuccess: ({ created, partialError }) => {
+      if (created.length === 2) {
+        toast.success(`Frontend & backend builds queued @ ${shortSha(created[0].commit_sha)}`);
+      } else if (partialError) {
+        toast.warning(
+          `Only ${created[0].build_target ?? 'one'} build queued @ ${shortSha(created[0].commit_sha)}.`,
+        );
+      } else {
+        toast.success(`Build queued for ${created[0].branch} @ ${shortSha(created[0].commit_sha)}`);
+      }
+      setSelectedId(created[0].id);
       queryClient.invalidateQueries({ queryKey: queryKeys.builds.list(projectId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(projectId) });
     },
@@ -154,7 +190,7 @@ export function ProjectBuildsPage() {
         <Button
           variant="primary"
           size="sm"
-          onClick={() => triggerBuildMutation.mutate()}
+          onClick={() => triggerBuildMutation.mutate(undefined)}
           disabled={triggerBuildMutation.isPending}
           aria-busy={triggerBuildMutation.isPending}
         >
@@ -172,20 +208,44 @@ export function ProjectBuildsPage() {
   return (
     <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
       <div className="space-y-2 lg:col-span-5">
-        <div className="flex items-center justify-between px-1 pb-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-1">
           <span className="text-xs font-medium text-muted">
             {builds.length} {builds.length === 1 ? 'build' : 'builds'}
           </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="px-2 py-1"
-            onClick={() => triggerBuildMutation.mutate()}
-            disabled={triggerBuildMutation.isPending}
-            aria-busy={triggerBuildMutation.isPending}
-          >
-            {triggerBuildMutation.isPending ? 'Queueing...' : 'Trigger build'}
-          </Button>
+          <div className="flex items-center gap-1">
+            {projectMode === 'fullstack' && (
+              <>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="px-2 py-1"
+                  onClick={() => triggerBuildMutation.mutate('frontend')}
+                  disabled={triggerBuildMutation.isPending}
+                >
+                  Build frontend
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="px-2 py-1"
+                  onClick={() => triggerBuildMutation.mutate('backend')}
+                  disabled={triggerBuildMutation.isPending}
+                >
+                  Build backend
+                </Button>
+              </>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="px-2 py-1"
+              onClick={() => triggerBuildMutation.mutate(undefined)}
+              disabled={triggerBuildMutation.isPending}
+              aria-busy={triggerBuildMutation.isPending}
+            >
+              {triggerBuildMutation.isPending ? 'Queueing...' : 'Trigger build'}
+            </Button>
+          </div>
         </div>
 
         {builds.map((b) => {
@@ -220,7 +280,14 @@ export function ProjectBuildsPage() {
                 </span>
               </span>
               <span className="mt-2.5 flex items-center justify-between gap-2 text-xs">
-                <span className="font-mono text-foreground">{shortSha(b.commit_sha)}</span>
+                <span className="inline-flex items-center gap-2">
+                  <span className="font-mono text-foreground">{shortSha(b.commit_sha)}</span>
+                  {b.build_target && (
+                    <span className="rounded border border-border px-1.5 py-0.5 text-[10px] text-muted">
+                      {b.build_target}
+                    </span>
+                  )}
+                </span>
                 <span className="font-mono text-muted">{b.branch}</span>
               </span>
             </button>
@@ -257,19 +324,33 @@ export function ProjectBuildsPage() {
                 <dd className="mt-0.5 font-mono text-foreground">{selected.branch}</dd>
               </div>
               <div className="sm:col-span-2">
-                <dt className="text-muted">ECR Image Digest</dt>
+                <dt className="text-muted">
+                  {selected.build_target === 'frontend' ? 'R2 Artifact Prefix' : 'ECR Image Digest'}
+                </dt>
                 <dd className="mt-0.5 flex items-center gap-2">
                   <span className="truncate font-mono text-foreground">
-                    {selected.image_digest ?? 'Pending build completion'}
+                    {selected.build_target === 'frontend'
+                      ? (selected.artifact_prefix ?? 'Pending build completion')
+                      : (selected.image_digest ?? 'Pending build completion')}
                   </span>
-                  {selected.image_digest && (
+                  {(selected.build_target === 'frontend'
+                    ? selected.artifact_prefix
+                    : selected.image_digest) && (
                     <Button
                       variant="ghost"
                       size="sm"
                       className="shrink-0 px-2 py-1"
                       onClick={() => {
-                        navigator.clipboard.writeText(selected.image_digest!);
-                        toast.success('Image digest copied.');
+                        const value =
+                          selected.build_target === 'frontend'
+                            ? selected.artifact_prefix!
+                            : selected.image_digest!;
+                        navigator.clipboard.writeText(value);
+                        toast.success(
+                          selected.build_target === 'frontend'
+                            ? 'R2 artifact prefix copied.'
+                            : 'Image digest copied.',
+                        );
                       }}
                     >
                       Copy
