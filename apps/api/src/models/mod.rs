@@ -7,7 +7,7 @@ pub mod project;
 
 pub use access_request::{AccessRequest, AccessRequestStatus};
 pub use build::{
-    Build, BuildLog, BuildStatus, GitHubInstallation, GitHubInstallationEvent,
+    Build, BuildLog, BuildStatus, BuildTarget, GitHubInstallation, GitHubInstallationEvent,
     GitHubInstallationRepositoriesEvent, GitHubPushEvent, GitHubRepository, MAX_BUILD_LOG_BYTES,
     format_bounded_logs,
 };
@@ -18,6 +18,7 @@ pub use env_var::{
 };
 pub use environment::Environment;
 pub use project::{
-    CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, UpdateProjectRequest,
-    normalize_root_dir,
+    CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, ProjectMode,
+    ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, normalize_root_dir,
+    normalize_subdomain,
 };

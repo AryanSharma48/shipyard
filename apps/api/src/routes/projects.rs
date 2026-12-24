@@ -5,8 +5,9 @@ use crate::builder::{RepoInspection, inspect_github_repo, parse_github_owner_rep
 use crate::error::ApiError;
 use crate::github_app::GitHubInstallationRepo;
 use crate::models::{
-    CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, UpdateProjectRequest,
-    normalize_root_dir,
+    CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, ProjectMode,
+    ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, normalize_root_dir,
+    normalize_subdomain,
 };
 use axum::{
     Extension, Json,
@@ -118,6 +119,16 @@ pub async fn create_project(
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
     payload.validate()?;
     let root_dir = normalize_root_dir(payload.root_dir.as_deref())?;
+    let frontend_root_dir = normalize_root_dir(payload.frontend_root_dir.as_deref())?;
+    let frontend_build_output = normalize_root_dir(payload.frontend_build_output.as_deref())?;
+    let backend_root_dir = normalize_root_dir(payload.backend_root_dir.as_deref())?;
+    let subdomain = normalize_subdomain(payload.subdomain.as_deref())?;
+    let frontend_repo_url = payload
+        .frontend_repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if state
         .store
@@ -128,6 +139,29 @@ pub async fn create_project(
         return Err(ApiError::Conflict(
             "Repository is already connected to a project".to_string(),
         ));
+    }
+    if let Some(frontend_repo) = frontend_repo_url.as_deref()
+        && state
+            .store
+            .find_project_by_repo(frontend_repo)
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::Conflict(
+            "Frontend repository is already connected to a project".to_string(),
+        ));
+    }
+    if let Some(sub) = subdomain.as_deref() {
+        if is_reserved_project_slug(sub) {
+            return Err(ApiError::BadRequest(format!(
+                "Subdomain '{sub}' is reserved"
+            )));
+        }
+        if state.store.public_name_exists(sub, None).await? {
+            return Err(ApiError::Conflict(format!(
+                "Subdomain '{sub}' is already in use"
+            )));
+        }
     }
 
     let base_name = payload.name.trim().to_string();
@@ -144,7 +178,7 @@ pub async fn create_project(
     }
 
     let mut final_name = base_name.clone();
-    if state.store.slug_exists(&base_slug, None).await? {
+    if state.store.public_name_exists(&base_slug, None).await? {
         let mut resolved = None;
         for _ in 0..5 {
             let suffix = &Uuid::new_v4().simple().to_string()[..4];
@@ -154,7 +188,12 @@ pub async fn create_project(
                 .collect();
             let candidate = format!("{suffix_base}-{suffix}");
             let candidate_slug = slugify_project_name(&candidate);
-            if !state.store.slug_exists(&candidate_slug, None).await? {
+            if !state
+                .store
+                .public_name_exists(&candidate_slug, None)
+                .await?
+                && subdomain.as_deref() != Some(candidate_slug.as_str())
+            {
                 resolved = Some(candidate);
                 break;
             }
@@ -195,6 +234,16 @@ pub async fn create_project(
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| "main".to_string()),
         root_dir,
+        project_mode: payload.project_mode.unwrap_or(ProjectMode::Backend),
+        frontend_repo_url,
+        frontend_root_dir,
+        frontend_build_output,
+        backend_root_dir,
+        strip_api_prefix: payload.strip_api_prefix.unwrap_or(false),
+        edge_cache_enabled: payload
+            .edge_cache_enabled
+            .unwrap_or_else(default_edge_cache_enabled),
+        subdomain,
         owner_github_id: auth_user.as_ref().map(|Extension(u)| u.github_id),
         owner_username: auth_user.map(|Extension(u)| u.username),
         github_installation_id,
@@ -249,7 +298,7 @@ pub async fn update_project(
                     "Project name '{slug}' is reserved"
                 )));
             }
-            if state.store.slug_exists(&slug, Some(id)).await? {
+            if state.store.public_name_exists(&slug, Some(id)).await? {
                 return Err(ApiError::Conflict(format!(
                     "Project URL '/apps/{slug}' is not available"
                 )));
@@ -264,11 +313,72 @@ pub async fn update_project(
         Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
         None => None,
     };
+    let frontend_repo_url = match payload.frontend_repo_url {
+        Some(opt) => {
+            let cleaned = opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(repo) = cleaned.as_deref()
+                && let Some(existing) = state.store.find_project_by_repo(repo).await?
+                && existing.id != id
+            {
+                return Err(ApiError::Conflict(
+                    "Frontend repository is already connected to another project".to_string(),
+                ));
+            }
+            Some(cleaned)
+        }
+        None => None,
+    };
+    let frontend_root_dir = match payload.frontend_root_dir {
+        Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
+        None => None,
+    };
+    let frontend_build_output = match payload.frontend_build_output {
+        Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
+        None => None,
+    };
+    let backend_root_dir = match payload.backend_root_dir {
+        Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
+        None => None,
+    };
+    let subdomain = match payload.subdomain {
+        Some(opt) => {
+            let normalized = normalize_subdomain(opt.as_deref())?;
+            if let Some(sub) = normalized.as_deref() {
+                if is_reserved_project_slug(sub) {
+                    return Err(ApiError::BadRequest(format!(
+                        "Subdomain '{sub}' is reserved"
+                    )));
+                }
+                if state.store.public_name_exists(sub, Some(id)).await? {
+                    return Err(ApiError::Conflict(format!(
+                        "Subdomain '{sub}' is already in use"
+                    )));
+                }
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
 
-    let updated = state
-        .store
-        .update_project(id, name, default_branch, root_dir)
-        .await?;
+    let patch = ProjectUpdate {
+        name,
+        default_branch,
+        root_dir,
+        project_mode: payload.project_mode,
+        frontend_repo_url,
+        frontend_root_dir,
+        frontend_build_output,
+        backend_root_dir,
+        strip_api_prefix: payload.strip_api_prefix,
+        edge_cache_enabled: payload.edge_cache_enabled,
+        subdomain,
+    };
+
+    let updated = state.store.update_project(id, patch).await?;
     Ok(Json(updated))
 }
 

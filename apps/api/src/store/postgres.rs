@@ -2,8 +2,9 @@ use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, Deployment, DeploymentStatus,
-    MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, TargetType, format_bounded_logs,
+    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, BuildTarget, Deployment,
+    DeploymentStatus, MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, ProjectMode, ProjectUpdate,
+    TargetType, format_bounded_logs,
 };
 use crate::store::{BoxFuture, ProjectStore, normalize_repo_full_name};
 use chrono::{DateTime, Utc};
@@ -27,6 +28,14 @@ struct ProjectRow {
     repo_url: String,
     default_branch: String,
     root_dir: Option<String>,
+    project_mode: String,
+    frontend_repo_url: Option<String>,
+    frontend_root_dir: Option<String>,
+    frontend_build_output: Option<String>,
+    backend_root_dir: Option<String>,
+    strip_api_prefix: bool,
+    edge_cache_enabled: bool,
+    subdomain: Option<String>,
     owner_github_id: Option<i64>,
     owner_username: Option<String>,
     github_installation_id: Option<i64>,
@@ -34,20 +43,28 @@ struct ProjectRow {
     updated_at: DateTime<Utc>,
 }
 
-impl From<ProjectRow> for Project {
-    fn from(row: ProjectRow) -> Self {
-        Self {
-            id: row.id,
-            name: row.name,
-            repo_url: row.repo_url,
-            default_branch: row.default_branch,
-            root_dir: row.root_dir,
-            owner_github_id: row.owner_github_id,
-            owner_username: row.owner_username,
-            github_installation_id: row.github_installation_id,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        }
+impl ProjectRow {
+    fn into_domain(self) -> Result<Project, ApiError> {
+        Ok(Project {
+            id: self.id,
+            name: self.name,
+            repo_url: self.repo_url,
+            default_branch: self.default_branch,
+            root_dir: self.root_dir,
+            project_mode: ProjectMode::parse(&self.project_mode)?,
+            frontend_repo_url: self.frontend_repo_url,
+            frontend_root_dir: self.frontend_root_dir,
+            frontend_build_output: self.frontend_build_output,
+            backend_root_dir: self.backend_root_dir,
+            strip_api_prefix: self.strip_api_prefix,
+            edge_cache_enabled: self.edge_cache_enabled,
+            subdomain: self.subdomain,
+            owner_github_id: self.owner_github_id,
+            owner_username: self.owner_username,
+            github_installation_id: self.github_installation_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
     }
 }
 
@@ -112,7 +129,10 @@ struct BuildRow {
     commit_sha: String,
     branch: String,
     status: String,
+    build_target: String,
     image_digest: Option<String>,
+    artifact_prefix: Option<String>,
+    delivery_id: Option<String>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
@@ -127,7 +147,10 @@ impl BuildRow {
             commit_sha: self.commit_sha,
             branch: self.branch,
             status: BuildStatus::parse(&self.status)?,
+            build_target: BuildTarget::parse(&self.build_target)?,
             image_digest: self.image_digest,
+            artifact_prefix: self.artifact_prefix,
+            delivery_id: self.delivery_id,
             created_at: self.created_at,
             started_at: self.started_at,
             finished_at: self.finished_at,
@@ -278,11 +301,64 @@ impl ProjectStore for PgProjectStore {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
             let slug = slugify_project_name(&project.name);
+            let frontend_repo_full_name = project
+                .frontend_repo_url
+                .as_deref()
+                .map(normalize_repo_full_name);
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+            // Lock normalized public names (sorted to avoid deadlocks) so slug and subdomain
+            // share one race-safe namespace across concurrent requests.
+            let mut names_to_lock = vec![slug.to_ascii_lowercase()];
+            if let Some(sub) = project.subdomain.as_deref() {
+                let lower = sub.to_ascii_lowercase();
+                if lower != names_to_lock[0] {
+                    names_to_lock.push(lower);
+                }
+            }
+            names_to_lock.sort();
+            for name in &names_to_lock {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                let taken = sqlx::query_scalar::<_, bool>(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1 FROM projects
+                        WHERE LOWER(slug) = LOWER($1) OR LOWER(subdomain) = LOWER($1)
+                    )
+                    "#,
+                )
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+                if taken {
+                    return Err(ApiError::Conflict(format!(
+                        "Project identifier '{name}' is already in use"
+                    )));
+                }
+            }
+
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                INSERT INTO projects (id, name, slug, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                INSERT INTO projects (
+                    id, name, slug, repo_url, default_branch, root_dir,
+                    project_mode, frontend_repo_url, frontend_repo_full_name,
+                    frontend_root_dir, frontend_build_output, backend_root_dir,
+                    strip_api_prefix, edge_cache_enabled, subdomain,
+                    owner_github_id, owner_username, github_installation_id,
+                    created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                RETURNING id, name, repo_url, default_branch, root_dir,
+                          project_mode, frontend_repo_url, frontend_root_dir,
+                          frontend_build_output, backend_root_dir,
+                          strip_api_prefix, edge_cache_enabled, subdomain,
+                          owner_github_id, owner_username, github_installation_id,
+                          created_at, updated_at
                 "#,
             )
             .bind(project.id)
@@ -291,16 +367,26 @@ impl ProjectStore for PgProjectStore {
             .bind(&project.repo_url)
             .bind(&project.default_branch)
             .bind(&project.root_dir)
+            .bind(project.project_mode.as_str())
+            .bind(&project.frontend_repo_url)
+            .bind(&frontend_repo_full_name)
+            .bind(&project.frontend_root_dir)
+            .bind(&project.frontend_build_output)
+            .bind(&project.backend_root_dir)
+            .bind(project.strip_api_prefix)
+            .bind(project.edge_cache_enabled)
+            .bind(&project.subdomain)
             .bind(project.owner_github_id)
             .bind(&project.owner_username)
             .bind(project.github_installation_id)
             .bind(project.created_at)
             .bind(project.updated_at)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
-            Ok(row.into())
+            tx.commit().await.map_err(map_sqlx_error)?;
+            row.into_domain()
         })
     }
 
@@ -308,7 +394,12 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir,
+                       project_mode, frontend_repo_url, frontend_root_dir,
+                       frontend_build_output, backend_root_dir,
+                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       owner_github_id, owner_username, github_installation_id,
+                       created_at, updated_at
                 FROM projects
                 WHERE id = $1
                 "#,
@@ -318,7 +409,7 @@ impl ProjectStore for PgProjectStore {
             .await
             .map_err(map_sqlx_error)?;
 
-            Ok(row.map(Into::into))
+            row.map(ProjectRow::into_domain).transpose()
         })
     }
 
@@ -327,9 +418,16 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir,
+                       project_mode, frontend_repo_url, frontend_root_dir,
+                       frontend_build_output, backend_root_dir,
+                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       owner_github_id, owner_username, github_installation_id,
+                       created_at, updated_at
                 FROM projects
-                WHERE LOWER(slug) = LOWER($1)
+                WHERE LOWER(slug) = LOWER($1) OR LOWER(subdomain) = LOWER($1)
+                ORDER BY (LOWER(subdomain) = LOWER($1)) DESC NULLS LAST, created_at ASC
+                LIMIT 1
                 "#,
             )
             .bind(&slug)
@@ -337,7 +435,7 @@ impl ProjectStore for PgProjectStore {
             .await
             .map_err(map_sqlx_error)?;
 
-            Ok(row.map(Into::into))
+            row.map(ProjectRow::into_domain).transpose()
         })
     }
 
@@ -345,7 +443,12 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir,
+                       project_mode, frontend_repo_url, frontend_root_dir,
+                       frontend_build_output, backend_root_dir,
+                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       owner_github_id, owner_username, github_installation_id,
+                       created_at, updated_at
                 FROM projects
                 ORDER BY created_at DESC
                 "#,
@@ -354,7 +457,7 @@ impl ProjectStore for PgProjectStore {
             .await
             .map_err(map_sqlx_error)?;
 
-            Ok(rows.into_iter().map(Into::into).collect())
+            rows.into_iter().map(ProjectRow::into_domain).collect()
         })
     }
 
@@ -365,7 +468,12 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir,
+                       project_mode, frontend_repo_url, frontend_root_dir,
+                       frontend_build_output, backend_root_dir,
+                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       owner_github_id, owner_username, github_installation_id,
+                       created_at, updated_at
                 FROM projects
                 WHERE owner_github_id = $1
                 ORDER BY created_at DESC
@@ -376,7 +484,7 @@ impl ProjectStore for PgProjectStore {
             .await
             .map_err(map_sqlx_error)?;
 
-            Ok(rows.into_iter().map(Into::into).collect())
+            rows.into_iter().map(ProjectRow::into_domain).collect()
         })
     }
 
@@ -406,6 +514,58 @@ impl ProjectStore for PgProjectStore {
         })
     }
 
+    fn subdomain_exists(
+        &self,
+        subdomain: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let subdomain = subdomain.to_string();
+        Box::pin(async move {
+            let exists = sqlx::query_scalar::<_, bool>(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM projects
+                    WHERE LOWER(subdomain) = LOWER($1)
+                      AND ($2::uuid IS NULL OR id <> $2)
+                )
+                "#,
+            )
+            .bind(&subdomain)
+            .bind(exclude_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(exists)
+        })
+    }
+
+    fn public_name_exists(
+        &self,
+        identifier: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let identifier = identifier.to_string();
+        Box::pin(async move {
+            let exists = sqlx::query_scalar::<_, bool>(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM projects
+                    WHERE (LOWER(slug) = LOWER($1) OR LOWER(subdomain) = LOWER($1))
+                      AND ($2::uuid IS NULL OR id <> $2)
+                )
+                "#,
+            )
+            .bind(&identifier)
+            .bind(exclude_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(exists)
+        })
+    }
+
     fn find_project_by_repo(
         &self,
         repo_identifier: &str,
@@ -415,9 +575,17 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir,
+                       project_mode, frontend_repo_url, frontend_root_dir,
+                       frontend_build_output, backend_root_dir,
+                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       owner_github_id, owner_username, github_installation_id,
+                       created_at, updated_at
                 FROM projects
-                WHERE repo_full_name = $1 OR LOWER(repo_url) = LOWER($2)
+                WHERE repo_full_name = $1
+                   OR frontend_repo_full_name = $1
+                   OR LOWER(repo_url) = LOWER($2)
+                   OR LOWER(frontend_repo_url) = LOWER($2)
                 LIMIT 1
                 "#,
             )
@@ -427,21 +595,24 @@ impl ProjectStore for PgProjectStore {
             .await
             .map_err(map_sqlx_error)?;
 
-            Ok(row.map(Into::into))
+            row.map(ProjectRow::into_domain).transpose()
         })
     }
 
     fn update_project(
         &self,
         id: Uuid,
-        name: Option<String>,
-        default_branch: Option<String>,
-        root_dir: Option<Option<String>>,
+        patch: ProjectUpdate,
     ) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
             let existing = sqlx::query_as::<_, ProjectRow>(
                 r#"
-                SELECT id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                SELECT id, name, repo_url, default_branch, root_dir,
+                       project_mode, frontend_repo_url, frontend_root_dir,
+                       frontend_build_output, backend_root_dir,
+                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       owner_github_id, owner_username, github_installation_id,
+                       created_at, updated_at
                 FROM projects
                 WHERE id = $1
                 "#,
@@ -453,21 +624,94 @@ impl ProjectStore for PgProjectStore {
             .ok_or_else(|| ApiError::NotFound(format!("Project with ID '{id}' not found")))?;
 
             let old_slug = slugify_project_name(&existing.name);
-            let next_name = name.unwrap_or(existing.name);
+            let next_name = patch.name.unwrap_or(existing.name);
             let next_slug = slugify_project_name(&next_name);
-            let next_branch = default_branch.unwrap_or(existing.default_branch);
-            let next_root_dir = match root_dir {
-                Some(new_root) => new_root,
-                None => existing.root_dir,
-            };
+            let next_branch = patch.default_branch.unwrap_or(existing.default_branch);
+            let next_root_dir = patch.root_dir.unwrap_or(existing.root_dir);
+            let next_mode = patch
+                .project_mode
+                .map(|m| m.as_str().to_string())
+                .unwrap_or(existing.project_mode);
+            let next_frontend_repo_url = patch
+                .frontend_repo_url
+                .unwrap_or(existing.frontend_repo_url);
+            let next_frontend_repo_full_name = next_frontend_repo_url
+                .as_deref()
+                .map(normalize_repo_full_name);
+            let next_frontend_root_dir = patch
+                .frontend_root_dir
+                .unwrap_or(existing.frontend_root_dir);
+            let next_frontend_build_output = patch
+                .frontend_build_output
+                .unwrap_or(existing.frontend_build_output);
+            let next_backend_root_dir = patch.backend_root_dir.unwrap_or(existing.backend_root_dir);
+            let next_strip_api_prefix = patch.strip_api_prefix.unwrap_or(existing.strip_api_prefix);
+            let next_edge_cache_enabled = patch
+                .edge_cache_enabled
+                .unwrap_or(existing.edge_cache_enabled);
+            let next_subdomain = patch.subdomain.unwrap_or(existing.subdomain);
             let now = Utc::now();
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+            let mut names_to_lock = vec![next_slug.to_ascii_lowercase()];
+            if let Some(sub) = next_subdomain.as_deref() {
+                let lower = sub.to_ascii_lowercase();
+                if lower != names_to_lock[0] {
+                    names_to_lock.push(lower);
+                }
+            }
+            names_to_lock.sort();
+            for name in &names_to_lock {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                let taken = sqlx::query_scalar::<_, bool>(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1 FROM projects
+                        WHERE (LOWER(slug) = LOWER($1) OR LOWER(subdomain) = LOWER($1))
+                          AND id <> $2
+                    )
+                    "#,
+                )
+                .bind(name)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+                if taken {
+                    return Err(ApiError::Conflict(format!(
+                        "Project identifier '{name}' is already in use"
+                    )));
+                }
+            }
 
             let updated = sqlx::query_as::<_, ProjectRow>(
                 r#"
                 UPDATE projects
-                SET name = $2, slug = $3, default_branch = $4, root_dir = $5, updated_at = $6
+                SET name = $2,
+                    slug = $3,
+                    default_branch = $4,
+                    root_dir = $5,
+                    project_mode = $6,
+                    frontend_repo_url = $7,
+                    frontend_repo_full_name = $8,
+                    frontend_root_dir = $9,
+                    frontend_build_output = $10,
+                    backend_root_dir = $11,
+                    strip_api_prefix = $12,
+                    edge_cache_enabled = $13,
+                    subdomain = $14,
+                    updated_at = $15
                 WHERE id = $1
-                RETURNING id, name, repo_url, default_branch, root_dir, owner_github_id, owner_username, github_installation_id, created_at, updated_at
+                RETURNING id, name, repo_url, default_branch, root_dir,
+                          project_mode, frontend_repo_url, frontend_root_dir,
+                          frontend_build_output, backend_root_dir,
+                          strip_api_prefix, edge_cache_enabled, subdomain,
+                          owner_github_id, owner_username, github_installation_id,
+                          created_at, updated_at
                 "#,
             )
             .bind(id)
@@ -475,8 +719,17 @@ impl ProjectStore for PgProjectStore {
             .bind(&next_slug)
             .bind(&next_branch)
             .bind(&next_root_dir)
+            .bind(&next_mode)
+            .bind(&next_frontend_repo_url)
+            .bind(&next_frontend_repo_full_name)
+            .bind(&next_frontend_root_dir)
+            .bind(&next_frontend_build_output)
+            .bind(&next_backend_root_dir)
+            .bind(next_strip_api_prefix)
+            .bind(next_edge_cache_enabled)
+            .bind(&next_subdomain)
             .bind(now)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -493,12 +746,13 @@ impl ProjectStore for PgProjectStore {
                 .bind(format!("/apps/{next_slug}/"))
                 .bind(format!("https://{old_slug}."))
                 .bind(format!("https://{next_slug}."))
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_error)?;
             }
 
-            Ok(updated.into())
+            tx.commit().await.map_err(map_sqlx_error)?;
+            updated.into_domain()
         })
     }
 
@@ -878,11 +1132,13 @@ impl ProjectStore for PgProjectStore {
             let row = sqlx::query_as::<_, BuildRow>(
                 r#"
                 INSERT INTO builds (
-                    id, project_id, commit_sha, branch, status, image_digest,
+                    id, project_id, commit_sha, branch, status, build_target,
+                    image_digest, artifact_prefix, delivery_id,
                     created_at, started_at, finished_at, failure_reason
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                RETURNING id, project_id, commit_sha, branch, status, image_digest,
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                RETURNING id, project_id, commit_sha, branch, status, build_target,
+                          image_digest, artifact_prefix, delivery_id,
                           created_at, started_at, finished_at, failure_reason
                 "#,
             )
@@ -891,7 +1147,10 @@ impl ProjectStore for PgProjectStore {
             .bind(&build.commit_sha)
             .bind(&build.branch)
             .bind(build.status.as_str())
+            .bind(build.build_target.as_str())
             .bind(&build.image_digest)
+            .bind(&build.artifact_prefix)
+            .bind(&build.delivery_id)
             .bind(build.created_at)
             .bind(build.started_at)
             .bind(build.finished_at)
@@ -908,7 +1167,8 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, BuildRow>(
                 r#"
-                SELECT id, project_id, commit_sha, branch, status, image_digest,
+                SELECT id, project_id, commit_sha, branch, status, build_target,
+                       image_digest, artifact_prefix, delivery_id,
                        created_at, started_at, finished_at, failure_reason
                 FROM builds
                 WHERE id = $1
@@ -931,7 +1191,8 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let rows = sqlx::query_as::<_, BuildRow>(
                 r#"
-                SELECT id, project_id, commit_sha, branch, status, image_digest,
+                SELECT id, project_id, commit_sha, branch, status, build_target,
+                       image_digest, artifact_prefix, delivery_id,
                        created_at, started_at, finished_at, failure_reason
                 FROM builds
                 WHERE project_id = $1
@@ -958,7 +1219,8 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let row = sqlx::query_as::<_, BuildRow>(
                 r#"
-                SELECT id, project_id, commit_sha, branch, status, image_digest,
+                SELECT id, project_id, commit_sha, branch, status, build_target,
+                       image_digest, artifact_prefix, delivery_id,
                        created_at, started_at, finished_at, failure_reason
                 FROM builds
                 WHERE project_id = $1 AND commit_sha = $2
@@ -969,6 +1231,37 @@ impl ProjectStore for PgProjectStore {
             )
             .bind(project_id)
             .bind(&commit_sha)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            row.map(BuildRow::into_domain).transpose()
+        })
+    }
+
+    fn find_build_by_delivery_target(
+        &self,
+        project_id: Uuid,
+        delivery_id: &str,
+        target: BuildTarget,
+    ) -> BoxFuture<'_, Result<Option<Build>, ApiError>> {
+        let delivery_id = delivery_id.to_string();
+        let target_str = target.as_str().to_string();
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, BuildRow>(
+                r#"
+                SELECT id, project_id, commit_sha, branch, status, build_target,
+                       image_digest, artifact_prefix, delivery_id,
+                       created_at, started_at, finished_at, failure_reason
+                FROM builds
+                WHERE project_id = $1 AND delivery_id = $2
+                  AND build_target = $3 AND status <> 'cancelled'
+                LIMIT 1
+                "#,
+            )
+            .bind(project_id)
+            .bind(&delivery_id)
+            .bind(&target_str)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
@@ -989,7 +1282,8 @@ impl ProjectStore for PgProjectStore {
 
             let current_row = sqlx::query_as::<_, BuildRow>(
                 r#"
-                SELECT id, project_id, commit_sha, branch, status, image_digest,
+                SELECT id, project_id, commit_sha, branch, status, build_target,
+                       image_digest, artifact_prefix, delivery_id,
                        created_at, started_at, finished_at, failure_reason
                 FROM builds
                 WHERE id = $1
@@ -1048,7 +1342,8 @@ impl ProjectStore for PgProjectStore {
                     image_digest = $5,
                     failure_reason = $6
                 WHERE id = $1
-                RETURNING id, project_id, commit_sha, branch, status, image_digest,
+                RETURNING id, project_id, commit_sha, branch, status, build_target,
+                          image_digest, artifact_prefix, delivery_id,
                           created_at, started_at, finished_at, failure_reason
                 "#,
             )
@@ -1065,6 +1360,33 @@ impl ProjectStore for PgProjectStore {
             tx.commit().await.map_err(map_sqlx_error)?;
 
             updated_row.into_domain()
+        })
+    }
+
+    fn set_build_artifact_prefix(
+        &self,
+        id: Uuid,
+        artifact_prefix: String,
+    ) -> BoxFuture<'_, Result<Build, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, BuildRow>(
+                r#"
+                UPDATE builds
+                SET artifact_prefix = $2
+                WHERE id = $1
+                RETURNING id, project_id, commit_sha, branch, status, build_target,
+                          image_digest, artifact_prefix, delivery_id,
+                          created_at, started_at, finished_at, failure_reason
+                "#,
+            )
+            .bind(id)
+            .bind(&artifact_prefix)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| ApiError::NotFound(format!("Build with ID '{id}' not found")))?;
+
+            row.into_domain()
         })
     }
 

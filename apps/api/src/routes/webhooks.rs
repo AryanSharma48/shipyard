@@ -1,9 +1,10 @@
 use crate::AppState;
 use crate::error::ApiError;
 use crate::models::{
-    Build, BuildStatus, GitHubInstallationEvent, GitHubInstallationRepositoriesEvent,
-    GitHubPushEvent,
+    Build, BuildStatus, BuildTarget, GitHubInstallationEvent, GitHubInstallationRepositoriesEvent,
+    GitHubPushEvent, ProjectMode,
 };
+use crate::store::normalize_repo_full_name;
 use axum::{
     Json,
     body::Bytes,
@@ -76,7 +77,7 @@ pub async fn handle_github_webhook(
         .get("x-github-event")
         .and_then(|h| h.to_str().ok())
         .unwrap_or("unknown");
-    let result = process_event(&state, event_type, &body).await;
+    let result = process_event(&state, event_type, &body, delivery_id.as_deref()).await;
     if result.is_err()
         && let Some(id) = &delivery_id
     {
@@ -89,6 +90,7 @@ async fn process_event(
     state: &AppState,
     event_type: &str,
     body: &[u8],
+    delivery_id: Option<&str>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     match event_type {
         "ping" => Ok((
@@ -158,38 +160,110 @@ async fn process_event(
             }
 
             let now = Utc::now();
-            let build = Build {
-                id: Uuid::new_v4(),
-                project_id: project.id,
-                commit_sha: push_event.after.clone(),
-                branch: push_event.branch_name().to_string(),
-                status: BuildStatus::Queued,
-                image_digest: None,
-                created_at: now,
-                started_at: None,
-                finished_at: None,
-                failure_reason: None,
+            let pushed_repo = normalize_repo_full_name(&push_event.repository.full_name);
+            let backend_repo = normalize_repo_full_name(&project.repo_url);
+            let separate_frontend_repo = project
+                .frontend_repo_url
+                .as_deref()
+                .map(normalize_repo_full_name)
+                .filter(|f| f != &backend_repo);
+
+            // Decide which build target(s) this push should enqueue.
+            let targets: Vec<BuildTarget> = match project.project_mode {
+                ProjectMode::Static => vec![BuildTarget::Frontend],
+                ProjectMode::Backend => vec![BuildTarget::Backend],
+                ProjectMode::Fullstack => match separate_frontend_repo {
+                    Some(ref frontend_repo) if pushed_repo == *frontend_repo => {
+                        vec![BuildTarget::Frontend]
+                    }
+                    Some(_) => vec![BuildTarget::Backend],
+                    None => vec![BuildTarget::Frontend, BuildTarget::Backend],
+                },
             };
 
-            let created = state.store.create_build(build).await?;
+            let mut queued_ids = Vec::with_capacity(targets.len());
+            for target in targets {
+                // Skip targets already created and enqueued on an earlier attempt of this delivery.
+                let existing = if let Some(did) = delivery_id {
+                    state
+                        .store
+                        .find_build_by_delivery_target(project.id, did, target)
+                        .await?
+                } else {
+                    None
+                };
 
-            // Enqueue build job for background worker processing
-            let job = crate::queue::BuildJob::new(
-                created.id,
-                project.id,
-                created.commit_sha.clone(),
-                created.branch.clone(),
-                project.repo_url.clone(),
-            )
-            .with_root_dir(project.root_dir.clone());
-            state.queue.enqueue(job).await?;
+                let (repo_url, root_dir, build_output_dir) = match target {
+                    BuildTarget::Frontend => (
+                        project.effective_frontend_repo_url().to_string(),
+                        project.effective_frontend_root_dir().map(str::to_string),
+                        project.frontend_build_output.clone(),
+                    ),
+                    BuildTarget::Backend => (
+                        project.repo_url.clone(),
+                        project.effective_backend_root_dir().map(str::to_string),
+                        None,
+                    ),
+                };
+
+                if let Some(existing) = existing {
+                    queued_ids.push(existing.id);
+                    continue;
+                }
+
+                let created = state
+                    .store
+                    .create_build(Build {
+                        id: Uuid::new_v4(),
+                        project_id: project.id,
+                        commit_sha: push_event.after.clone(),
+                        branch: push_event.branch_name().to_string(),
+                        status: BuildStatus::Queued,
+                        build_target: target,
+                        image_digest: None,
+                        artifact_prefix: None,
+                        delivery_id: delivery_id.map(str::to_string),
+                        created_at: now,
+                        started_at: None,
+                        finished_at: None,
+                        failure_reason: None,
+                    })
+                    .await?;
+
+                let job = crate::queue::BuildJob::new(
+                    created.id,
+                    project.id,
+                    created.commit_sha.clone(),
+                    created.branch.clone(),
+                    repo_url,
+                )
+                .with_root_dir(root_dir)
+                .with_target(target)
+                .with_build_output_dir(build_output_dir);
+                if let Err(err) = state.queue.enqueue(job).await {
+                    // Mark cancelled so a delivery retry re-enqueues only this target without
+                    // leaving an orphaned queued row or duplicating earlier succeeded targets.
+                    let _ = state
+                        .store
+                        .update_build_status(
+                            created.id,
+                            BuildStatus::Cancelled,
+                            None,
+                            Some(format!("Failed to enqueue build job: {err}")),
+                        )
+                        .await;
+                    return Err(err);
+                }
+                queued_ids.push(created.id);
+            }
 
             Ok((
                 StatusCode::ACCEPTED,
                 Json(serde_json::json!({
                     "status": "queued",
-                    "build_id": created.id,
-                    "commit_sha": created.commit_sha
+                    "build_id": queued_ids[0],
+                    "build_ids": queued_ids,
+                    "commit_sha": push_event.after
                 })),
             ))
         }

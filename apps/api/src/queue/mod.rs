@@ -2,6 +2,7 @@ pub mod memory;
 pub mod sqs;
 
 use crate::error::ApiError;
+use crate::models::BuildTarget;
 use crate::store::BoxFuture;
 use chrono::{DateTime, Utc};
 pub use memory::MemoryJobQueue;
@@ -19,6 +20,10 @@ pub struct BuildJob {
     pub repo_url: String,
     #[serde(default)]
     pub root_dir: Option<String>,
+    #[serde(default)]
+    pub target: BuildTarget,
+    #[serde(default)]
+    pub build_output_dir: Option<String>,
     pub enqueued_at: DateTime<Utc>,
     #[serde(skip)]
     pub receipt_handle: Option<String>,
@@ -40,6 +45,8 @@ impl BuildJob {
             branch,
             repo_url,
             root_dir: None,
+            target: BuildTarget::Backend,
+            build_output_dir: None,
             enqueued_at: Utc::now(),
             receipt_handle: None,
         }
@@ -47,6 +54,16 @@ impl BuildJob {
 
     pub fn with_root_dir(mut self, root_dir: Option<String>) -> Self {
         self.root_dir = root_dir;
+        self
+    }
+
+    pub fn with_target(mut self, target: BuildTarget) -> Self {
+        self.target = target;
+        self
+    }
+
+    pub fn with_build_output_dir(mut self, build_output_dir: Option<String>) -> Self {
+        self.build_output_dir = build_output_dir;
         self
     }
 }

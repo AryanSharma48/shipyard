@@ -5,7 +5,7 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
     AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, Deployment, DeploymentStatus,
-    MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, format_bounded_logs,
+    MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, ProjectUpdate, format_bounded_logs,
 };
 use chrono::Utc;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -47,6 +47,17 @@ pub trait ProjectStore: Send + Sync {
         slug: &str,
         exclude_id: Option<Uuid>,
     ) -> BoxFuture<'_, Result<bool, ApiError>>;
+    fn subdomain_exists(
+        &self,
+        subdomain: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>>;
+    /// Returns true if `identifier` matches any project's slug OR custom subdomain.
+    fn public_name_exists(
+        &self,
+        identifier: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>>;
     fn find_project_by_repo(
         &self,
         repo_identifier: &str,
@@ -54,9 +65,7 @@ pub trait ProjectStore: Send + Sync {
     fn update_project(
         &self,
         id: Uuid,
-        name: Option<String>,
-        default_branch: Option<String>,
-        root_dir: Option<Option<String>>,
+        patch: ProjectUpdate,
     ) -> BoxFuture<'_, Result<Project, ApiError>>;
     fn set_project_github_installation(
         &self,
@@ -110,12 +119,23 @@ pub trait ProjectStore: Send + Sync {
         project_id: Uuid,
         commit_sha: &str,
     ) -> BoxFuture<'_, Result<Option<Build>, ApiError>>;
+    fn find_build_by_delivery_target(
+        &self,
+        project_id: Uuid,
+        delivery_id: &str,
+        target: crate::models::BuildTarget,
+    ) -> BoxFuture<'_, Result<Option<Build>, ApiError>>;
     fn update_build_status(
         &self,
         id: Uuid,
         status: BuildStatus,
         image_digest: Option<String>,
         failure_reason: Option<String>,
+    ) -> BoxFuture<'_, Result<Build, ApiError>>;
+    fn set_build_artifact_prefix(
+        &self,
+        id: Uuid,
+        artifact_prefix: String,
     ) -> BoxFuture<'_, Result<Build, ApiError>>;
     fn save_build_logs(
         &self,
@@ -204,14 +224,44 @@ impl ProjectStore for MemoryProjectStore {
     fn create_project(&self, project: Project) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
             let target = normalize_repo_full_name(&project.repo_url);
+            let frontend_target = project
+                .frontend_repo_url
+                .as_deref()
+                .map(normalize_repo_full_name);
+            let slug = slugify_project_name(&project.name);
             let mut lock = self.projects.write().await;
-            if lock
-                .values()
-                .any(|p| normalize_repo_full_name(&p.repo_url) == target)
+            let repo_matches = |p: &Project, key: &str| {
+                normalize_repo_full_name(&p.repo_url) == key
+                    || p.frontend_repo_url
+                        .as_deref()
+                        .is_some_and(|f| normalize_repo_full_name(f) == key)
+            };
+            if lock.values().any(|p| repo_matches(p, &target))
+                || frontend_target
+                    .as_deref()
+                    .is_some_and(|ft| lock.values().any(|p| repo_matches(p, ft)))
             {
                 return Err(ApiError::Conflict(
                     "Repository is already connected to a project".to_string(),
                 ));
+            }
+            let name_taken = |p: &Project, key: &str| {
+                slugify_project_name(&p.name).eq_ignore_ascii_case(key)
+                    || p.subdomain
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(key))
+            };
+            if lock.values().any(|p| name_taken(p, &slug)) {
+                return Err(ApiError::Conflict(format!(
+                    "Project identifier '{slug}' is already in use"
+                )));
+            }
+            if let Some(sub) = project.subdomain.as_deref()
+                && lock.values().any(|p| name_taken(p, sub))
+            {
+                return Err(ApiError::Conflict(format!(
+                    "Subdomain '{sub}' is already in use"
+                )));
             }
             lock.insert(project.id, project.clone());
             Ok(project)
@@ -229,6 +279,15 @@ impl ProjectStore for MemoryProjectStore {
         let slug = slug.to_ascii_lowercase();
         Box::pin(async move {
             let lock = self.projects.read().await;
+            // Deterministic precedence: custom subdomain match wins over derived slug match.
+            let by_subdomain = lock.values().find(|p| {
+                p.subdomain
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&slug))
+            });
+            if let Some(project) = by_subdomain {
+                return Ok(Some(project.clone()));
+            }
             Ok(lock
                 .values()
                 .find(|p| slugify_project_name(&p.name) == slug)
@@ -275,6 +334,41 @@ impl ProjectStore for MemoryProjectStore {
         })
     }
 
+    fn subdomain_exists(
+        &self,
+        subdomain: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let subdomain = subdomain.to_ascii_lowercase();
+        Box::pin(async move {
+            let lock = self.projects.read().await;
+            Ok(lock.values().any(|p| {
+                Some(p.id) != exclude_id
+                    && p.subdomain
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&subdomain))
+            }))
+        })
+    }
+
+    fn public_name_exists(
+        &self,
+        identifier: &str,
+        exclude_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        let key = identifier.to_ascii_lowercase();
+        Box::pin(async move {
+            let lock = self.projects.read().await;
+            Ok(lock.values().any(|p| {
+                Some(p.id) != exclude_id
+                    && (slugify_project_name(&p.name).eq_ignore_ascii_case(&key)
+                        || p.subdomain
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&key)))
+            }))
+        })
+    }
+
     fn find_project_by_repo(
         &self,
         repo_identifier: &str,
@@ -284,7 +378,12 @@ impl ProjectStore for MemoryProjectStore {
             let lock = self.projects.read().await;
             Ok(lock
                 .values()
-                .find(|p| normalize_repo_full_name(&p.repo_url) == target)
+                .find(|p| {
+                    normalize_repo_full_name(&p.repo_url) == target
+                        || p.frontend_repo_url
+                            .as_deref()
+                            .is_some_and(|f| normalize_repo_full_name(f) == target)
+                })
                 .cloned())
         })
     }
@@ -292,9 +391,7 @@ impl ProjectStore for MemoryProjectStore {
     fn update_project(
         &self,
         id: Uuid,
-        name: Option<String>,
-        default_branch: Option<String>,
-        root_dir: Option<Option<String>>,
+        patch: ProjectUpdate,
     ) -> BoxFuture<'_, Result<Project, ApiError>> {
         Box::pin(async move {
             let (updated, renamed) = {
@@ -304,14 +401,38 @@ impl ProjectStore for MemoryProjectStore {
                 })?;
 
                 let old_slug = slugify_project_name(&project.name);
-                if let Some(new_name) = name {
+                if let Some(new_name) = patch.name {
                     project.name = new_name;
                 }
-                if let Some(branch) = default_branch {
+                if let Some(branch) = patch.default_branch {
                     project.default_branch = branch;
                 }
-                if let Some(new_root) = root_dir {
+                if let Some(new_root) = patch.root_dir {
                     project.root_dir = new_root;
+                }
+                if let Some(mode) = patch.project_mode {
+                    project.project_mode = mode;
+                }
+                if let Some(frontend_repo_url) = patch.frontend_repo_url {
+                    project.frontend_repo_url = frontend_repo_url;
+                }
+                if let Some(frontend_root_dir) = patch.frontend_root_dir {
+                    project.frontend_root_dir = frontend_root_dir;
+                }
+                if let Some(frontend_build_output) = patch.frontend_build_output {
+                    project.frontend_build_output = frontend_build_output;
+                }
+                if let Some(backend_root_dir) = patch.backend_root_dir {
+                    project.backend_root_dir = backend_root_dir;
+                }
+                if let Some(strip_api_prefix) = patch.strip_api_prefix {
+                    project.strip_api_prefix = strip_api_prefix;
+                }
+                if let Some(edge_cache_enabled) = patch.edge_cache_enabled {
+                    project.edge_cache_enabled = edge_cache_enabled;
+                }
+                if let Some(subdomain) = patch.subdomain {
+                    project.subdomain = subdomain;
                 }
                 project.updated_at = Utc::now();
 
@@ -641,6 +762,27 @@ impl ProjectStore for MemoryProjectStore {
         })
     }
 
+    fn find_build_by_delivery_target(
+        &self,
+        project_id: Uuid,
+        delivery_id: &str,
+        target: crate::models::BuildTarget,
+    ) -> BoxFuture<'_, Result<Option<Build>, ApiError>> {
+        let delivery_id = delivery_id.to_string();
+        Box::pin(async move {
+            let lock = self.builds.read().await;
+            Ok(lock
+                .values()
+                .find(|b| {
+                    b.project_id == project_id
+                        && b.delivery_id.as_deref() == Some(delivery_id.as_str())
+                        && b.build_target == target
+                        && b.status != BuildStatus::Cancelled
+                })
+                .cloned())
+        })
+    }
+
     fn update_build_status(
         &self,
         id: Uuid,
@@ -683,6 +825,21 @@ impl ProjectStore for MemoryProjectStore {
                 build.failure_reason = failure_reason;
             }
 
+            Ok(build.clone())
+        })
+    }
+
+    fn set_build_artifact_prefix(
+        &self,
+        id: Uuid,
+        artifact_prefix: String,
+    ) -> BoxFuture<'_, Result<Build, ApiError>> {
+        Box::pin(async move {
+            let mut lock = self.builds.write().await;
+            let build = lock
+                .get_mut(&id)
+                .ok_or_else(|| ApiError::NotFound(format!("Build with ID '{id}' not found")))?;
+            build.artifact_prefix = Some(artifact_prefix);
             Ok(build.clone())
         })
     }

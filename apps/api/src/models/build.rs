@@ -50,6 +50,33 @@ impl BuildStatus {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildTarget {
+    #[default]
+    Backend,
+    Frontend,
+}
+
+impl BuildTarget {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BuildTarget::Backend => "backend",
+            BuildTarget::Frontend => "frontend",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, ApiError> {
+        match value {
+            "backend" => Ok(BuildTarget::Backend),
+            "frontend" => Ok(BuildTarget::Frontend),
+            other => Err(ApiError::Internal(format!(
+                "Invalid build_target in persistence layer: '{other}'"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Build {
     pub id: Uuid,
@@ -57,7 +84,13 @@ pub struct Build {
     pub commit_sha: String,
     pub branch: String,
     pub status: BuildStatus,
+    #[serde(default)]
+    pub build_target: BuildTarget,
     pub image_digest: Option<String>,
+    #[serde(default)]
+    pub artifact_prefix: Option<String>,
+    #[serde(default)]
+    pub delivery_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,

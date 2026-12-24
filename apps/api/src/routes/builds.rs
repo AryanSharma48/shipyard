@@ -3,7 +3,7 @@ use crate::auth::AuthUser;
 use crate::aws::{AwsCredentials, AwsSigV4Client};
 use crate::builder::{parse_github_owner_repo, validate_commit_sha, validate_git_ref};
 use crate::error::ApiError;
-use crate::models::{Build, BuildLog, BuildStatus};
+use crate::models::{Build, BuildLog, BuildStatus, BuildTarget, ProjectMode};
 use crate::routes::projects::get_owned_project;
 use axum::{
     Extension, Json,
@@ -91,6 +91,7 @@ pub struct BuildLogsResponse {
 pub struct TriggerBuildRequest {
     pub branch: Option<String>,
     pub commit_sha: Option<String>,
+    pub target: Option<BuildTarget>,
 }
 
 pub async fn get_build(
@@ -290,6 +291,30 @@ pub async fn trigger_project_build(
         .to_string();
     validate_git_ref(&branch)?;
 
+    let target = req.target.unwrap_or(match project.project_mode {
+        ProjectMode::Static => BuildTarget::Frontend,
+        ProjectMode::Backend | ProjectMode::Fullstack => BuildTarget::Backend,
+    });
+    if !project.project_mode.allows_target(target) {
+        return Err(ApiError::BadRequest(format!(
+            "Build target '{}' is not allowed for project mode '{}'",
+            target.as_str(),
+            project.project_mode.as_str()
+        )));
+    }
+    let (repo_url, root_dir, build_output_dir) = match target {
+        BuildTarget::Frontend => (
+            project.effective_frontend_repo_url().to_string(),
+            project.effective_frontend_root_dir().map(str::to_string),
+            project.frontend_build_output.clone(),
+        ),
+        BuildTarget::Backend => (
+            project.repo_url.clone(),
+            project.effective_backend_root_dir().map(str::to_string),
+            None,
+        ),
+    };
+
     let commit_sha = match req
         .commit_sha
         .as_deref()
@@ -304,7 +329,7 @@ pub async fn trigger_project_build(
             resolve_latest_commit_sha(
                 &state,
                 project.id,
-                &project.repo_url,
+                &repo_url,
                 &branch,
                 project.github_installation_id,
                 project.owner_github_id,
@@ -319,7 +344,10 @@ pub async fn trigger_project_build(
         commit_sha,
         branch,
         status: BuildStatus::Queued,
+        build_target: target,
         image_digest: None,
+        artifact_prefix: None,
+        delivery_id: None,
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,
@@ -333,9 +361,11 @@ pub async fn trigger_project_build(
         project.id,
         created.commit_sha.clone(),
         created.branch.clone(),
-        project.repo_url.clone(),
+        repo_url,
     )
-    .with_root_dir(project.root_dir.clone());
+    .with_root_dir(root_dir)
+    .with_target(target)
+    .with_build_output_dir(build_output_dir);
     state.queue.enqueue(job).await?;
 
     Ok((StatusCode::ACCEPTED, Json(created)))
