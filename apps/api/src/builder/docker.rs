@@ -1,7 +1,9 @@
 use crate::builder::detector::{NodeProjectConfig, PackageManager};
 use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
+use crate::models::BuildTarget;
 use crate::queue::BuildJob;
+use crate::r2::R2Config;
 use crate::store::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,6 +14,8 @@ use uuid::Uuid;
 pub struct BuildResult {
     pub image_tag: String,
     pub image_digest: String,
+    #[serde(default)]
+    pub artifact_prefix: Option<String>,
     pub logs: Vec<String>,
 }
 
@@ -31,8 +35,31 @@ pub trait ContainerRunner: Send + Sync {
 
     fn build_job(&self, job: &BuildJob) -> BoxFuture<'_, Result<BuildResult, BuildFailure>> {
         let project_id = job.project_id;
+        let build_id = job.build_id;
         let commit_sha = job.commit_sha.clone();
+        let target = job.target;
         Box::pin(async move {
+            if target == BuildTarget::Frontend {
+                let prefix = R2Config::artifact_prefix(project_id, build_id);
+                if commit_sha.contains("fail") {
+                    return Err(BuildFailure {
+                        reason: ApiError::Internal(format!(
+                            "Static frontend build failed for commit '{commit_sha}'"
+                        )),
+                        logs: vec![format!("Static build failed for commit '{commit_sha}'")],
+                    });
+                }
+                return Ok(BuildResult {
+                    image_tag: String::new(),
+                    image_digest: String::new(),
+                    artifact_prefix: Some(prefix.clone()),
+                    logs: vec![
+                        "Step 1/2: Installing frontend dependencies & building static bundle"
+                            .to_string(),
+                        format!("Step 2/2: Synced static bundle to R2 prefix '{prefix}'"),
+                    ],
+                });
+            }
             let config = NodeProjectConfig {
                 package_manager: PackageManager::Npm,
                 install_command: "npm ci".to_string(),
@@ -118,6 +145,7 @@ impl ContainerRunner for MockContainerRunner {
             Ok(BuildResult {
                 image_tag,
                 image_digest,
+                artifact_prefix: None,
                 logs,
             })
         })
@@ -183,6 +211,7 @@ impl ContainerRunner for LocalDockerRunner {
                     Ok(BuildResult {
                         image_tag,
                         image_digest,
+                        artifact_prefix: None,
                         logs,
                     })
                 }
@@ -198,6 +227,7 @@ impl ContainerRunner for LocalDockerRunner {
                     Ok(BuildResult {
                         image_tag,
                         image_digest,
+                        artifact_prefix: None,
                         logs: vec![
                             "Docker daemon unavailable; used container simulator".to_string(),
                         ],

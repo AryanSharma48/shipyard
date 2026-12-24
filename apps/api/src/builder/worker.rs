@@ -1,8 +1,9 @@
 use crate::adapter::RuntimeAdapter;
 use crate::builder::docker::{BuildFailure, ContainerRunner, MockContainerRunner};
 use crate::error::ApiError;
-use crate::models::{Build, BuildStatus, Deployment};
+use crate::models::{Build, BuildStatus, BuildTarget, Deployment};
 use crate::queue::{BuildJob, JobQueue};
+use crate::r2::{DEFAULT_R2_KEEP_DEPLOYS, R2Client, R2Config};
 use crate::store::ProjectStore;
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ pub struct BuildWorker {
     pub queue: Arc<dyn JobQueue>,
     pub adapter: Option<Arc<dyn RuntimeAdapter>>,
     pub runner: Arc<dyn ContainerRunner>,
+    pub r2: Option<R2Client>,
 }
 
 impl BuildWorker {
@@ -20,6 +22,7 @@ impl BuildWorker {
             queue,
             adapter: None,
             runner: Arc::new(MockContainerRunner::new()),
+            r2: R2Config::from_env().map(R2Client::new),
         }
     }
 
@@ -33,6 +36,7 @@ impl BuildWorker {
             queue,
             adapter: Some(adapter),
             runner: Arc::new(MockContainerRunner::new()),
+            r2: R2Config::from_env().map(R2Client::new),
         }
     }
 
@@ -47,11 +51,17 @@ impl BuildWorker {
             queue,
             adapter,
             runner,
+            r2: R2Config::from_env().map(R2Client::new),
         }
     }
 
+    pub fn with_r2(mut self, r2: Option<R2Client>) -> Self {
+        self.r2 = r2;
+        self
+    }
+
     /// Pulls and processes a single build job from the queue.
-    /// If an adapter is configured, automatically triggers a deployment when build succeeds.
+    /// If an adapter is configured, automatically triggers a deployment when a backend build succeeds.
     /// Returns Ok(Some(build)) if a job was processed, Ok(None) if queue was empty.
     pub async fn process_one_job(&self) -> Result<Option<Build>, ApiError> {
         self.process_one_job_with_deployment()
@@ -71,7 +81,11 @@ impl BuildWorker {
         let result = self.execute_build(&job).await;
         let outcome = match result {
             Ok(build) => {
-                let deployment = if let Some(adapter) = &self.adapter {
+                // Static frontend builds upload directly to R2 and do not launch ECS Fargate tasks.
+                let deployment = if job.target == BuildTarget::Backend
+                    && build.build_target == BuildTarget::Backend
+                    && let Some(adapter) = &self.adapter
+                {
                     match crate::orchestrator::execute_deployment(
                         &self.store,
                         adapter,
@@ -130,16 +144,38 @@ impl BuildWorker {
                 reason,
             })?;
 
-        // Fallback to the project's configured root_dir if the queued job omitted it
+        // Fallback to the project's configured root_dir / build output and re-verify target matrix
         let mut effective_job = job.clone();
-        if effective_job.root_dir.is_none()
-            && let Ok(Some(project)) = self.store.get_project(effective_job.project_id).await
-            && project.root_dir.is_some()
-        {
-            effective_job.root_dir = project.root_dir;
+        if let Ok(Some(project)) = self.store.get_project(effective_job.project_id).await {
+            if !project.project_mode.allows_target(effective_job.target) {
+                let err = ApiError::BadRequest(format!(
+                    "Refusing queued job: build target '{}' is not allowed for project mode '{}'",
+                    effective_job.target.as_str(),
+                    project.project_mode.as_str()
+                ));
+                return Err(BuildFailure {
+                    logs: vec![format!("[shipyard] {err}")],
+                    reason: err,
+                });
+            }
+            if effective_job.root_dir.is_none() {
+                effective_job.root_dir = match effective_job.target {
+                    BuildTarget::Frontend => {
+                        project.effective_frontend_root_dir().map(str::to_string)
+                    }
+                    BuildTarget::Backend => {
+                        project.effective_backend_root_dir().map(str::to_string)
+                    }
+                };
+            }
+            if effective_job.target == BuildTarget::Frontend
+                && effective_job.build_output_dir.is_none()
+            {
+                effective_job.build_output_dir = project.frontend_build_output.clone();
+            }
         }
 
-        // Build container image via ContainerRunner
+        // Build container image or static R2 bundle via ContainerRunner
         let result = self.runner.build_job(&effective_job).await?;
 
         self.store
@@ -150,15 +186,37 @@ impl BuildWorker {
                 reason,
             })?;
 
-        // Transition: Building -> Succeeded with real container image digest
+        if let Some(prefix) = &result.artifact_prefix {
+            self.store
+                .set_build_artifact_prefix(job.build_id, prefix.clone())
+                .await
+                .map_err(|reason| BuildFailure {
+                    logs: result.logs.clone(),
+                    reason,
+                })?;
+
+            if let Some(r2) = &self.r2
+                && let Err(err) = r2
+                    .prune_old_deploys(job.project_id, &[prefix.as_str()], DEFAULT_R2_KEEP_DEPLOYS)
+                    .await
+            {
+                eprintln!(
+                    "Warning: failed to prune stale R2 deploys for project {}: {err}",
+                    job.project_id
+                );
+            }
+        }
+
+        let image_digest = if result.image_digest.trim().is_empty() {
+            None
+        } else {
+            Some(result.image_digest)
+        };
+
+        // Transition: Building -> Succeeded
         let finished = self
             .store
-            .update_build_status(
-                job.build_id,
-                BuildStatus::Succeeded,
-                Some(result.image_digest),
-                None,
-            )
+            .update_build_status(job.build_id, BuildStatus::Succeeded, image_digest, None)
             .await
             .map_err(|reason| BuildFailure {
                 logs: result.logs,

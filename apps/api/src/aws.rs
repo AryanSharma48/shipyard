@@ -225,6 +225,87 @@ impl AwsSigV4Client {
         Ok(headers)
     }
 
+    /// Generates an AWS SigV4 query-string presigned URL with `UNSIGNED-PAYLOAD` (used for
+    /// single-object staging uploads without exposing IAM/R2 secret keys to untrusted builders).
+    pub fn presign_url(
+        &self,
+        method: &str,
+        url: &str,
+        service: &str,
+        expires_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<String, ApiError> {
+        if !self.credentials.is_configured() {
+            return Err(ApiError::Internal(format!(
+                "Credentials are not configured for {service} presigning"
+            )));
+        }
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|err| ApiError::Internal(format!("Invalid URL '{url}': {err}")))?;
+        let host_base = parsed
+            .host_str()
+            .ok_or_else(|| ApiError::Internal(format!("URL '{url}' is missing host")))?;
+        let host = match parsed.port() {
+            Some(port) => format!("{host_base}:{port}"),
+            None => host_base.to_string(),
+        };
+        let canonical_uri = if parsed.path().is_empty() {
+            "/"
+        } else {
+            parsed.path()
+        };
+
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let credential_scope = format!(
+            "{date_stamp}/{}/{service}/aws4_request",
+            self.credentials.region
+        );
+        let credential = format!("{}/{credential_scope}", self.credentials.access_key_id);
+
+        let mut query_params: BTreeMap<String, String> = BTreeMap::new();
+        query_params.insert(
+            "X-Amz-Algorithm".to_string(),
+            "AWS4-HMAC-SHA256".to_string(),
+        );
+        query_params.insert("X-Amz-Credential".to_string(), credential);
+        query_params.insert("X-Amz-Date".to_string(), amz_date.clone());
+        query_params.insert("X-Amz-Expires".to_string(), expires_secs.to_string());
+        query_params.insert("X-Amz-SignedHeaders".to_string(), "host".to_string());
+        if let Some(token) = &self.credentials.session_token {
+            query_params.insert("X-Amz-Security-Token".to_string(), token.clone());
+        }
+
+        let canonical_query = query_params
+            .iter()
+            .map(|(k, v)| format!("{}={}", percent_encode_uri(k), percent_encode_uri(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let canonical_headers = format!("host:{host}\n");
+        let canonical_request = format!(
+            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+            hex::encode(Sha256::digest(canonical_request.as_bytes()))
+        );
+
+        let k_date = hmac_sha256(
+            format!("AWS4{}", self.credentials.secret_access_key).as_bytes(),
+            date_stamp.as_bytes(),
+        )?;
+        let k_region = hmac_sha256(&k_date, self.credentials.region.as_bytes())?;
+        let k_service = hmac_sha256(&k_region, service.as_bytes())?;
+        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+
+        Ok(format!(
+            "{}://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}",
+            parsed.scheme()
+        ))
+    }
+
     pub async fn post_json_rpc(
         &self,
         url: &str,
@@ -399,4 +480,18 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, ApiError> {
         .map_err(|err| ApiError::Internal(format!("SigV4 HMAC initialization failed: {err}")))?;
     mac.update(data);
     Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// RFC 3986 percent-encoding for AWS SigV4 query parameters and S3/R2 path segments.
+pub fn percent_encode_uri(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
 }

@@ -4,8 +4,9 @@ use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
 use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
 use crate::github_app::GitHubAppClient;
-use crate::models::normalize_root_dir;
+use crate::models::{BuildTarget, normalize_root_dir};
 use crate::queue::BuildJob;
+use crate::r2::{R2Client, R2Config};
 use crate::store::{BoxFuture, ProjectStore};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +55,7 @@ pub struct CodeBuildContainerRunner {
     ecr_repository_name: String,
     store: Option<Arc<dyn ProjectStore>>,
     github_app: Option<Arc<GitHubAppClient>>,
+    r2: Option<R2Config>,
 }
 
 impl CodeBuildContainerRunner {
@@ -81,6 +83,7 @@ impl CodeBuildContainerRunner {
             ecr_repository_name,
             store: None,
             github_app: None,
+            r2: None,
         })
     }
 
@@ -94,13 +97,18 @@ impl CodeBuildContainerRunner {
         self
     }
 
+    pub fn with_r2(mut self, r2: Option<R2Config>) -> Self {
+        self.r2 = r2;
+        self
+    }
+
     pub fn from_env(ecr_repository_url: impl Into<String>) -> Result<Self, ApiError> {
         let ecr_url = ecr_repository_url.into();
         let credentials = AwsCredentials::from_env(parse_region_from_ecr_url(&ecr_url).as_deref());
         let project_name = non_empty_env("CODEBUILD_PROJECT_NAME")
             .unwrap_or_else(|| "shipyard-builder".to_string());
         let config = CodeBuildConfig::for_region(&credentials.region, project_name, ecr_url);
-        Self::new(AwsSigV4Client::new(credentials), config)
+        Ok(Self::new(AwsSigV4Client::new(credentials), config)?.with_r2(R2Config::from_env()))
     }
 
     async fn execute_job(
@@ -189,6 +197,122 @@ impl CodeBuildContainerRunner {
             ));
         }
 
+        // Static frontend target -> build static assets in CodeBuild and sync directly to Cloudflare R2.
+        if job.target == BuildTarget::Frontend {
+            let r2 = self.r2.as_ref().ok_or_else(|| {
+                ApiError::Internal(
+                    "R2 storage is not configured (set R2_ACCOUNT_ID/R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY)"
+                        .to_string(),
+                )
+            })?;
+
+            let (install_cmd, build_cmd, detected_output_dir) = match &runtime {
+                DetectedRuntime::StaticSite { node, output_dir } => (
+                    node.install_command.clone(),
+                    node.build_command
+                        .clone()
+                        .unwrap_or_else(|| format!("{} run build", node.package_manager.as_str())),
+                    output_dir.clone(),
+                ),
+                DetectedRuntime::Node(node) => (
+                    node.install_command.clone(),
+                    node.build_command
+                        .clone()
+                        .unwrap_or_else(|| format!("{} run build", node.package_manager.as_str())),
+                    "dist".to_string(),
+                ),
+                _ => {
+                    return Err(ApiError::BadRequest(
+                        "Static frontend target requires a Node.js/static web project with package.json"
+                            .to_string(),
+                    ));
+                }
+            };
+            let output_dir = job
+                .build_output_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&detected_output_dir)
+                .to_string();
+
+            let mut public_env_vars: Vec<(String, String)> = Vec::new();
+            if let Some(store) = &self.store {
+                let vars = store.list_env_vars(job.project_id, "production").await?;
+                public_env_vars = vars
+                    .into_iter()
+                    .filter(|v| is_public_frontend_env_key(&v.key))
+                    .map(|v| (v.key, v.value))
+                    .collect();
+                public_env_vars.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+
+            let artifact_prefix = R2Config::artifact_prefix(job.project_id, job.build_id);
+            let staging_key = R2Config::staging_tar_key(job.project_id, job.build_id);
+            let r2_client = R2Client::new(r2.clone());
+            let staging_put_url = r2_client.presign_staging_put_url(&staging_key)?;
+            let codebuild_id = self
+                .start_static_build(
+                    job,
+                    &clone_url,
+                    root_dir.as_deref(),
+                    &install_cmd,
+                    &build_cmd,
+                    &output_dir,
+                    &staging_put_url,
+                    installation_token.as_deref(),
+                    &public_env_vars,
+                )
+                .await?;
+            logs.push(format!(
+                "[shipyard] Started AWS CodeBuild static build '{codebuild_id}' (isolated presigned staging upload)"
+            ));
+
+            let (status, log_group, log_stream) =
+                self.wait_for_build(job.build_id, &codebuild_id).await?;
+            match self
+                .aws
+                .fetch_cloudwatch_logs(
+                    &self.config.logs_endpoint,
+                    log_group.as_deref(),
+                    log_stream.as_deref(),
+                )
+                .await
+            {
+                Ok(cw_lines) if cw_lines.is_empty() && status != "SUCCEEDED" => {
+                    logs.push(
+                        "[shipyard] Warning: CodeBuild returned no CloudWatch log lines for this build"
+                            .to_string(),
+                    );
+                }
+                Ok(cw_lines) => logs.extend(cw_lines),
+                Err(err) => logs.push(format!(
+                    "[shipyard] Warning: failed to fetch CloudWatch build logs: {err}"
+                )),
+            }
+
+            if status != "SUCCEEDED" {
+                return Err(ApiError::Internal(format!(
+                    "CodeBuild static build '{codebuild_id}' ended with status '{status}'"
+                )));
+            }
+
+            let file_count = r2_client
+                .publish_staging_tar(&staging_key, &artifact_prefix)
+                .await?;
+            logs.push(format!(
+                "[shipyard] Control plane published {file_count} static files to R2 s3://{}/{}",
+                r2.bucket, artifact_prefix
+            ));
+
+            return Ok(BuildResult {
+                image_tag: String::new(),
+                image_digest: String::new(),
+                artifact_prefix: Some(artifact_prefix),
+                logs: logs.clone(),
+            });
+        }
+
         let mut build_args: Vec<(String, String)> = Vec::new();
         if let DetectedRuntime::StaticSite { node, output_dir } = &runtime
             && let Some(store) = &self.store
@@ -267,8 +391,67 @@ impl CodeBuildContainerRunner {
         Ok(BuildResult {
             image_tag: full_image_tag,
             image_digest,
+            artifact_prefix: None,
             logs: logs.clone(),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_static_build(
+        &self,
+        job: &BuildJob,
+        clone_url: &str,
+        root_dir: Option<&str>,
+        install_cmd: &str,
+        build_cmd: &str,
+        output_dir: &str,
+        staging_put_url: &str,
+        installation_token: Option<&str>,
+        public_env_vars: &[(String, String)],
+    ) -> Result<String, ApiError> {
+        // Never inject shared R2 access keys/secrets into CodeBuild; only pass a single-object
+        // short-lived presigned PUT URL for this build's temporary staging tarball.
+        let mut env_vars = vec![
+            env_var_json("REPO_URL", clone_url),
+            env_var_json("COMMIT_SHA", &job.commit_sha),
+            env_var_json("BRANCH", &job.branch),
+            env_var_json("SHIPYARD_INSTALL_CMD", install_cmd),
+            env_var_json("SHIPYARD_BUILD_CMD", build_cmd),
+            env_var_json("SHIPYARD_OUTPUT_DIR", output_dir),
+            env_var_json("R2_STAGING_PUT_URL", staging_put_url),
+        ];
+        if let Some(dir) = root_dir {
+            env_vars.push(env_var_json("ROOT_DIR", dir));
+        }
+        if let Some(token) = installation_token {
+            env_vars.push(env_var_json("GITHUB_INSTALLATION_TOKEN", token));
+        }
+        for (key, value) in public_env_vars {
+            env_vars.push(env_var_json(key, value));
+        }
+
+        let payload = serde_json::json!({
+            "projectName": self.config.project_name,
+            "buildspecOverride": render_static_buildspec(),
+            "environmentVariablesOverride": env_vars,
+        });
+        let resp = self
+            .aws
+            .post_json_rpc(
+                &self.config.codebuild_endpoint,
+                "codebuild",
+                "application/x-amz-json-1.1",
+                "CodeBuild_20161006.StartBuild",
+                &payload,
+            )
+            .await?;
+
+        resp.pointer("/build/id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ApiError::Internal("CodeBuild StartBuild response missing build.id".to_string())
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -546,6 +729,84 @@ phases:
         aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
         docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
         docker logout "$ECR_REGISTRY" || true
+"#
+}
+
+pub fn render_static_buildspec() -> &'static str {
+    r#"version: 0.2
+phases:
+  pre_build:
+    commands:
+      - SRC_ROOT="${CODEBUILD_SRC_DIR:-$(pwd)}/src"
+      - mkdir -p "$SRC_ROOT" && cd "$SRC_ROOT"
+      - git init
+      - git remote add origin "$REPO_URL"
+      - |
+        if [ -n "${GITHUB_INSTALLATION_TOKEN:-}" ]; then
+          GIT_ASKPASS_SCRIPT=$(mktemp)
+          cat > "$GIT_ASKPASS_SCRIPT" <<'ASKPASS_EOF'
+        #!/bin/sh
+        case "$1" in
+          *Username*) echo "x-access-token" ;;
+          *) echo "$GITHUB_INSTALLATION_TOKEN" ;;
+        esac
+        ASKPASS_EOF
+          chmod +x "$GIT_ASKPASS_SCRIPT"
+          export GIT_TERMINAL_PROMPT=0
+          GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 1 origin -- "$COMMIT_SHA" || GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 50 origin -- "$BRANCH"
+          rm -f "$GIT_ASKPASS_SCRIPT"
+          unset GITHUB_INSTALLATION_TOKEN
+        else
+          git fetch --depth 1 origin -- "$COMMIT_SHA" || git fetch --depth 50 origin -- "$BRANCH"
+        fi
+      - git checkout --detach "$COMMIT_SHA"
+  build:
+    commands:
+      - |
+        set -eu
+        if [ -n "${CODEBUILD_SRC_DIR:-}" ] && [ -d "$CODEBUILD_SRC_DIR/src" ]; then
+          cd "$CODEBUILD_SRC_DIR/src"
+        elif [ -d src ]; then
+          cd src
+        fi
+        if [ -n "${ROOT_DIR:-}" ]; then
+          if [ ! -d "$ROOT_DIR" ]; then
+            echo "[shipyard] Configured ROOT_DIR '$ROOT_DIR' not found in checked out commit" >&2
+            exit 1
+          fi
+          cd -- "$ROOT_DIR"
+        fi
+        # Run user install/build in a subshell with GitHub token stripped.
+        # Shared R2 credentials are never present in this builder environment.
+        (
+          unset GITHUB_INSTALLATION_TOKEN R2_STAGING_PUT_URL || true
+          eval "$SHIPYARD_INSTALL_CMD"
+          eval "$SHIPYARD_BUILD_CMD"
+        )
+        if [ ! -d "$SHIPYARD_OUTPUT_DIR" ]; then
+          echo "[shipyard] Static output directory '$SHIPYARD_OUTPUT_DIR' not found after build" >&2
+          exit 1
+        fi
+  post_build:
+    commands:
+      - |
+        set -eu
+        if [ "${CODEBUILD_BUILD_SUCCEEDING:-1}" != "1" ]; then
+          echo "[shipyard] Skipping staging upload because build phase failed" >&2
+          exit 1
+        fi
+        if [ -n "${CODEBUILD_SRC_DIR:-}" ] && [ -d "$CODEBUILD_SRC_DIR/src" ]; then
+          cd "$CODEBUILD_SRC_DIR/src"
+        elif [ -d src ]; then
+          cd src
+        fi
+        if [ -n "${ROOT_DIR:-}" ]; then
+          cd -- "$ROOT_DIR"
+        fi
+        STAGING_TAR=$(mktemp /tmp/shipyard-static-XXXXXX.tar)
+        tar --format=ustar -C "./$SHIPYARD_OUTPUT_DIR" -cf "$STAGING_TAR" .
+        curl -fsSL -X PUT -T "$STAGING_TAR" "$R2_STAGING_PUT_URL"
+        rm -f "$STAGING_TAR"
 "#
 }
 

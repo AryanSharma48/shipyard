@@ -4,7 +4,7 @@ pub mod docker;
 pub mod docker_template;
 pub mod worker;
 
-pub use codebuild::{CodeBuildConfig, CodeBuildContainerRunner};
+pub use codebuild::{CodeBuildConfig, CodeBuildContainerRunner, render_static_buildspec};
 pub use detector::{
     DetectedDirectory, DetectedRuntime, NodeDetector, NodeProjectConfig, PackageManager,
     PythonDetector, PythonPackageManager, PythonProjectConfig, RepoInspection, detect_from_dir,

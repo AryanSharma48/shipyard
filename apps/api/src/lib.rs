@@ -7,6 +7,7 @@ pub mod github_app;
 pub mod models;
 pub mod orchestrator;
 pub mod queue;
+pub mod r2;
 pub mod routes;
 pub mod store;
 
