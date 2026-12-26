@@ -1,0 +1,445 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import worker, {
+  type EdgeRouteRecord,
+  type Env,
+  extractSubdomain,
+  isApiPath,
+  rewriteApiPath,
+  sanitizeStaticPath,
+} from './index';
+
+interface FakeR2Item {
+  body: string;
+  contentType?: string;
+  etag?: string;
+}
+
+function makeEnv(
+  routes: Record<string, EdgeRouteRecord | string>,
+  objects: Record<string, FakeR2Item> = {},
+  appDomain = 'shipyard.dev',
+): Env {
+  const kv = {
+    async get(key: string, type?: string) {
+      const val = routes[key];
+      if (val === undefined) return null;
+      if (type === 'json') {
+        return typeof val === 'string' ? JSON.parse(val) : val;
+      }
+      return typeof val === 'string' ? val : JSON.stringify(val);
+    },
+  } as unknown as KVNamespace;
+
+  const bucket = {
+    async get(key: string) {
+      const item = objects[key];
+      if (!item) return null;
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(item.body));
+          controller.close();
+        },
+      });
+      return {
+        body,
+        httpEtag: item.etag ?? `"etag-${key}"`,
+        httpMetadata: item.contentType ? { contentType: item.contentType } : {},
+      };
+    },
+  } as unknown as R2Bucket;
+
+  return {
+    STATIC_BUCKET: bucket,
+    ROUTES_KV: kv,
+    APP_DOMAIN: appDomain,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('host and path helpers', () => {
+  it('extracts valid subdomains and rejects apex, nested, and reserved hosts', () => {
+    expect(extractSubdomain('my-app.shipyard.dev', 'shipyard.dev')).toBe('my-app');
+    expect(extractSubdomain('my-app.shipyard.dev.', 'shipyard.dev.')).toBe('my-app');
+    expect(extractSubdomain('My-App.shipyard.dev:8787', 'https://shipyard.dev/')).toBe('my-app');
+    expect(extractSubdomain('shipyard.dev', 'shipyard.dev')).toBeNull();
+    expect(extractSubdomain('a.b.shipyard.dev', 'shipyard.dev')).toBeNull();
+    expect(extractSubdomain('api.shipyard.dev', 'shipyard.dev')).toBeNull();
+    expect(extractSubdomain('admin.shipyard.dev', 'shipyard.dev')).toBeNull();
+    expect(extractSubdomain('bad_sub.shipyard.dev', 'shipyard.dev')).toBeNull();
+  });
+
+  it('matches /api paths strictly and rewrites only when strip_api_prefix is true', () => {
+    expect(isApiPath('/api')).toBe(true);
+    expect(isApiPath('/api/users')).toBe(true);
+    expect(isApiPath('/apiculture')).toBe(false);
+
+    expect(rewriteApiPath('/api/users', false)).toBe('/api/users');
+    expect(rewriteApiPath('/api/users', true)).toBe('/users');
+    expect(rewriteApiPath('/api', true)).toBe('/');
+    expect(rewriteApiPath('/api/', true)).toBe('/');
+  });
+
+  it('sanitizes static paths and blocks traversal or malformed encoding', () => {
+    expect(sanitizeStaticPath('/')).toBe('');
+    expect(sanitizeStaticPath('/assets/app.js')).toBe('assets/app.js');
+    expect(sanitizeStaticPath('/%2e%2e/secret.txt')).toBeNull();
+    expect(sanitizeStaticPath('/a/../b')).toBeNull();
+    expect(sanitizeStaticPath('/bad\\path')).toBeNull();
+    expect(sanitizeStaticPath('/%E0%A4%A')).toBeNull();
+  });
+});
+
+describe('multi-tenant Worker fetch handler', () => {
+  it('returns 404 for unknown subdomains (JSON or HTML by Accept)', async () => {
+    const env = makeEnv({});
+
+    const jsonRes = await worker.fetch(new Request('https://missing.shipyard.dev/'), env);
+    expect(jsonRes.status).toBe(404);
+    expect(await jsonRes.json()).toEqual({ error: "No active app found for 'missing'." });
+
+    const htmlRes = await worker.fetch(
+      new Request('https://missing.shipyard.dev/', { headers: { accept: 'text/html' } }),
+      env,
+    );
+    expect(htmlRes.status).toBe(404);
+    expect(htmlRes.headers.get('content-type')).toContain('text/html');
+  });
+
+  it('serves static R2 assets, SPA fallback, 404 for missing files, HEAD, 405, and 304', async () => {
+    const env = makeEnv(
+      {
+        'route:docs': {
+          project_id: 'p1',
+          mode: 'static',
+          active_deploy: 'p1/b1/',
+          backend_url: null,
+          strip_api_prefix: false,
+          cache_enabled: true,
+        },
+      },
+      {
+        'p1/b1/index.html': {
+          body: '<html>spa</html>',
+          contentType: 'text/html; charset=utf-8',
+          etag: '"v1-index"',
+        },
+        'p1/b1/assets/app.js': {
+          body: 'console.log("ok")',
+          contentType: 'application/javascript; charset=utf-8',
+          etag: '"v1-js"',
+        },
+        'p1/b1/assets/app-a1b2c3d4.js': {
+          body: 'console.log("hashed")',
+          contentType: 'application/javascript; charset=utf-8',
+          etag: '"v1-hashed"',
+        },
+        'p1/b1/about/index.html': {
+          body: '<html>about</html>',
+          contentType: 'text/html; charset=utf-8',
+        },
+        'other/secret.html': {
+          body: '<html>secret</html>',
+          contentType: 'text/html; charset=utf-8',
+        },
+      },
+    );
+
+    // Root -> index.html with no-cache
+    const root = await worker.fetch(new Request('https://docs.shipyard.dev/'), env);
+    expect(root.status).toBe(200);
+    expect(await root.text()).toBe('<html>spa</html>');
+    expect(root.headers.get('cache-control')).toBe('no-cache');
+
+    // Unhashed asset -> short cache (not immutable)
+    const asset = await worker.fetch(new Request('https://docs.shipyard.dev/assets/app.js'), env);
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get('cache-control')).toBe('public, max-age=300');
+
+    // Content-hashed asset -> immutable cache
+    const hashedAsset = await worker.fetch(
+      new Request('https://docs.shipyard.dev/assets/app-a1b2c3d4.js'),
+      env,
+    );
+    expect(hashedAsset.status).toBe(200);
+    expect(hashedAsset.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+
+    // Multi-page static directory index
+    const about = await worker.fetch(new Request('https://docs.shipyard.dev/about'), env);
+    expect(about.status).toBe(200);
+    expect(await about.text()).toBe('<html>about</html>');
+
+    // Unknown SPA route (no extension) -> index.html with 200
+    const spa = await worker.fetch(new Request('https://docs.shipyard.dev/settings/profile'), env);
+    expect(spa.status).toBe(200);
+    expect(await spa.text()).toBe('<html>spa</html>');
+
+    // Missing asset with extension -> real 404
+    const missingAsset = await worker.fetch(
+      new Request('https://docs.shipyard.dev/assets/missing.js'),
+      env,
+    );
+    expect(missingAsset.status).toBe(404);
+
+    // Conditional ETag (strong and weak) -> 304 Not Modified
+    const notModified = await worker.fetch(
+      new Request('https://docs.shipyard.dev/', { headers: { 'if-none-match': '"v1-index"' } }),
+      env,
+    );
+    expect(notModified.status).toBe(304);
+    expect(await notModified.text()).toBe('');
+
+    const weakNotModified = await worker.fetch(
+      new Request('https://docs.shipyard.dev/', { headers: { 'if-none-match': 'W/"v1-index"' } }),
+      env,
+    );
+    expect(weakNotModified.status).toBe(304);
+
+    // HEAD -> headers only
+    const head = await worker.fetch(
+      new Request('https://docs.shipyard.dev/assets/app.js', { method: 'HEAD' }),
+      env,
+    );
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe('');
+
+    // POST to static -> 405
+    const post = await worker.fetch(
+      new Request('https://docs.shipyard.dev/settings', { method: 'POST' }),
+      env,
+    );
+    expect(post.status).toBe(405);
+    expect(post.headers.get('allow')).toBe('GET, HEAD');
+
+    // Malformed / backslash paths -> 400
+    const invalidPath = await worker.fetch(
+      new Request('https://docs.shipyard.dev/bad%5Cpath'),
+      env,
+    );
+    expect(invalidPath.status).toBe(400);
+  });
+
+  it('honors cache_enabled: false, returns 503 on missing active_deploy, KV errors, and unknown modes', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const env = makeEnv(
+      {
+        'route:nocache': {
+          project_id: 'p1',
+          mode: 'static',
+          active_deploy: 'p1/b1/',
+          backend_url: null,
+          strip_api_prefix: false,
+          cache_enabled: false,
+        },
+        'route:pending': {
+          project_id: 'p2',
+          mode: 'static',
+          active_deploy: null,
+          backend_url: null,
+          strip_api_prefix: false,
+          cache_enabled: true,
+        },
+        'route:badjson': '{not-valid-json',
+        'route:badmode': {
+          project_id: 'p3',
+          mode: 'unknown' as EdgeRouteRecord['mode'],
+          active_deploy: 'p1/b1/',
+          backend_url: null,
+          strip_api_prefix: false,
+          cache_enabled: true,
+        },
+      },
+      {
+        'p1/b1/assets/app-a1b2c3d4.js': {
+          body: 'console.log("ok")',
+          contentType: 'application/javascript; charset=utf-8',
+        },
+      },
+    );
+
+    const noCacheRes = await worker.fetch(
+      new Request('https://nocache.shipyard.dev/assets/app-a1b2c3d4.js'),
+      env,
+    );
+    expect(noCacheRes.status).toBe(200);
+    expect(noCacheRes.headers.get('cache-control')).toBe('no-store');
+
+    // Empty Host header falls back to request URL host
+    const emptyHostRes = await worker.fetch(
+      new Request('https://nocache.shipyard.dev/assets/app-a1b2c3d4.js', {
+        headers: { host: '' },
+      }),
+      env,
+    );
+    expect(emptyHostRes.status).toBe(200);
+
+    const pendingRes = await worker.fetch(new Request('https://pending.shipyard.dev/'), env);
+    expect(pendingRes.status).toBe(503);
+
+    const badJsonRes = await worker.fetch(new Request('https://badjson.shipyard.dev/'), env);
+    expect(badJsonRes.status).toBe(503);
+
+    const badModeRes = await worker.fetch(new Request('https://badmode.shipyard.dev/'), env);
+    expect(badModeRes.status).toBe(503);
+  });
+
+  it('routes fullstack /api/* to backend (verbatim and stripped) and serves other paths from R2', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const target = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      return new Response(
+        JSON.stringify({
+          target,
+          method: init?.method,
+          cookie: headers.get('cookie'),
+          forwardedHost: headers.get('x-forwarded-host'),
+        }),
+        {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'set-cookie': 'session=abc; HttpOnly; SameSite=Lax',
+          },
+        },
+      );
+    });
+
+    const env = makeEnv(
+      {
+        'route:shop': {
+          project_id: 'p2',
+          mode: 'fullstack',
+          active_deploy: 'p2/b2/',
+          backend_url: 'https://control.shipyard.dev/apps/shop',
+          strip_api_prefix: false,
+          cache_enabled: true,
+        },
+        'route:stripped': {
+          project_id: 'p3',
+          mode: 'fullstack',
+          active_deploy: 'p3/b3/',
+          backend_url: 'https://control.shipyard.dev/apps/stripped',
+          strip_api_prefix: true,
+          cache_enabled: true,
+        },
+      },
+      {
+        'p2/b2/index.html': { body: '<html>shop</html>', contentType: 'text/html; charset=utf-8' },
+      },
+    );
+
+    // Fullstack /api/* verbatim with cookies & query string preserved
+    const apiRes = await worker.fetch(
+      new Request('https://shop.shipyard.dev/api/orders?page=2', {
+        method: 'POST',
+        headers: { cookie: 'session=abc', 'content-type': 'application/json' },
+        body: JSON.stringify({ item: 1 }),
+      }),
+      env,
+    );
+    expect(apiRes.status).toBe(200);
+    expect(apiRes.headers.get('set-cookie')).toContain('session=abc');
+    expect(await apiRes.json()).toEqual({
+      target: 'https://control.shipyard.dev/apps/shop/api/orders?page=2',
+      method: 'POST',
+      cookie: 'session=abc',
+      forwardedHost: 'shop.shipyard.dev',
+    });
+
+    // Fullstack strip_api_prefix = true
+    const strippedRes = await worker.fetch(
+      new Request('https://stripped.shipyard.dev/api/users?active=1'),
+      env,
+    );
+    expect(await strippedRes.json()).toMatchObject({
+      target: 'https://control.shipyard.dev/apps/stripped/users?active=1',
+    });
+
+    // Non-API path starting with /api prefix word (/apiculture) stays on frontend R2
+    const nonApi = await worker.fetch(new Request('https://shop.shipyard.dev/apiculture'), env);
+    expect(nonApi.status).toBe(200);
+    expect(await nonApi.text()).toBe('<html>shop</html>');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('forwards all paths in backend mode and returns 503/502 on missing or failing upstreams', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('connection reset'));
+
+    const env = makeEnv({
+      'route:down': {
+        project_id: 'p4',
+        mode: 'backend',
+        active_deploy: null,
+        backend_url: 'https://control.shipyard.dev/apps/down',
+        strip_api_prefix: false,
+        cache_enabled: true,
+      },
+      'route:unconfigured': {
+        project_id: 'p5',
+        mode: 'backend',
+        active_deploy: null,
+        backend_url: null,
+        strip_api_prefix: false,
+        cache_enabled: true,
+      },
+    });
+
+    const badGateway = await worker.fetch(new Request('https://down.shipyard.dev/health'), env);
+    expect(badGateway.status).toBe(502);
+
+    const unavailable = await worker.fetch(
+      new Request('https://unconfigured.shipyard.dev/health'),
+      env,
+    );
+    expect(unavailable.status).toBe(503);
+  });
+
+  it('rewrites same-origin upstream Location, overwrites spoofed X-Forwarded-For, and strips Connection-nominated headers', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const reqHeaders = new Headers(init?.headers);
+      expect(reqHeaders.get('x-forwarded-for')).toBe('203.0.113.9');
+      expect(reqHeaders.get('x-custom-hop')).toBeNull();
+      expect(reqHeaders.get('connection')).toBeNull();
+
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: 'https://control.shipyard.dev/login?next=/dashboard',
+          connection: 'x-upstream-hop',
+          'x-upstream-hop': 'secret',
+        },
+      });
+    });
+
+    const env = makeEnv({
+      'route:shop': {
+        project_id: 'p2',
+        mode: 'fullstack',
+        active_deploy: 'p2/b2/',
+        backend_url: 'https://control.shipyard.dev/apps/shop',
+        strip_api_prefix: false,
+        cache_enabled: true,
+      },
+    });
+
+    const res = await worker.fetch(
+      new Request('https://shop.shipyard.dev/api/auth', {
+        headers: {
+          'cf-connecting-ip': '203.0.113.9',
+          'x-forwarded-for': '127.0.0.1',
+          connection: 'x-custom-hop',
+          'x-custom-hop': 'drop-me',
+        },
+      }),
+      env,
+    );
+
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('https://shop.shipyard.dev/login?next=/dashboard');
+    expect(res.headers.get('x-upstream-hop')).toBeNull();
+    expect(res.headers.get('connection')).toBeNull();
+  });
+});

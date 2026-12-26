@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod auth;
 pub mod aws;
 pub mod builder;
+pub mod cloudflare;
 pub mod error;
 pub mod github_app;
 pub mod models;

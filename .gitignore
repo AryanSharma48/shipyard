@@ -11,6 +11,7 @@ AGENTS.md
 *.tfstate.*
 *.tfvars
 .terraform.lock.hcl
+.wrangler/
 .commandcode*
 /design/
 

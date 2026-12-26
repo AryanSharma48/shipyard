@@ -1,0 +1,15 @@
+name = "shipyard-edge"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+routes = [{ pattern = "*.shipyardcloud.site/*", zone_name = "shipyardcloud.site" }]
+
+[vars]
+APP_DOMAIN = "shipyardcloud.site"
+
+[[r2_buckets]]
+binding = "STATIC_BUCKET"
+bucket_name = "shipyard-static"
+
+[[kv_namespaces]]
+binding = "ROUTES_KV"
+id = "ed34acbd9b4b440bb4a1625e7a992ba0"
