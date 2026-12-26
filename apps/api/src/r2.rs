@@ -580,7 +580,10 @@ pub fn select_stale_keys(
     keep_prefixes: &[&str],
     keep_count: usize,
 ) -> Vec<String> {
-    let protected: HashSet<&str> = keep_prefixes.iter().copied().collect();
+    let protected: HashSet<&str> = keep_prefixes
+        .iter()
+        .map(|p| p.trim_end_matches('/'))
+        .collect();
     let mut groups: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
 
     for (key, last_modified) in objects {
@@ -605,7 +608,7 @@ pub fn select_stale_keys(
 
     let mut non_protected: Vec<(String, String, Vec<String>)> = groups
         .into_iter()
-        .filter(|(prefix, _)| !protected.contains(prefix.as_str()))
+        .filter(|(prefix, _)| !protected.contains(prefix.trim_end_matches('/')))
         .map(|(prefix, (latest, keys))| (prefix, latest, keys))
         .collect();
 

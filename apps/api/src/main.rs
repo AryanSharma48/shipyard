@@ -1,6 +1,7 @@
 use shipyard_api::adapter::{EcsFargateRuntimeAdapter, RuntimeAdapter};
 use shipyard_api::auth::OAuthConfig;
 use shipyard_api::builder::{BuildWorker, CodeBuildContainerRunner};
+use shipyard_api::cloudflare::{CloudflareKvClient, CloudflareKvConfig};
 use shipyard_api::github_app::GitHubAppClient;
 use shipyard_api::queue::SqsJobQueue;
 use shipyard_api::store::PgProjectStore;
@@ -42,10 +43,15 @@ async fn main() {
     if github_app.is_some() {
         println!("Configured GitHub App installation token authentication");
     }
+    let cf_kv = CloudflareKvConfig::from_env().map(CloudflareKvClient::new);
+    if cf_kv.is_some() {
+        println!("Configured Cloudflare KV edge routing client");
+    }
     state = state
         .with_github_config(github_api_base)
         .with_github_app(github_app)
-        .with_oauth_config(OAuthConfig::from_env());
+        .with_oauth_config(OAuthConfig::from_env())
+        .with_cf_kv(cf_kv.clone());
 
     if let Ok(queue_url) = std::env::var("SQS_QUEUE_URL")
         && !queue_url.trim().is_empty()
@@ -164,6 +170,7 @@ async fn main() {
             Some(state.adapter.clone()),
             Arc::new(runner),
         )
+        .with_cf_kv(cf_kv.clone())
     } else {
         println!("ECR_REPOSITORY_URL not set; using MockContainerRunner");
         BuildWorker::with_adapter(
@@ -171,6 +178,7 @@ async fn main() {
             state.queue.clone(),
             state.adapter.clone(),
         )
+        .with_cf_kv(cf_kv.clone())
     };
     tokio::spawn(async move {
         loop {

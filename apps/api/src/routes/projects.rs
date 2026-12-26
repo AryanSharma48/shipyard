@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::adapter::ecs::{is_reserved_project_slug, slugify_project_name};
 use crate::auth::AuthUser;
 use crate::builder::{RepoInspection, inspect_github_repo, parse_github_owner_repo};
+use crate::cloudflare::EdgeRouteRecord;
 use crate::error::ApiError;
 use crate::github_app::GitHubInstallationRepo;
 use crate::models::{
@@ -9,6 +10,7 @@ use crate::models::{
     ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, normalize_root_dir,
     normalize_subdomain,
 };
+use crate::orchestrator::resolve_edge_backend_url;
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -386,7 +388,12 @@ pub async fn update_project(
         subdomain,
     };
 
+    let kv_fields_requested = patch.name.is_some()
+        || patch.subdomain.is_some()
+        || patch.strip_api_prefix.is_some()
+        || patch.edge_cache_enabled.is_some();
     let updated = state.store.update_project(id, patch).await?;
+    sync_project_kv_on_update(&state, &existing, &updated, kv_fields_requested).await?;
     Ok(Json(updated))
 }
 
@@ -395,9 +402,95 @@ pub async fn delete_project(
     auth_user: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    get_owned_project(&state, id, auth_user.as_deref()).await?;
+    let project = get_owned_project(&state, id, auth_user.as_deref()).await?;
     state.store.delete_project(id).await?;
+    if let (Some(kv), Some(sub)) = (&state.cf_kv, project.effective_subdomain())
+        && let Err(err) = kv.delete_route(&sub).await
+    {
+        eprintln!(
+            "Warning: failed to delete Cloudflare KV route '{sub}' for deleted project {}: {err}",
+            project.id
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sync_project_kv_on_update(
+    state: &AppState,
+    existing: &Project,
+    updated: &Project,
+    kv_fields_requested: bool,
+) -> Result<(), ApiError> {
+    let Some(kv) = &state.cf_kv else {
+        return Ok(());
+    };
+
+    let old_sub = existing.effective_subdomain();
+    let new_sub = updated.effective_subdomain();
+    let kv_changed = old_sub != new_sub
+        || existing.strip_api_prefix != updated.strip_api_prefix
+        || existing.edge_cache_enabled != updated.edge_cache_enabled;
+
+    if !kv_changed && !kv_fields_requested {
+        return Ok(());
+    }
+
+    let existing_route = match old_sub.as_deref() {
+        Some(sub) => kv.get_route(sub).await?,
+        None => None,
+    };
+
+    let healthy = state
+        .store
+        .find_healthy_deployment(updated.id, "production")
+        .await?;
+
+    let next_route = if let Some(mut route) = existing_route.clone() {
+        route.strip_api_prefix = updated.strip_api_prefix;
+        route.cache_enabled = updated.edge_cache_enabled;
+        if let Some(ref dep) = healthy
+            && let Some(fresh_url) = resolve_edge_backend_url(updated, dep)
+        {
+            route.backend_url = Some(fresh_url);
+        }
+        Some(route)
+    } else if let Some(ref dep) = healthy {
+        let active_deploy = match updated.project_mode {
+            ProjectMode::Static | ProjectMode::Fullstack => dep.frontend_deploy_prefix.clone(),
+            ProjectMode::Backend => None,
+        };
+        let backend_url = resolve_edge_backend_url(updated, dep);
+        let candidate = EdgeRouteRecord {
+            project_id: updated.id,
+            mode: updated.project_mode,
+            active_deploy,
+            backend_url,
+            strip_api_prefix: updated.strip_api_prefix,
+            cache_enabled: updated.edge_cache_enabled,
+        };
+        candidate.validate().ok().map(|()| candidate)
+    } else {
+        None
+    };
+
+    // Write the new subdomain key before deleting the old one so renames have zero downtime.
+    if let (Some(sub), Some(route)) = (new_sub.as_deref(), next_route.as_ref())
+        && (old_sub != new_sub || existing_route.as_ref() != Some(route))
+    {
+        kv.put_route(sub, route).await?;
+    }
+
+    if old_sub != new_sub
+        && let Some(old) = old_sub.as_deref()
+        && let Err(err) = kv.delete_route(old).await
+    {
+        eprintln!(
+            "Warning: failed to delete old Cloudflare KV route '{old}' after rename for project {}: {err}",
+            updated.id
+        );
+    }
+
+    Ok(())
 }
 
 pub async fn inspect_project_repo(

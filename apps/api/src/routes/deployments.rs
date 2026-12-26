@@ -19,14 +19,18 @@ pub async fn create_deployment(
     payload.validate()?;
     get_owned_project(&state, payload.project_id, auth_user.as_deref()).await?;
 
-    let deployment = crate::orchestrator::execute_deployment(
+    let deployment = crate::orchestrator::execute_deployment_with_options(
         &state.store,
         &state.adapter,
         payload.project_id,
         &payload.commit_sha,
-        payload.target_type,
-        payload.build_id,
-        payload.environment.as_deref(),
+        crate::orchestrator::DeployOptions {
+            target_type: payload.target_type,
+            build_id: payload.build_id,
+            environment: payload.environment.as_deref(),
+            cf_kv: state.cf_kv.as_ref(),
+            ..Default::default()
+        },
     )
     .await?;
 
@@ -85,7 +89,12 @@ pub async fn rollback_deployment(
 
     get_owned_project(&state, existing.project_id, auth_user.as_deref()).await?;
 
-    let rolled_back =
-        crate::orchestrator::execute_rollback(&state.store, &state.adapter, existing).await?;
+    let rolled_back = crate::orchestrator::execute_rollback_with_kv(
+        &state.store,
+        &state.adapter,
+        existing,
+        state.cf_kv.as_ref(),
+    )
+    .await?;
     Ok(Json(rolled_back))
 }

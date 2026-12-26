@@ -21,6 +21,7 @@ use axum::{
     middleware,
     routing::{any, delete, get, post, put},
 };
+use cloudflare::CloudflareKvClient;
 use github_app::GitHubAppClient;
 use queue::JobQueue;
 use routes::builds::LiveBuildLogCache;
@@ -43,6 +44,7 @@ pub struct AppState {
     pub cloudwatch_logs_endpoint: Option<String>,
     pub aws_credentials: Option<AwsCredentials>,
     pub live_build_logs: Arc<LiveBuildLogCache>,
+    pub cf_kv: Option<CloudflareKvClient>,
 }
 
 impl AppState {
@@ -67,7 +69,13 @@ impl AppState {
             cloudwatch_logs_endpoint: None,
             aws_credentials: None,
             live_build_logs: Arc::new(LiveBuildLogCache::new()),
+            cf_kv: None,
         }
+    }
+
+    pub fn with_cf_kv(mut self, cf_kv: Option<CloudflareKvClient>) -> Self {
+        self.cf_kv = cf_kv;
+        self
     }
 
     pub fn with_cloudwatch_logs(

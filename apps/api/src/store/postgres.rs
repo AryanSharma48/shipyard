@@ -78,6 +78,7 @@ struct DeploymentRow {
     target_type: String,
     status: String,
     target_url: Option<String>,
+    frontend_deploy_prefix: Option<String>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
@@ -95,6 +96,7 @@ impl DeploymentRow {
             target_type: TargetType::parse(&self.target_type)?,
             status: DeploymentStatus::parse(&self.status)?,
             target_url: self.target_url,
+            frontend_deploy_prefix: self.frontend_deploy_prefix,
             created_at: self.created_at,
             started_at: self.started_at,
             finished_at: self.finished_at,
@@ -850,6 +852,16 @@ impl ProjectStore for PgProjectStore {
         Box::pin(async move {
             let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
 
+            let lock_key = format!(
+                "deploy:{}:{}",
+                deployment.project_id, deployment.environment
+            );
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(&lock_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+
             let active_id: Option<Uuid> = sqlx::query_scalar(
                 r#"
                 SELECT id
@@ -878,11 +890,11 @@ impl ProjectStore for PgProjectStore {
                 r#"
                 INSERT INTO deployments (
                     id, project_id, build_id, environment, commit_sha, target_type, status,
-                    target_url, failure_reason, created_at, started_at, finished_at
+                    target_url, frontend_deploy_prefix, failure_reason, created_at, started_at, finished_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                 RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
-                          target_url, created_at, started_at, finished_at, failure_reason
+                          target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(deployment.id)
@@ -893,6 +905,7 @@ impl ProjectStore for PgProjectStore {
             .bind(deployment.target_type.as_str())
             .bind(deployment.status.as_str())
             .bind(&deployment.target_url)
+            .bind(&deployment.frontend_deploy_prefix)
             .bind(&deployment.failure_reason)
             .bind(deployment.created_at)
             .bind(deployment.started_at)
@@ -912,7 +925,7 @@ impl ProjectStore for PgProjectStore {
             let row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE id = $1
                 "#,
@@ -935,7 +948,7 @@ impl ProjectStore for PgProjectStore {
             let rows = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE project_id = $1
                 ORDER BY created_at DESC
@@ -962,7 +975,7 @@ impl ProjectStore for PgProjectStore {
             let row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE project_id = $1 AND environment = $2 AND status = 'healthy'
                 ORDER BY created_at DESC
@@ -991,7 +1004,7 @@ impl ProjectStore for PgProjectStore {
             let current_row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE id = $1
                 FOR UPDATE
@@ -1062,7 +1075,7 @@ impl ProjectStore for PgProjectStore {
                     failure_reason = $5
                 WHERE id = $1
                 RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
-                          target_url, created_at, started_at, finished_at, failure_reason
+                          target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(id)
@@ -1092,7 +1105,7 @@ impl ProjectStore for PgProjectStore {
                 SET target_url = $2
                 WHERE id = $1
                 RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
-                          target_url, created_at, started_at, finished_at, failure_reason
+                          target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(id)

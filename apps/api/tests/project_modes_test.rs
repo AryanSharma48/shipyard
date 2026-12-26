@@ -509,7 +509,12 @@ async fn webhook_routes_static_fullstack_monorepo_and_separate_repos() {
         .unwrap();
     assert_eq!(fe_build.build_target, BuildTarget::Frontend);
     assert!(fe_build.artifact_prefix.is_some());
-    assert!(fe_dep.is_none());
+    let fe_dep = fe_dep.expect("separate-repo frontend push should record a frontend-only deploy");
+    assert_eq!(
+        fe_dep.status,
+        shipyard_api::models::DeploymentStatus::Healthy
+    );
+    assert_eq!(fe_dep.frontend_deploy_prefix, fe_build.artifact_prefix);
 }
 
 #[tokio::test]

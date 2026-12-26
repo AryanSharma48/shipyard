@@ -173,6 +173,25 @@ impl Project {
             .as_deref()
             .or(self.root_dir.as_deref())
     }
+
+    /// Effective public subdomain for edge routing (`subdomain` falls back to slugified `name`).
+    pub fn effective_subdomain(&self) -> Option<String> {
+        if let Some(raw_sub) = self
+            .subdomain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let sub = normalize_subdomain(Some(raw_sub)).ok().flatten()?;
+            return (!crate::adapter::ecs::is_reserved_project_slug(&sub)).then_some(sub);
+        }
+        let slug = crate::adapter::ecs::slugify_project_name(&self.name);
+        if slug.is_empty() || crate::adapter::ecs::is_reserved_project_slug(&slug) {
+            None
+        } else {
+            Some(slug)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

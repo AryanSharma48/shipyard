@@ -20,8 +20,7 @@ impl CloudflareKvConfig {
     pub fn from_env() -> Option<Self> {
         let account_id =
             non_empty_env("CF_ACCOUNT_ID").or_else(|| non_empty_env("R2_ACCOUNT_ID"))?;
-        let api_token =
-            non_empty_env("CF_KV_API_TOKEN").or_else(|| non_empty_env("CF_API_TOKEN"))?;
+        let api_token = non_empty_env("CF_KV_API_TOKEN")?;
         let namespace_id = non_empty_env("CF_KV_NAMESPACE_ID")?;
         let api_base_url = non_empty_env("CF_API_BASE_URL")
             .unwrap_or_else(|| DEFAULT_CLOUDFLARE_API_BASE.to_string());

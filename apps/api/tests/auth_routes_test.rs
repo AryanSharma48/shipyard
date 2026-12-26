@@ -660,6 +660,7 @@ async fn admin_access_requests_includes_approved_user_projects_and_status() {
             commit_sha: "abcdef1234567".to_string(),
             status: DeploymentStatus::Healthy,
             target_url: Some("https://orders-api.shipyardcloud.site/".to_string()),
+            frontend_deploy_prefix: None,
             created_at: now,
             started_at: Some(now),
             finished_at: Some(now),

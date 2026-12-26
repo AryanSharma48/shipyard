@@ -1323,6 +1323,7 @@ async fn test_ecs_health_check_falls_back_to_root_on_4xx_only() {
             target_type: Default::default(),
             status: DeploymentStatus::Verifying,
             target_url: Some(format!("http://{addr}")),
+            frontend_deploy_prefix: None,
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,

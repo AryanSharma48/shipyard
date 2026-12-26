@@ -115,6 +115,8 @@ pub struct Deployment {
     pub target_type: TargetType,
     pub status: DeploymentStatus,
     pub target_url: Option<String>,
+    #[serde(default)]
+    pub frontend_deploy_prefix: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
