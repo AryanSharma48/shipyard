@@ -2,8 +2,8 @@ use crate::AppState;
 use crate::auth::{AuthUser, constant_time_eq, is_admin_username};
 use crate::error::ApiError;
 use crate::models::{
-    EdgeTelemetryBatchRequest, Project, ProjectMode, ProjectTelemetryResponse, UsageResponse,
-    summarize_rollups, truncate_to_hour,
+    EdgeTelemetryBatchRequest, Project, ProjectMode, ProjectTelemetryResponse,
+    ProjectTelemetrySummary, UsageResponse, summarize_rollups, truncate_to_hour,
 };
 use crate::routes::projects::get_owned_project;
 use axum::{
@@ -108,10 +108,57 @@ pub struct IngestTelemetryResponse {
     pub accepted: u64,
 }
 
-fn current_month_start(now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn current_month_start(now: DateTime<Utc>) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
         .single()
         .unwrap_or(now)
+}
+
+pub(crate) fn rolling_24h_since(now: DateTime<Utc>) -> DateTime<Utc> {
+    truncate_to_hour(now - TimeDelta::hours(DEFAULT_WINDOW_HOURS - 1))
+}
+
+pub(crate) async fn build_user_usage(
+    state: &AppState,
+    github_id: i64,
+    username: &str,
+    period_start: DateTime<Utc>,
+    now: DateTime<Utc>,
+    edge_24h: ProjectTelemetrySummary,
+) -> Result<UsageResponse, ApiError> {
+    let is_admin = is_admin_username(state.oauth.allowed_github_username.as_deref(), username);
+    let totals = state
+        .store
+        .get_user_monthly_compute_usage(github_id, period_start, now)
+        .await?;
+
+    let effective_limit = match state.store.get_user_limit(github_id).await? {
+        Some(custom) => custom.monthly_fargate_seconds_limit,
+        None if is_admin => None,
+        None => state.default_monthly_fargate_seconds_limit,
+    };
+
+    let (remaining_seconds, usage_percent) = match effective_limit {
+        Some(limit) if limit > 0 => {
+            let remaining = (limit - totals.fargate_seconds_used).max(0);
+            let pct = ((totals.fargate_seconds_used as f64 / limit as f64) * 100.0).min(100.0);
+            (Some(remaining), Some(pct))
+        }
+        Some(_) => (Some(0), Some(100.0)),
+        None => (None, None),
+    };
+
+    Ok(UsageResponse {
+        period_start,
+        fargate_seconds_used: totals.fargate_seconds_used,
+        monthly_fargate_seconds_limit: effective_limit,
+        remaining_seconds,
+        usage_percent,
+        wake_count: totals.wake_count,
+        active_tasks: totals.active_tasks,
+        is_admin,
+        edge_24h,
+    })
 }
 
 pub async fn ingest_edge_telemetry(
@@ -225,8 +272,20 @@ pub async fn get_usage(
 ) -> Result<Json<UsageResponse>, ApiError> {
     let now = Utc::now();
     let period_start = current_month_start(now);
+    let since_24h = rolling_24h_since(now);
 
     let Some(Extension(user)) = auth_user else {
+        let project_ids: Vec<Uuid> = state
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let rollups = state
+            .store
+            .list_edge_telemetry_for_projects(&project_ids, since_24h)
+            .await?;
         return Ok(Json(UsageResponse {
             period_start,
             fargate_seconds_used: 0,
@@ -236,42 +295,31 @@ pub async fn get_usage(
             wake_count: 0,
             active_tasks: 0,
             is_admin: true,
+            edge_24h: summarize_rollups(&rollups),
         }));
     };
 
-    let is_admin = is_admin_username(
-        state.oauth.allowed_github_username.as_deref(),
-        &user.username,
-    );
-    let totals = state
+    let project_ids: Vec<Uuid> = state
         .store
-        .get_user_monthly_compute_usage(user.github_id, period_start, now)
+        .list_projects_by_owner(user.github_id)
+        .await?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let rollups = state
+        .store
+        .list_edge_telemetry_for_projects(&project_ids, since_24h)
         .await?;
+    let edge_24h = summarize_rollups(&rollups);
 
-    let effective_limit = match state.store.get_user_limit(user.github_id).await? {
-        Some(custom) => custom.monthly_fargate_seconds_limit,
-        None if is_admin => None,
-        None => state.default_monthly_fargate_seconds_limit,
-    };
-
-    let (remaining_seconds, usage_percent) = match effective_limit {
-        Some(limit) if limit > 0 => {
-            let remaining = (limit - totals.fargate_seconds_used).max(0);
-            let pct = ((totals.fargate_seconds_used as f64 / limit as f64) * 100.0).min(100.0);
-            (Some(remaining), Some(pct))
-        }
-        Some(_) => (Some(0), Some(100.0)),
-        None => (None, None),
-    };
-
-    Ok(Json(UsageResponse {
+    let usage = build_user_usage(
+        &state,
+        user.github_id,
+        &user.username,
         period_start,
-        fargate_seconds_used: totals.fargate_seconds_used,
-        monthly_fargate_seconds_limit: effective_limit,
-        remaining_seconds,
-        usage_percent,
-        wake_count: totals.wake_count,
-        active_tasks: totals.active_tasks,
-        is_admin,
-    }))
+        now,
+        edge_24h,
+    )
+    .await?;
+    Ok(Json(usage))
 }

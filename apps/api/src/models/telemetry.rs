@@ -42,6 +42,7 @@ pub struct UsageResponse {
     pub wake_count: i64,
     pub active_tasks: i64,
     pub is_admin: bool,
+    pub edge_24h: ProjectTelemetrySummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,7 +112,7 @@ impl EdgeTelemetryEventInput {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProjectTelemetrySummary {
     pub request_count: i64,
     pub cache_hit_count: i64,

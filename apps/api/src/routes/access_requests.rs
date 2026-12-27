@@ -1,13 +1,19 @@
 use crate::AppState;
 use crate::auth::{AuthUser, is_admin_username};
 use crate::error::ApiError;
-use crate::models::{AccessRequest, AccessRequestStatus, DeploymentStatus};
+use crate::models::{
+    AccessRequest, AccessRequestStatus, DeploymentStatus, EdgeTelemetryRollup, UsageResponse,
+    summarize_rollups,
+};
+use crate::routes::telemetry::{build_user_usage, current_month_start, rolling_24h_since};
 use axum::{
     Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 const MAX_NOTE_LEN: usize = 500;
@@ -18,6 +24,7 @@ pub struct AdminUserProject {
     pub name: String,
     pub repo_url: String,
     pub latest_deployment_status: Option<DeploymentStatus>,
+    pub requests_24h: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -25,6 +32,8 @@ pub struct AdminAccessRequestItem {
     #[serde(flatten)]
     pub request: AccessRequest,
     pub projects: Vec<AdminUserProject>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<UsageResponse>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,10 +92,29 @@ pub async fn list_access_requests(
     let requests = state.store.list_access_requests().await?;
     let all_projects = state.store.list_projects().await?;
 
+    let now = Utc::now();
+    let period_start = current_month_start(now);
+    let since_24h = rolling_24h_since(now);
+    let all_project_ids: Vec<Uuid> = all_projects.iter().map(|p| p.id).collect();
+    let all_rollups = state
+        .store
+        .list_edge_telemetry_for_projects(&all_project_ids, since_24h)
+        .await?;
+
+    let mut rollups_by_project: HashMap<Uuid, Vec<EdgeTelemetryRollup>> = HashMap::new();
+    for rollup in all_rollups {
+        rollups_by_project
+            .entry(rollup.project_id)
+            .or_default()
+            .push(rollup);
+    }
+
     let mut items = Vec::with_capacity(requests.len());
     for req in requests {
         let mut projects = Vec::new();
+        let mut telemetry = None;
         if req.status == AccessRequestStatus::Approved {
+            let mut user_rollups = Vec::new();
             // shortcut: N+1 deployment lookup per approved user's project; fold into a single SQL query if admin project count grows large
             for project in all_projects.iter().filter(|p| {
                 p.owner_github_id == Some(req.github_id)
@@ -102,17 +130,42 @@ pub async fn list_access_requests(
                     .into_iter()
                     .next()
                     .map(|d| d.status);
+                let project_rollups = rollups_by_project
+                    .get(&project.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let requests_24h = project_rollups
+                    .iter()
+                    .fold(0i64, |acc, r| acc.saturating_add(r.request_count));
+                user_rollups.extend_from_slice(project_rollups);
+
                 projects.push(AdminUserProject {
                     id: project.id,
                     name: project.name.clone(),
                     repo_url: project.repo_url.clone(),
                     latest_deployment_status,
+                    requests_24h,
                 });
             }
+
+            let edge_24h = summarize_rollups(&user_rollups);
+            // shortcut: per-user compute lookup in loop; fold into a single grouped SQL query if approved user count grows large
+            telemetry = Some(
+                build_user_usage(
+                    &state,
+                    req.github_id,
+                    &req.username,
+                    period_start,
+                    now,
+                    edge_24h,
+                )
+                .await?,
+            );
         }
         items.push(AdminAccessRequestItem {
             request: req,
             projects,
+            telemetry,
         });
     }
 

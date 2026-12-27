@@ -479,18 +479,6 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
         Box::pin(async move { routes.read().await.get(&key).is_some_and(|r| !r.sleeping) })
     }
 
-    fn is_awake(&self, project_id: Uuid, environment: &str) -> BoxFuture<'_, bool> {
-        let routes = self.routes.clone();
-        let key = (project_id, environment.to_string());
-        Box::pin(async move {
-            routes
-                .read()
-                .await
-                .get(&key)
-                .is_some_and(|r| !r.sleeping && r.upstream_url.is_some())
-        })
-    }
-
     fn resolve_upstream(
         &self,
         project_id: Uuid,

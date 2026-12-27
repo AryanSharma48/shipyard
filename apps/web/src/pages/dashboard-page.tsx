@@ -36,6 +36,12 @@ export function DashboardPage() {
     staleTime: 60_000,
   });
 
+  const usageQuery = useQuery({
+    queryKey: queryKeys.telemetry.usage(),
+    queryFn: api.getUsage,
+    staleTime: 30_000,
+  });
+
   const projects = projectsQuery.data ?? [];
   const q = deferredSearch.trim().toLowerCase();
   const filteredProjects = q
@@ -116,6 +122,90 @@ export function DashboardPage() {
             </Button>
           </Panel>
         )}
+
+      {usageQuery.data && (
+        <Panel className="space-y-4 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">Usage &amp; Traffic (24h)</h2>
+              <p className="mt-0.5 text-xs text-muted">
+                Monthly Fargate compute and edge traffic across your projects.
+              </p>
+            </div>
+            <span className="font-mono text-xs tabular-nums text-muted">
+              {usageQuery.data.wake_count} wake{usageQuery.data.wake_count === 1 ? '' : 's'} ·{' '}
+              {usageQuery.data.active_tasks} active
+            </span>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-foreground">
+                Monthly Fargate Compute:{' '}
+                <span className="font-mono tabular-nums">
+                  {(usageQuery.data.fargate_seconds_used / 3600).toFixed(2)}h
+                </span>
+                {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
+                  <span className="font-mono tabular-nums text-muted">
+                    {' '}
+                    / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
+                  </span>
+                ) : (
+                  <span className="text-muted"> / Uncapped</span>
+                )}
+              </span>
+              {usageQuery.data.usage_percent !== null && (
+                <span className="font-mono tabular-nums text-muted">
+                  {usageQuery.data.usage_percent.toFixed(0)}%
+                </span>
+              )}
+            </div>
+            {usageQuery.data.usage_percent !== null && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
+                <div
+                  className={
+                    usageQuery.data.usage_percent >= 100
+                      ? 'h-full rounded-full bg-status-failed transition-all'
+                      : usageQuery.data.usage_percent >= 80
+                        ? 'h-full rounded-full bg-status-queued transition-all'
+                        : 'h-full rounded-full bg-foreground transition-all'
+                  }
+                  style={{
+                    width: `${Math.min(100, Math.max(0, usageQuery.data.usage_percent))}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-control border border-border bg-canvas p-3">
+              <p className="text-[11px] uppercase tracking-wider text-muted">Requests (24h)</p>
+              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                {usageQuery.data.edge_24h.request_count.toLocaleString()}
+              </p>
+            </div>
+            <div className="rounded-control border border-border bg-canvas p-3">
+              <p className="text-[11px] uppercase tracking-wider text-muted">Cache Hit Rate</p>
+              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                {usageQuery.data.edge_24h.cache_hit_rate.toFixed(1)}%
+              </p>
+            </div>
+            <div className="rounded-control border border-border bg-canvas p-3">
+              <p className="text-[11px] uppercase tracking-wider text-muted">Error Rate</p>
+              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                {usageQuery.data.edge_24h.error_rate.toFixed(1)}%
+              </p>
+            </div>
+            <div className="rounded-control border border-border bg-canvas p-3">
+              <p className="text-[11px] uppercase tracking-wider text-muted">Avg Latency</p>
+              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
+                {Math.round(usageQuery.data.edge_24h.avg_latency_ms)} ms
+              </p>
+            </div>
+          </div>
+        </Panel>
+      )}
 
       {projects.length > 1 && (
         <div className="max-w-sm">

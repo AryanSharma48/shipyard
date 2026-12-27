@@ -514,3 +514,199 @@ async fn edge_wake_and_proxy_enforce_compute_caps_and_no_wake_guard() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(adapter.wake_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn usage_and_admin_endpoints_aggregate_per_user_telemetry() {
+    use shipyard_api::models::{AccessRequestStatus, EdgeTelemetryRollup, truncate_to_hour};
+
+    let jwt_secret = "test-jwt-secret";
+    let state = make_jwt_state(jwt_secret, Some("admin-user"));
+
+    let alice = AuthUser {
+        github_id: 801,
+        username: "alice".to_string(),
+        avatar_url: None,
+        email: None,
+    };
+    let bob = AuthUser {
+        github_id: 802,
+        username: "bob".to_string(),
+        avatar_url: None,
+        email: None,
+    };
+    let admin = AuthUser {
+        github_id: 1,
+        username: "admin-user".to_string(),
+        avatar_url: None,
+        email: None,
+    };
+
+    // Approve Alice, leave Bob pending.
+    state
+        .store
+        .upsert_access_request(&alice, None)
+        .await
+        .unwrap();
+    state
+        .store
+        .update_access_request_status(alice.github_id, AccessRequestStatus::Approved)
+        .await
+        .unwrap();
+    state.store.upsert_access_request(&bob, None).await.unwrap();
+
+    let alice_p1 = state
+        .store
+        .create_project(make_project(
+            "alice-web",
+            "https://github.com/alice/web",
+            alice.github_id,
+            ProjectMode::Fullstack,
+        ))
+        .await
+        .unwrap();
+    let alice_p2 = state
+        .store
+        .create_project(make_project(
+            "alice-api",
+            "https://github.com/alice/api",
+            alice.github_id,
+            ProjectMode::Backend,
+        ))
+        .await
+        .unwrap();
+    let bob_p1 = state
+        .store
+        .create_project(make_project(
+            "bob-site",
+            "https://github.com/bob/site",
+            bob.github_id,
+            ProjectMode::Static,
+        ))
+        .await
+        .unwrap();
+
+    let bucket_hour = truncate_to_hour(Utc::now());
+    state
+        .store
+        .upsert_edge_telemetry(&[
+            EdgeTelemetryRollup {
+                project_id: alice_p1.id,
+                bucket_hour,
+                request_count: 10,
+                cache_hit_count: 6,
+                status_2xx: 9,
+                status_4xx: 1,
+                status_5xx: 0,
+                latency_sum_ms: 500,
+                latency_max_ms: 90,
+            },
+            EdgeTelemetryRollup {
+                project_id: alice_p2.id,
+                bucket_hour,
+                request_count: 10,
+                cache_hit_count: 2,
+                status_2xx: 8,
+                status_4xx: 1,
+                status_5xx: 1,
+                latency_sum_ms: 1500,
+                latency_max_ms: 300,
+            },
+            EdgeTelemetryRollup {
+                project_id: bob_p1.id,
+                bucket_hour,
+                request_count: 99,
+                cache_hit_count: 99,
+                status_2xx: 99,
+                status_4xx: 0,
+                status_5xx: 0,
+                latency_sum_ms: 990,
+                latency_max_ms: 20,
+            },
+        ])
+        .await
+        .unwrap();
+
+    state
+        .store
+        .record_compute_start(
+            Some(alice.github_id),
+            alice_p2.id,
+            "production",
+            None,
+            "deploy",
+        )
+        .await
+        .unwrap();
+
+    let app = create_app(state);
+
+    // 1. Alice's GET /usage aggregates only Alice's 2 projects (20 reqs, not Bob's 99).
+    let alice_token = sign_jwt(&alice, jwt_secret, 3600).unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/usage")
+                .header("authorization", format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let usage = read_json(resp).await;
+    assert_eq!(usage["edge_24h"]["request_count"], 20);
+    assert_eq!(usage["edge_24h"]["cache_hit_count"], 8);
+    assert_eq!(usage["edge_24h"]["avg_latency_ms"], 100.0);
+    assert_eq!(usage["edge_24h"]["max_latency_ms"], 300);
+    assert_eq!(usage["wake_count"], 1);
+    assert_eq!(usage["active_tasks"], 1);
+
+    // 2. Non-admin cannot read /admin/access-requests.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/admin/access-requests")
+                .header("authorization", format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin gets per-user telemetry for approved Alice and none for pending Bob.
+    let admin_token = sign_jwt(&admin, jwt_secret, 3600).unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/admin/access-requests")
+                .header("authorization", format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let items = read_json(resp).await;
+    let list = items.as_array().unwrap();
+    let alice_item = list.iter().find(|i| i["username"] == "alice").unwrap();
+    let bob_item = list.iter().find(|i| i["username"] == "bob").unwrap();
+
+    assert_eq!(alice_item["telemetry"]["edge_24h"]["request_count"], 20);
+    assert_eq!(alice_item["telemetry"]["wake_count"], 1);
+    assert_eq!(alice_item["telemetry"]["active_tasks"], 1);
+    assert_eq!(alice_item["projects"].as_array().unwrap().len(), 2);
+    assert!(
+        alice_item["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["requests_24h"] == 10)
+    );
+    assert!(bob_item.get("telemetry").is_none());
+}

@@ -163,7 +163,78 @@ export function AdminPage() {
                   </div>
 
                   {req.status === 'approved' && (
-                    <div className="sm:pl-12">
+                    <div className="space-y-3 sm:pl-12">
+                      {req.telemetry && (
+                        <div className="space-y-2.5 rounded-control border border-border bg-canvas p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-foreground">
+                              Fargate Compute:{' '}
+                              <span className="font-mono tabular-nums">
+                                {(req.telemetry.fargate_seconds_used / 3600).toFixed(2)}h
+                              </span>
+                              {req.telemetry.monthly_fargate_seconds_limit !== null ? (
+                                <span className="font-mono tabular-nums text-muted">
+                                  {' '}
+                                  / {(req.telemetry.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
+                                  {req.telemetry.usage_percent !== null
+                                    ? ` (${req.telemetry.usage_percent.toFixed(0)}%)`
+                                    : ''}
+                                </span>
+                              ) : (
+                                <span className="text-muted"> / Uncapped</span>
+                              )}
+                            </span>
+                            <span className="font-mono tabular-nums text-muted">
+                              {req.telemetry.wake_count} wake
+                              {req.telemetry.wake_count === 1 ? '' : 's'} ·{' '}
+                              {req.telemetry.active_tasks} active
+                            </span>
+                          </div>
+                          {req.telemetry.usage_percent !== null && (
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
+                              <div
+                                className={
+                                  req.telemetry.usage_percent >= 100
+                                    ? 'h-full rounded-full bg-status-failed transition-all'
+                                    : req.telemetry.usage_percent >= 80
+                                      ? 'h-full rounded-full bg-status-queued transition-all'
+                                      : 'h-full rounded-full bg-foreground transition-all'
+                                }
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, req.telemetry.usage_percent))}%`,
+                                }}
+                              />
+                            </div>
+                          )}
+                          <div className="grid grid-cols-2 gap-2 pt-0.5 text-xs sm:grid-cols-4">
+                            <div>
+                              <span className="text-muted">Requests (24h): </span>
+                              <span className="font-mono font-medium tabular-nums text-foreground">
+                                {req.telemetry.edge_24h.request_count.toLocaleString()}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-muted">Cache hit: </span>
+                              <span className="font-mono font-medium tabular-nums text-foreground">
+                                {req.telemetry.edge_24h.cache_hit_rate.toFixed(1)}%
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-muted">Errors: </span>
+                              <span className="font-mono font-medium tabular-nums text-foreground">
+                                {req.telemetry.edge_24h.error_rate.toFixed(1)}%
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-muted">Avg latency: </span>
+                              <span className="font-mono font-medium tabular-nums text-foreground">
+                                {Math.round(req.telemetry.edge_24h.avg_latency_ms)} ms
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       {userProjects.length === 0 ? (
                         <p className="text-xs text-muted">No projects yet.</p>
                       ) : (
@@ -185,6 +256,11 @@ export function AdminPage() {
                                   ) : (
                                     <span className="inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-panel px-2.5 py-0.5 text-xs font-medium text-foreground">
                                       No deploys
+                                    </span>
+                                  )}
+                                  {project.requests_24h !== undefined && (
+                                    <span className="font-mono tabular-nums text-muted">
+                                      {project.requests_24h.toLocaleString()} reqs (24h)
                                     </span>
                                   )}
                                 </div>

@@ -233,6 +233,11 @@ pub trait ProjectStore: Send + Sync {
         project_id: Uuid,
         since: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>>;
+    fn list_edge_telemetry_for_projects(
+        &self,
+        project_ids: &[Uuid],
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>>;
 }
 
 #[derive(Clone, Default)]
@@ -1282,6 +1287,27 @@ impl ProjectStore for MemoryProjectStore {
             let mut items: Vec<EdgeTelemetryRollup> = lock
                 .values()
                 .filter(|r| r.project_id == project_id && r.bucket_hour >= since)
+                .cloned()
+                .collect();
+            items.sort_by_key(|r| r.bucket_hour);
+            Ok(items)
+        })
+    }
+
+    fn list_edge_telemetry_for_projects(
+        &self,
+        project_ids: &[Uuid],
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>> {
+        let project_ids: HashSet<Uuid> = project_ids.iter().copied().collect();
+        Box::pin(async move {
+            if project_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let lock = self.edge_telemetry.read().await;
+            let mut items: Vec<EdgeTelemetryRollup> = lock
+                .values()
+                .filter(|r| project_ids.contains(&r.project_id) && r.bucket_hour >= since)
                 .cloned()
                 .collect();
             items.sort_by_key(|r| r.bucket_hour);

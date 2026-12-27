@@ -2000,6 +2000,35 @@ impl ProjectStore for PgProjectStore {
             Ok(rows.into_iter().map(Into::into).collect())
         })
     }
+
+    fn list_edge_telemetry_for_projects(
+        &self,
+        project_ids: &[Uuid],
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>> {
+        let project_ids = project_ids.to_vec();
+        Box::pin(async move {
+            if project_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let rows = sqlx::query_as::<_, EdgeTelemetryRollupRow>(
+                r#"
+                SELECT project_id, bucket_hour, request_count, cache_hit_count,
+                       status_2xx, status_4xx, status_5xx, latency_sum_ms, latency_max_ms
+                FROM edge_telemetry_rollups
+                WHERE project_id = ANY($1) AND bucket_hour >= $2
+                ORDER BY bucket_hour ASC
+                "#,
+            )
+            .bind(&project_ids)
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
 }
 
 #[derive(FromRow)]

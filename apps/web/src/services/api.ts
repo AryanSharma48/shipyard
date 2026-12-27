@@ -194,6 +194,7 @@ export interface AdminUserProject {
   name: string;
   repo_url: string;
   latest_deployment_status: string | null;
+  requests_24h?: number;
 }
 
 export interface AccessRequest {
@@ -206,6 +207,7 @@ export interface AccessRequest {
   created_at: string;
   reviewed_at: string | null;
   projects?: AdminUserProject[];
+  telemetry?: UsageResponse;
 }
 
 const PUBLIC_BASE_URL = (
@@ -278,6 +280,7 @@ export interface UsageResponse {
   wake_count: number;
   active_tasks: number;
   is_admin: boolean;
+  edge_24h: ProjectTelemetrySummary;
 }
 
 export const api = {
