@@ -4,6 +4,7 @@ pub mod deployment;
 pub mod env_var;
 pub mod environment;
 pub mod project;
+pub mod telemetry;
 
 pub use access_request::{AccessRequest, AccessRequestStatus};
 pub use build::{
@@ -21,4 +22,9 @@ pub use project::{
     CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, ProjectMode,
     ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, normalize_root_dir,
     normalize_subdomain,
+};
+pub use telemetry::{
+    ComputeUsageEvent, DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT, EdgeTelemetryBatchRequest,
+    EdgeTelemetryEventInput, EdgeTelemetryRollup, MonthlyComputeTotals, ProjectTelemetryResponse,
+    ProjectTelemetrySummary, UsageResponse, UserLimit, summarize_rollups, truncate_to_hour,
 };

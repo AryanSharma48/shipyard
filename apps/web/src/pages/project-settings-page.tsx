@@ -28,6 +28,17 @@ export function ProjectSettingsPage() {
     queryFn: () => api.getProject(projectId),
   });
 
+  const telemetryQuery = useQuery({
+    queryKey: queryKeys.telemetry.project(projectId, 24),
+    queryFn: () => api.getProjectTelemetry(projectId, 24),
+    enabled: Boolean(projectId),
+  });
+
+  const usageQuery = useQuery({
+    queryKey: queryKeys.telemetry.usage(),
+    queryFn: () => api.getUsage(),
+  });
+
   const project = projectQuery.data;
   const [name, setName] = useState('');
   const [nameError, setNameError] = useState<string | null>(null);
@@ -597,6 +608,93 @@ export function ProjectSettingsPage() {
             {appConnected ? 'Manage GitHub App' : 'Install GitHub App'}
           </Button>
         )}
+      </Panel>
+
+      <Panel className="space-y-5 p-6">
+        <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+          <div>
+            <h3 className="text-sm font-semibold text-foreground">Telemetry &amp; Compute Usage</h3>
+            <p className="mt-1 text-xs text-muted">
+              Edge traffic over the last 24 hours and your monthly Fargate runtime.
+            </p>
+          </div>
+          {project.project_mode === 'static' && (
+            <span className="inline-flex w-fit items-center rounded-full border border-border-strong bg-panel px-2.5 py-0.5 text-xs font-medium text-foreground">
+              Uncapped (Static)
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="rounded-md border border-border bg-background p-3">
+            <p className="text-[11px] uppercase tracking-wider text-muted">Requests (24h)</p>
+            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
+              {telemetryQuery.data ? telemetryQuery.data.summary.request_count.toLocaleString() : '—'}
+            </p>
+          </div>
+          <div className="rounded-md border border-border bg-background p-3">
+            <p className="text-[11px] uppercase tracking-wider text-muted">Error Rate</p>
+            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
+              {telemetryQuery.data ? `${telemetryQuery.data.summary.error_rate.toFixed(1)}%` : '—'}
+            </p>
+          </div>
+          <div className="rounded-md border border-border bg-background p-3">
+            <p className="text-[11px] uppercase tracking-wider text-muted">Avg Latency</p>
+            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
+              {telemetryQuery.data
+                ? `${Math.round(telemetryQuery.data.summary.avg_latency_ms)} ms`
+                : '—'}
+            </p>
+          </div>
+          <div className="rounded-md border border-border bg-background p-3">
+            <p className="text-[11px] uppercase tracking-wider text-muted">Cache Hit Rate</p>
+            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
+              {telemetryQuery.data ? `${telemetryQuery.data.summary.cache_hit_rate.toFixed(1)}%` : '—'}
+            </p>
+          </div>
+        </div>
+
+        <div className="border-t border-border pt-4">
+          {project.project_mode === 'static' ? (
+            <p className="text-xs text-muted">
+              Static projects are served from Cloudflare R2 and stay live 24/7 without counting
+              toward your monthly Fargate compute cap.
+            </p>
+          ) : usageQuery.data ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground">
+                  Monthly Fargate Compute:{' '}
+                  <span className="font-mono tabular-nums">
+                    {(usageQuery.data.fargate_seconds_used / 3600).toFixed(2)}h
+                  </span>
+                  {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
+                    <span className="font-mono tabular-nums text-muted">
+                      {' '}
+                      / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
+                    </span>
+                  ) : (
+                    <span className="text-muted"> / Uncapped</span>
+                  )}
+                </span>
+                <span className="font-mono text-muted tabular-nums">
+                  {usageQuery.data.wake_count} wake{usageQuery.data.wake_count === 1 ? '' : 's'} ·{' '}
+                  {usageQuery.data.active_tasks} active
+                </span>
+              </div>
+              {usageQuery.data.usage_percent !== null && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
+                  <div
+                    className="h-full rounded-full bg-foreground transition-all"
+                    style={{ width: `${Math.min(100, Math.max(0, usageQuery.data.usage_percent))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-muted">Loading monthly compute usage...</p>
+          )}
+        </div>
       </Panel>
 
       <Panel className="flex flex-col justify-between gap-4 border-danger-border p-6 sm:flex-row sm:items-center">

@@ -4,10 +4,11 @@ use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, Deployment, DeploymentStatus,
-    MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, ProjectUpdate, format_bounded_logs,
+    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, ComputeUsageEvent,
+    Deployment, DeploymentStatus, EdgeTelemetryRollup, MAX_BUILD_LOG_BYTES, MonthlyComputeTotals,
+    Project, ProjectEnvVar, ProjectUpdate, UserLimit, format_bounded_logs,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -19,6 +20,7 @@ pub use postgres::PgProjectStore;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type EnvVarScopeMap = HashMap<(Uuid, String), BTreeMap<String, ProjectEnvVar>>;
+type EdgeTelemetryMap = HashMap<(Uuid, DateTime<Utc>), EdgeTelemetryRollup>;
 
 /// Canonical `owner/repo` key: strips scheme/host, `git@`, `.git`, and trailing slashes.
 pub fn normalize_repo_full_name(raw: &str) -> String {
@@ -191,6 +193,46 @@ pub trait ProjectStore: Send + Sync {
         github_id: i64,
         status: AccessRequestStatus,
     ) -> BoxFuture<'_, Result<Option<AccessRequest>, ApiError>>;
+
+    fn record_compute_start(
+        &self,
+        user_github_id: Option<i64>,
+        project_id: Uuid,
+        environment: &str,
+        deployment_id: Option<Uuid>,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<ComputeUsageEvent, ApiError>>;
+    fn record_compute_stop(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<u64, ApiError>>;
+    fn get_user_monthly_compute_usage(
+        &self,
+        user_github_id: i64,
+        month_start: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<MonthlyComputeTotals, ApiError>>;
+    fn get_user_limit(
+        &self,
+        user_github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<UserLimit>, ApiError>>;
+    fn set_user_limit(
+        &self,
+        user_github_id: i64,
+        monthly_fargate_seconds_limit: Option<i64>,
+    ) -> BoxFuture<'_, Result<UserLimit, ApiError>>;
+
+    fn upsert_edge_telemetry(
+        &self,
+        rollups: &[EdgeTelemetryRollup],
+    ) -> BoxFuture<'_, Result<u64, ApiError>>;
+    fn list_edge_telemetry(
+        &self,
+        project_id: Uuid,
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>>;
 }
 
 #[derive(Clone, Default)]
@@ -203,6 +245,9 @@ pub struct MemoryProjectStore {
     processed_deliveries: Arc<RwLock<HashSet<String>>>,
     env_vars: Arc<RwLock<EnvVarScopeMap>>,
     access_requests: Arc<RwLock<HashMap<i64, AccessRequest>>>,
+    compute_usage_events: Arc<RwLock<Vec<ComputeUsageEvent>>>,
+    edge_telemetry: Arc<RwLock<EdgeTelemetryMap>>,
+    user_limits: Arc<RwLock<HashMap<i64, UserLimit>>>,
 }
 
 impl MemoryProjectStore {
@@ -216,6 +261,9 @@ impl MemoryProjectStore {
             processed_deliveries: Arc::new(RwLock::new(HashSet::new())),
             env_vars: Arc::new(RwLock::new(HashMap::new())),
             access_requests: Arc::new(RwLock::new(HashMap::new())),
+            compute_usage_events: Arc::new(RwLock::new(Vec::new())),
+            edge_telemetry: Arc::new(RwLock::new(HashMap::new())),
+            user_limits: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -1059,6 +1107,364 @@ impl ProjectStore for MemoryProjectStore {
             existing.status = status;
             existing.reviewed_at = Some(Utc::now());
             Ok(Some(existing.clone()))
+        })
+    }
+
+    fn record_compute_start(
+        &self,
+        user_github_id: Option<i64>,
+        project_id: Uuid,
+        environment: &str,
+        deployment_id: Option<Uuid>,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<ComputeUsageEvent, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let now = Utc::now();
+            let mut lock = self.compute_usage_events.write().await;
+            for ev in lock.iter_mut() {
+                if ev.project_id == project_id
+                    && ev.environment == environment
+                    && ev.stopped_at.is_none()
+                {
+                    ev.stopped_at = Some(now);
+                    ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
+                    ev.stop_reason = Some("superseded".to_string());
+                }
+            }
+            let event = ComputeUsageEvent {
+                id: Uuid::new_v4(),
+                user_github_id,
+                project_id,
+                environment,
+                deployment_id,
+                started_at: now,
+                stopped_at: None,
+                duration_seconds: None,
+                start_reason: reason,
+                stop_reason: None,
+            };
+            lock.push(event.clone());
+            Ok(event)
+        })
+    }
+
+    fn record_compute_stop(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let now = Utc::now();
+            let mut lock = self.compute_usage_events.write().await;
+            let mut closed = 0u64;
+            for ev in lock.iter_mut() {
+                if ev.project_id == project_id
+                    && ev.environment == environment
+                    && ev.stopped_at.is_none()
+                {
+                    ev.stopped_at = Some(now);
+                    ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
+                    ev.stop_reason = Some(reason.clone());
+                    closed += 1;
+                }
+            }
+            Ok(closed)
+        })
+    }
+
+    fn get_user_monthly_compute_usage(
+        &self,
+        user_github_id: i64,
+        month_start: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<MonthlyComputeTotals, ApiError>> {
+        Box::pin(async move {
+            let lock = self.compute_usage_events.read().await;
+            let mut totals = MonthlyComputeTotals::default();
+            for ev in lock.iter() {
+                if ev.user_github_id != Some(user_github_id) {
+                    continue;
+                }
+                if ev.stopped_at.is_none() {
+                    totals.active_tasks += 1;
+                }
+                if ev.started_at >= month_start && ev.started_at <= now {
+                    totals.wake_count += 1;
+                }
+                let effective_end = ev.stopped_at.unwrap_or(now).min(now);
+                let effective_start = ev.started_at.max(month_start);
+                if effective_end > effective_start {
+                    totals.fargate_seconds_used = totals
+                        .fargate_seconds_used
+                        .saturating_add((effective_end - effective_start).num_seconds().max(0));
+                }
+            }
+            Ok(totals)
+        })
+    }
+
+    fn get_user_limit(
+        &self,
+        user_github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<UserLimit>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.user_limits.read().await;
+            Ok(lock.get(&user_github_id).cloned())
+        })
+    }
+
+    fn set_user_limit(
+        &self,
+        user_github_id: i64,
+        monthly_fargate_seconds_limit: Option<i64>,
+    ) -> BoxFuture<'_, Result<UserLimit, ApiError>> {
+        Box::pin(async move {
+            let limit = UserLimit {
+                user_github_id,
+                monthly_fargate_seconds_limit,
+                updated_at: Utc::now(),
+            };
+            self.user_limits
+                .write()
+                .await
+                .insert(user_github_id, limit.clone());
+            Ok(limit)
+        })
+    }
+
+    fn upsert_edge_telemetry(
+        &self,
+        rollups: &[EdgeTelemetryRollup],
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let rollups = rollups.to_vec();
+        Box::pin(async move {
+            let projects = self.projects.read().await;
+            let mut lock = self.edge_telemetry.write().await;
+            let mut accepted = 0u64;
+            for item in rollups {
+                if !projects.contains_key(&item.project_id) {
+                    continue;
+                }
+                let key = (item.project_id, item.bucket_hour);
+                lock.entry(key)
+                    .and_modify(|existing| {
+                        existing.request_count =
+                            existing.request_count.saturating_add(item.request_count);
+                        existing.cache_hit_count = existing
+                            .cache_hit_count
+                            .saturating_add(item.cache_hit_count);
+                        existing.status_2xx = existing.status_2xx.saturating_add(item.status_2xx);
+                        existing.status_4xx = existing.status_4xx.saturating_add(item.status_4xx);
+                        existing.status_5xx = existing.status_5xx.saturating_add(item.status_5xx);
+                        existing.latency_sum_ms =
+                            existing.latency_sum_ms.saturating_add(item.latency_sum_ms);
+                        existing.latency_max_ms = existing.latency_max_ms.max(item.latency_max_ms);
+                    })
+                    .or_insert(item);
+                accepted += 1;
+            }
+            Ok(accepted)
+        })
+    }
+
+    fn list_edge_telemetry(
+        &self,
+        project_id: Uuid,
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.edge_telemetry.read().await;
+            let mut items: Vec<EdgeTelemetryRollup> = lock
+                .values()
+                .filter(|r| r.project_id == project_id && r.bucket_hour >= since)
+                .cloned()
+                .collect();
+            items.sort_by_key(|r| r.bucket_hour);
+            Ok(items)
+        })
+    }
+
+    fn record_compute_start(
+        &self,
+        user_github_id: Option<i64>,
+        project_id: Uuid,
+        environment: &str,
+        deployment_id: Option<Uuid>,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<ComputeUsageEvent, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let now = Utc::now();
+            let mut lock = self.compute_usage_events.write().await;
+            for ev in lock.iter_mut() {
+                if ev.project_id == project_id
+                    && ev.environment == environment
+                    && ev.stopped_at.is_none()
+                {
+                    ev.stopped_at = Some(now);
+                    ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
+                    ev.stop_reason = Some(reason.clone());
+                }
+            }
+            let event = ComputeUsageEvent {
+                id: Uuid::new_v4(),
+                user_github_id,
+                project_id,
+                environment,
+                deployment_id,
+                started_at: now,
+                stopped_at: None,
+                duration_seconds: None,
+                start_reason: reason,
+                stop_reason: None,
+            };
+            lock.push(event.clone());
+            Ok(event)
+        })
+    }
+
+    fn record_compute_stop(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let now = Utc::now();
+            let mut lock = self.compute_usage_events.write().await;
+            let mut closed = 0u64;
+            for ev in lock.iter_mut() {
+                if ev.project_id == project_id
+                    && ev.environment == environment
+                    && ev.stopped_at.is_none()
+                {
+                    ev.stopped_at = Some(now);
+                    ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
+                    ev.stop_reason = Some(reason.clone());
+                    closed += 1;
+                }
+            }
+            Ok(closed)
+        })
+    }
+
+    fn get_user_monthly_compute_usage(
+        &self,
+        user_github_id: i64,
+        month_start: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<MonthlyComputeTotals, ApiError>> {
+        Box::pin(async move {
+            let lock = self.compute_usage_events.read().await;
+            let mut totals = MonthlyComputeTotals::default();
+            for ev in lock.iter() {
+                if ev.user_github_id != Some(user_github_id) {
+                    continue;
+                }
+                if ev.stopped_at.is_none() {
+                    totals.active_tasks += 1;
+                }
+                if ev.started_at >= month_start && ev.started_at <= now {
+                    totals.wake_count += 1;
+                }
+                let effective_end = ev.stopped_at.unwrap_or(now).min(now);
+                let effective_start = ev.started_at.max(month_start);
+                if effective_end > effective_start {
+                    totals.fargate_seconds_used = totals
+                        .fargate_seconds_used
+                        .saturating_add((effective_end - effective_start).num_seconds().max(0));
+                }
+            }
+            Ok(totals)
+        })
+    }
+
+    fn get_user_limit(
+        &self,
+        user_github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<UserLimit>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.user_limits.read().await;
+            Ok(lock.get(&user_github_id).cloned())
+        })
+    }
+
+    fn set_user_limit(
+        &self,
+        user_github_id: i64,
+        monthly_fargate_seconds_limit: Option<i64>,
+    ) -> BoxFuture<'_, Result<UserLimit, ApiError>> {
+        Box::pin(async move {
+            let limit = UserLimit {
+                user_github_id,
+                monthly_fargate_seconds_limit,
+                updated_at: Utc::now(),
+            };
+            self.user_limits
+                .write()
+                .await
+                .insert(user_github_id, limit.clone());
+            Ok(limit)
+        })
+    }
+
+    fn upsert_edge_telemetry(
+        &self,
+        rollups: &[EdgeTelemetryRollup],
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let rollups = rollups.to_vec();
+        Box::pin(async move {
+            let projects = self.projects.read().await;
+            let mut lock = self.edge_telemetry.write().await;
+            let mut accepted = 0u64;
+            for item in rollups {
+                if !projects.contains_key(&item.project_id) {
+                    continue;
+                }
+                let key = (item.project_id, item.bucket_hour);
+                lock.entry(key)
+                    .and_modify(|existing| {
+                        existing.request_count =
+                            existing.request_count.saturating_add(item.request_count);
+                        existing.cache_hit_count = existing
+                            .cache_hit_count
+                            .saturating_add(item.cache_hit_count);
+                        existing.status_2xx = existing.status_2xx.saturating_add(item.status_2xx);
+                        existing.status_4xx = existing.status_4xx.saturating_add(item.status_4xx);
+                        existing.status_5xx = existing.status_5xx.saturating_add(item.status_5xx);
+                        existing.latency_sum_ms =
+                            existing.latency_sum_ms.saturating_add(item.latency_sum_ms);
+                        existing.latency_max_ms = existing.latency_max_ms.max(item.latency_max_ms);
+                    })
+                    .or_insert(item);
+                accepted += 1;
+            }
+            Ok(accepted)
+        })
+    }
+
+    fn list_edge_telemetry(
+        &self,
+        project_id: Uuid,
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>> {
+        Box::pin(async move {
+            let lock = self.edge_telemetry.read().await;
+            let mut items: Vec<EdgeTelemetryRollup> = lock
+                .values()
+                .filter(|r| r.project_id == project_id && r.bucket_hour >= since)
+                .cloned()
+                .collect();
+            items.sort_by_key(|r| r.bucket_hour);
+            Ok(items)
         })
     }
 }

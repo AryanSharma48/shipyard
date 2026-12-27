@@ -442,4 +442,68 @@ describe('multi-tenant Worker fetch handler', () => {
     expect(res.headers.get('x-upstream-hop')).toBeNull();
     expect(res.headers.get('connection')).toBeNull();
   });
+
+  it('sends non-blocking edge telemetry via waitUntil and swallows network errors', async () => {
+    const sentPayloads: Array<{ url: string; secret: string | null; body: unknown }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const headers = new Headers(init?.headers);
+      sentPayloads.push({
+        url: String(input),
+        secret: headers.get('x-shipyard-internal-secret'),
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      throw new Error('simulated telemetry outage');
+    });
+
+    const env: Env = {
+      ...makeEnv(
+        {
+          'route:docs': {
+            project_id: '11111111-1111-1111-1111-111111111111',
+            mode: 'static',
+            active_deploy: 'p1/b1/',
+            backend_url: null,
+            strip_api_prefix: false,
+            cache_enabled: true,
+          },
+        },
+        {
+          'p1/b1/index.html': {
+            body: '<html>ok</html>',
+            contentType: 'text/html; charset=utf-8',
+          },
+        },
+      ),
+      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
+      EDGE_INTERNAL_SECRET: 'shared-secret',
+    };
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(promise: Promise<unknown>) {
+        pending.push(promise);
+      },
+    };
+
+    const res = await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
+    expect(res.status).toBe(200);
+    expect(pending.length).toBe(1);
+    await expect(Promise.all(pending)).resolves.toBeDefined();
+
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0].url).toBe('https://api.shipyard.dev/internal/edge/telemetry');
+    expect(sentPayloads[0].secret).toBe('shared-secret');
+    expect(sentPayloads[0].body).toMatchObject({
+      events: [
+        {
+          project_id: '11111111-1111-1111-1111-111111111111',
+          request_count: 1,
+          cache_hit_count: 0,
+          status_2xx: 1,
+          status_4xx: 0,
+          status_5xx: 0,
+        },
+      ],
+    });
+  });
 });

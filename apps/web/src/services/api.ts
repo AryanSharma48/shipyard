@@ -238,6 +238,48 @@ export function formatAppUrl(projectRef: string, appDomain = APP_DOMAIN): string
   return `${PUBLIC_BASE_URL}/apps/${slug}/`;
 }
 
+export interface EdgeTelemetryRollup {
+  project_id: string;
+  bucket_hour: string;
+  request_count: number;
+  cache_hit_count: number;
+  status_2xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  latency_sum_ms: number;
+  latency_max_ms: number;
+}
+
+export interface ProjectTelemetrySummary {
+  request_count: number;
+  cache_hit_count: number;
+  cache_hit_rate: number;
+  status_2xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  error_rate: number;
+  avg_latency_ms: number;
+  max_latency_ms: number;
+}
+
+export interface ProjectTelemetryResponse {
+  project_id: string;
+  window_hours: number;
+  summary: ProjectTelemetrySummary;
+  buckets: EdgeTelemetryRollup[];
+}
+
+export interface UsageResponse {
+  period_start: string;
+  fargate_seconds_used: number;
+  monthly_fargate_seconds_limit: number | null;
+  remaining_seconds: number | null;
+  usage_percent: number | null;
+  wake_count: number;
+  active_tasks: number;
+  is_admin: boolean;
+}
+
 export const api = {
   oauthGithubUrl: () => `${API_BASE_URL}/oauth/github`,
   exchangeOAuthCode: async (code: string) =>
@@ -324,6 +366,16 @@ export const api = {
       params: { environment },
     });
   },
+
+  // Telemetry & Compute Usage
+  getProjectTelemetry: async (projectId: string, hours = 24) =>
+    (
+      await apiClient.get<ProjectTelemetryResponse>(
+        `/projects/${encodeURIComponent(projectId)}/telemetry`,
+        { params: { hours } },
+      )
+    ).data,
+  getUsage: async () => (await apiClient.get<UsageResponse>('/usage')).data,
 
   appUrl: (projectRef: string) => formatAppUrl(projectRef),
 };

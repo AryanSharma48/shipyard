@@ -47,11 +47,54 @@ async fn main() {
     if cf_kv.is_some() {
         println!("Configured Cloudflare KV edge routing client");
     }
+    let edge_internal_secret = std::env::var("EDGE_INTERNAL_SECRET").ok();
+    let default_monthly_limit = match std::env::var("DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("unlimited")
+                || trimmed == "0"
+            {
+                None
+            } else {
+                let parsed = trimmed
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .expect(
+                        "DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT must be a positive integer or 'unlimited'",
+                    );
+                Some(parsed)
+            }
+        }
+        Err(_) => Some(shipyard_api::models::DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT),
+    };
+    let edge_internal_secret = std::env::var("EDGE_INTERNAL_SECRET").ok();
+    let default_monthly_limit = match std::env::var("DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("unlimited")
+                || trimmed == "0"
+            {
+                None
+            } else {
+                Some(trimmed.parse::<i64>().expect(
+                    "DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT must be a positive integer or 'unlimited'",
+                ))
+            }
+        }
+        Err(_) => Some(shipyard_api::models::DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT),
+    };
     state = state
         .with_github_config(github_api_base)
         .with_github_app(github_app)
         .with_oauth_config(OAuthConfig::from_env())
-        .with_cf_kv(cf_kv.clone());
+        .with_cf_kv(cf_kv.clone())
+        .with_edge_internal_secret(edge_internal_secret)
+        .with_default_monthly_fargate_seconds_limit(default_monthly_limit);
 
     if let Ok(queue_url) = std::env::var("SQS_QUEUE_URL")
         && !queue_url.trim().is_empty()

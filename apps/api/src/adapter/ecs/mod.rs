@@ -7,7 +7,7 @@ mod tasks;
 use crate::adapter::RuntimeAdapter;
 use crate::aws::{AwsCredentials, AwsSigV4Client, non_empty_env};
 use crate::error::ApiError;
-use crate::models::Deployment;
+use crate::models::{Deployment, ProjectMode};
 use crate::store::{BoxFuture, ProjectStore};
 use serde_json::json;
 use std::collections::HashMap;
@@ -262,7 +262,65 @@ impl EcsFargateRuntimeAdapter {
             },
         );
 
+        let reason = if force_new_deployment {
+            "deploy"
+        } else {
+            "rollback"
+        };
+        self.log_compute_start(
+            deployment.project_id,
+            &deployment.environment,
+            Some(deployment.id),
+            reason,
+        )
+        .await;
+
         Ok(upstream)
+    }
+
+    async fn log_compute_start(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        deployment_id: Option<Uuid>,
+        reason: &str,
+    ) {
+        let project = match self.store.get_project(project_id).await {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!(
+                    "Warning: failed to load project '{project_id}' for compute start telemetry: {err}"
+                );
+                return;
+            }
+        };
+        if project.project_mode == ProjectMode::Static {
+            return;
+        }
+        if let Err(err) = self
+            .store
+            .record_compute_start(
+                project.owner_github_id,
+                project_id,
+                environment,
+                deployment_id,
+                reason,
+            )
+            .await
+        {
+            eprintln!("Warning: failed to record compute start for '{project_id}': {err}");
+        }
+    }
+
+    async fn log_compute_stop(&self, project_id: Uuid, environment: &str, reason: &str) {
+        if let Err(err) = self
+            .store
+            .record_compute_stop(project_id, environment, reason)
+            .await
+        {
+            eprintln!("Warning: failed to record compute stop for '{project_id}': {err}");
+        }
     }
 
     async fn wake_lock_for(&self, key: &(Uuid, String)) -> Arc<Mutex<()>> {
@@ -392,7 +450,10 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                     .routes
                     .write()
                     .await
-                    .remove(&(failed.project_id, failed.environment));
+                    .remove(&(failed.project_id, failed.environment.clone()));
+                adapter
+                    .log_compute_stop(failed.project_id, &failed.environment, "rollback")
+                    .await;
                 if let Err(err) = adapter.prune_ecr_images().await {
                     eprintln!("Warning: ECR prune after failed initial deploy failed: {err}");
                 }
@@ -475,6 +536,7 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                 .await?;
             let upstream = format!("http://{public_ip}:{}", adapter.config.port);
 
+            let env_name = key.1.clone();
             adapter.routes.write().await.insert(
                 key,
                 ActiveRoute {
@@ -483,6 +545,12 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                     sleeping: false,
                 },
             );
+
+            if desired == 0 {
+                adapter
+                    .log_compute_start(project_id, &env_name, None, "wake")
+                    .await;
+            }
 
             Ok(Some(upstream))
         })
@@ -522,6 +590,10 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                     route.sleeping = true;
                     route.upstream_url = None;
                 }
+                adapter.log_compute_stop(key.0, &key.1, "idle_sleep").await;
+                adapter
+                    .log_compute_stop(key.0, &key.1, "idle_sleep")
+                    .await;
                 put_to_sleep += 1;
             }
 
@@ -536,6 +608,13 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             let running = adapter.list_running_service_names().await?;
             let mut put_to_sleep = 0;
 
+            let projects = adapter.store.list_projects().await.unwrap_or_default();
+            let name_to_project: HashMap<String, Uuid> = projects
+                .into_iter()
+                .map(|p| (ecs_service_name(p.id, "production"), p.id))
+                .collect();
+
+            let mut stopped_keys: Vec<(Uuid, String)> = Vec::new();
             for service_name in running {
                 match adapter
                     .ecs_rpc(
@@ -548,7 +627,12 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                     )
                     .await
                 {
-                    Ok(_) => put_to_sleep += 1,
+                    Ok(_) => {
+                        put_to_sleep += 1;
+                        if let Some(&project_id) = name_to_project.get(&service_name) {
+                            stopped_keys.push((project_id, "production".to_string()));
+                        }
+                    }
                     Err(err) => {
                         eprintln!(
                             "Failed to scale ECS service '{service_name}' to 0 during shutdown: {err}"
@@ -558,9 +642,19 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             }
 
             let mut routes = adapter.routes.write().await;
-            for route in routes.values_mut() {
+            for (key, route) in routes.iter_mut() {
+                if !route.sleeping && !stopped_keys.contains(key) {
+                    stopped_keys.push(key.clone());
+                }
                 route.sleeping = true;
                 route.upstream_url = None;
+            }
+            drop(routes);
+
+            for (project_id, env_name) in stopped_keys {
+                adapter
+                    .log_compute_stop(project_id, &env_name, "shutdown")
+                    .await;
             }
 
             Ok(put_to_sleep)

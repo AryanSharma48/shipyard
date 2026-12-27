@@ -29,6 +29,11 @@ export const queryKeys = {
     list: (projectId: string, environment: string) =>
       ['shipyard', 'env', projectId, environment] as const,
   },
+  telemetry: {
+    project: (projectId: string, hours = 24) =>
+      ['shipyard', 'telemetry', projectId, hours] as const,
+    usage: () => ['shipyard', 'usage'] as const,
+  },
   admin: {
     accessRequests: () => ['shipyard', 'admin', 'access-requests'] as const,
   },

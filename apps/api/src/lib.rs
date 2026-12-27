@@ -45,6 +45,8 @@ pub struct AppState {
     pub aws_credentials: Option<AwsCredentials>,
     pub live_build_logs: Arc<LiveBuildLogCache>,
     pub cf_kv: Option<CloudflareKvClient>,
+    pub edge_internal_secret: Option<String>,
+    pub default_monthly_fargate_seconds_limit: Option<i64>,
 }
 
 impl AppState {
@@ -70,7 +72,23 @@ impl AppState {
             aws_credentials: None,
             live_build_logs: Arc::new(LiveBuildLogCache::new()),
             cf_kv: None,
+            edge_internal_secret: None,
+            default_monthly_fargate_seconds_limit: Some(
+                models::DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT,
+            ),
         }
+    }
+
+    pub fn with_edge_internal_secret(mut self, secret: Option<String>) -> Self {
+        self.edge_internal_secret = secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn with_default_monthly_fargate_seconds_limit(mut self, limit: Option<i64>) -> Self {
+        self.default_monthly_fargate_seconds_limit = limit.filter(|&v| v > 0);
+        self
     }
 
     pub fn with_cf_kv(mut self, cf_kv: Option<CloudflareKvClient>) -> Self {
@@ -226,6 +244,11 @@ pub fn create_app(state: AppState) -> Router {
             get(routes::builds::list_project_builds).post(routes::builds::trigger_project_build),
         )
         .route("/projects/{id}/logs", get(routes::logs::get_project_logs))
+        .route(
+            "/projects/{id}/telemetry",
+            get(routes::telemetry::get_project_telemetry),
+        )
+        .route("/usage", get(routes::telemetry::get_usage))
         .route("/deployments", post(routes::deployments::create_deployment))
         .route(
             "/deployments/{id}",
@@ -290,6 +313,10 @@ pub fn create_app(state: AppState) -> Router {
         .route(
             "/webhooks/github",
             post(routes::webhooks::handle_github_webhook),
+        )
+        .route(
+            "/internal/edge/telemetry",
+            post(routes::telemetry::ingest_edge_telemetry),
         )
         .route("/apps/{project_ref}", any(routes::proxy::proxy_app_root))
         .route("/apps/{project_ref}/", any(routes::proxy::proxy_app_root))

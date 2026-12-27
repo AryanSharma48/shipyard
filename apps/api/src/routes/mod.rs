@@ -7,4 +7,5 @@ pub mod health;
 pub mod logs;
 pub mod projects;
 pub mod proxy;
+pub mod telemetry;
 pub mod webhooks;

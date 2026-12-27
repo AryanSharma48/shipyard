@@ -2,9 +2,10 @@ use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, BuildTarget, Deployment,
-    DeploymentStatus, MAX_BUILD_LOG_BYTES, Project, ProjectEnvVar, ProjectMode, ProjectUpdate,
-    TargetType, format_bounded_logs,
+    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, BuildTarget,
+    ComputeUsageEvent, Deployment, DeploymentStatus, EdgeTelemetryRollup, MAX_BUILD_LOG_BYTES,
+    MonthlyComputeTotals, Project, ProjectEnvVar, ProjectMode, ProjectUpdate, TargetType,
+    UserLimit, format_bounded_logs,
 };
 use crate::store::{BoxFuture, ProjectStore, normalize_repo_full_name};
 use chrono::{DateTime, Utc};
@@ -1740,6 +1741,602 @@ impl ProjectStore for PgProjectStore {
 
             Ok(row.map(Into::into))
         })
+    }
+
+    fn record_compute_start(
+        &self,
+        user_github_id: Option<i64>,
+        project_id: Uuid,
+        environment: &str,
+        deployment_id: Option<Uuid>,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<ComputeUsageEvent, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+            let now = Utc::now();
+
+            sqlx::query(
+                r#"
+                UPDATE compute_usage_events
+                SET stopped_at = $3,
+                    duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($3 - started_at))::BIGINT),
+                    stop_reason = 'superseded'
+                WHERE project_id = $1 AND environment = $2 AND stopped_at IS NULL
+                "#,
+            )
+            .bind(project_id)
+            .bind(&environment)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            let id = Uuid::new_v4();
+            let row = sqlx::query_as::<_, ComputeUsageEventRow>(
+                r#"
+                INSERT INTO compute_usage_events (
+                    id, user_github_id, project_id, environment, deployment_id,
+                    started_at, stopped_at, duration_seconds, start_reason, stop_reason
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, NULL)
+                RETURNING id, user_github_id, project_id, environment, deployment_id,
+                          started_at, stopped_at, duration_seconds, start_reason, stop_reason
+                "#,
+            )
+            .bind(id)
+            .bind(user_github_id)
+            .bind(project_id)
+            .bind(&environment)
+            .bind(deployment_id)
+            .bind(now)
+            .bind(&reason)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            tx.commit().await.map_err(map_sqlx_error)?;
+            Ok(row.into())
+        })
+    }
+
+    fn record_compute_stop(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let now = Utc::now();
+            let res = sqlx::query(
+                r#"
+                UPDATE compute_usage_events
+                SET stopped_at = $3,
+                    duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($3 - started_at))::BIGINT),
+                    stop_reason = $4
+                WHERE project_id = $1 AND environment = $2 AND stopped_at IS NULL
+                "#,
+            )
+            .bind(project_id)
+            .bind(&environment)
+            .bind(now)
+            .bind(&reason)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(res.rows_affected())
+        })
+    }
+
+    fn get_user_monthly_compute_usage(
+        &self,
+        user_github_id: i64,
+        month_start: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<MonthlyComputeTotals, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, MonthlyComputeTotalsRow>(
+                r#"
+                SELECT
+                    COALESCE(SUM(
+                        CASE
+                            WHEN LEAST(COALESCE(stopped_at, $3), $3) > GREATEST(started_at, $2)
+                            THEN GREATEST(
+                                0,
+                                EXTRACT(EPOCH FROM (LEAST(COALESCE(stopped_at, $3), $3) - GREATEST(started_at, $2)))::BIGINT
+                            )
+                            ELSE 0
+                        END
+                    ), 0)::BIGINT AS fargate_seconds_used,
+                    COUNT(*) FILTER (WHERE started_at >= $2 AND started_at <= $3)::BIGINT AS wake_count,
+                    COUNT(*) FILTER (WHERE stopped_at IS NULL)::BIGINT AS active_tasks
+                FROM compute_usage_events
+                WHERE user_github_id = $1
+                  AND COALESCE(stopped_at, $3) >= $2
+                  AND started_at <= $3
+                "#,
+            )
+            .bind(user_github_id)
+            .bind(month_start)
+            .bind(now)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(MonthlyComputeTotals {
+                fargate_seconds_used: row.fargate_seconds_used,
+                wake_count: row.wake_count,
+                active_tasks: row.active_tasks,
+            })
+        })
+    }
+
+    fn get_user_limit(
+        &self,
+        user_github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<UserLimit>, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, UserLimitRow>(
+                r#"
+                SELECT user_github_id, monthly_fargate_seconds_limit, updated_at
+                FROM user_limits
+                WHERE user_github_id = $1
+                "#,
+            )
+            .bind(user_github_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.map(Into::into))
+        })
+    }
+
+    fn set_user_limit(
+        &self,
+        user_github_id: i64,
+        monthly_fargate_seconds_limit: Option<i64>,
+    ) -> BoxFuture<'_, Result<UserLimit, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, UserLimitRow>(
+                r#"
+                INSERT INTO user_limits (user_github_id, monthly_fargate_seconds_limit, updated_at)
+                VALUES ($1, $2, now())
+                ON CONFLICT (user_github_id)
+                DO UPDATE SET
+                    monthly_fargate_seconds_limit = EXCLUDED.monthly_fargate_seconds_limit,
+                    updated_at = now()
+                RETURNING user_github_id, monthly_fargate_seconds_limit, updated_at
+                "#,
+            )
+            .bind(user_github_id)
+            .bind(monthly_fargate_seconds_limit)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.into())
+        })
+    }
+
+    fn upsert_edge_telemetry(
+        &self,
+        rollups: &[EdgeTelemetryRollup],
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let rollups = rollups.to_vec();
+        Box::pin(async move {
+            if rollups.is_empty() {
+                return Ok(0);
+            }
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+            let mut accepted = 0u64;
+            for item in rollups {
+                let res = sqlx::query(
+                    r#"
+                    INSERT INTO edge_telemetry_rollups (
+                        project_id, bucket_hour, request_count, cache_hit_count,
+                        status_2xx, status_4xx, status_5xx, latency_sum_ms, latency_max_ms
+                    )
+                    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+                    WHERE EXISTS (SELECT 1 FROM projects WHERE id = $1)
+                    ON CONFLICT (project_id, bucket_hour)
+                    DO UPDATE SET
+                        request_count = edge_telemetry_rollups.request_count + EXCLUDED.request_count,
+                        cache_hit_count = edge_telemetry_rollups.cache_hit_count + EXCLUDED.cache_hit_count,
+                        status_2xx = edge_telemetry_rollups.status_2xx + EXCLUDED.status_2xx,
+                        status_4xx = edge_telemetry_rollups.status_4xx + EXCLUDED.status_4xx,
+                        status_5xx = edge_telemetry_rollups.status_5xx + EXCLUDED.status_5xx,
+                        latency_sum_ms = edge_telemetry_rollups.latency_sum_ms + EXCLUDED.latency_sum_ms,
+                        latency_max_ms = GREATEST(edge_telemetry_rollups.latency_max_ms, EXCLUDED.latency_max_ms)
+                    "#,
+                )
+                .bind(item.project_id)
+                .bind(item.bucket_hour)
+                .bind(item.request_count)
+                .bind(item.cache_hit_count)
+                .bind(item.status_2xx)
+                .bind(item.status_4xx)
+                .bind(item.status_5xx)
+                .bind(item.latency_sum_ms)
+                .bind(item.latency_max_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+
+                if res.rows_affected() > 0 {
+                    accepted += 1;
+                }
+            }
+            tx.commit().await.map_err(map_sqlx_error)?;
+            Ok(accepted)
+        })
+    }
+
+    fn list_edge_telemetry(
+        &self,
+        project_id: Uuid,
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>> {
+        Box::pin(async move {
+            let rows = sqlx::query_as::<_, EdgeTelemetryRollupRow>(
+                r#"
+                SELECT project_id, bucket_hour, request_count, cache_hit_count,
+                       status_2xx, status_4xx, status_5xx, latency_sum_ms, latency_max_ms
+                FROM edge_telemetry_rollups
+                WHERE project_id = $1 AND bucket_hour >= $2
+                ORDER BY bucket_hour ASC
+                "#,
+            )
+            .bind(project_id)
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    fn record_compute_start(
+        &self,
+        user_github_id: Option<i64>,
+        project_id: Uuid,
+        environment: &str,
+        deployment_id: Option<Uuid>,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<ComputeUsageEvent, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+            let now = Utc::now();
+
+            sqlx::query(
+                r#"
+                UPDATE compute_usage_events
+                SET stopped_at = $3,
+                    duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($3 - started_at))::BIGINT),
+                    stop_reason = $4
+                WHERE project_id = $1 AND environment = $2 AND stopped_at IS NULL
+                "#,
+            )
+            .bind(project_id)
+            .bind(&environment)
+            .bind(now)
+            .bind(&reason)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            let id = Uuid::new_v4();
+            let row = sqlx::query_as::<_, ComputeUsageEventRow>(
+                r#"
+                INSERT INTO compute_usage_events (
+                    id, user_github_id, project_id, environment, deployment_id,
+                    started_at, stopped_at, duration_seconds, start_reason, stop_reason
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, NULL)
+                RETURNING id, user_github_id, project_id, environment, deployment_id,
+                          started_at, stopped_at, duration_seconds, start_reason, stop_reason
+                "#,
+            )
+            .bind(id)
+            .bind(user_github_id)
+            .bind(project_id)
+            .bind(&environment)
+            .bind(deployment_id)
+            .bind(now)
+            .bind(&reason)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            tx.commit().await.map_err(map_sqlx_error)?;
+            Ok(row.into())
+        })
+    }
+
+    fn record_compute_stop(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let environment = environment.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let now = Utc::now();
+            let res = sqlx::query(
+                r#"
+                UPDATE compute_usage_events
+                SET stopped_at = $3,
+                    duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($3 - started_at))::BIGINT),
+                    stop_reason = $4
+                WHERE project_id = $1 AND environment = $2 AND stopped_at IS NULL
+                "#,
+            )
+            .bind(project_id)
+            .bind(&environment)
+            .bind(now)
+            .bind(&reason)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(res.rows_affected())
+        })
+    }
+
+    fn get_user_monthly_compute_usage(
+        &self,
+        user_github_id: i64,
+        month_start: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<MonthlyComputeTotals, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, MonthlyComputeTotalsRow>(
+                r#"
+                SELECT
+                    COALESCE(SUM(
+                        CASE
+                            WHEN LEAST(COALESCE(stopped_at, $3), $3) > GREATEST(started_at, $2)
+                            THEN GREATEST(
+                                0,
+                                EXTRACT(EPOCH FROM (LEAST(COALESCE(stopped_at, $3), $3) - GREATEST(started_at, $2)))::BIGINT
+                            )
+                            ELSE 0
+                        END
+                    ), 0)::BIGINT AS fargate_seconds_used,
+                    COUNT(*) FILTER (WHERE started_at >= $2 AND started_at <= $3)::BIGINT AS wake_count,
+                    COUNT(*) FILTER (WHERE stopped_at IS NULL)::BIGINT AS active_tasks
+                FROM compute_usage_events
+                WHERE user_github_id = $1
+                  AND COALESCE(stopped_at, $3) >= $2
+                  AND started_at <= $3
+                "#,
+            )
+            .bind(user_github_id)
+            .bind(month_start)
+            .bind(now)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(MonthlyComputeTotals {
+                fargate_seconds_used: row.fargate_seconds_used,
+                wake_count: row.wake_count,
+                active_tasks: row.active_tasks,
+            })
+        })
+    }
+
+    fn get_user_limit(
+        &self,
+        user_github_id: i64,
+    ) -> BoxFuture<'_, Result<Option<UserLimit>, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, UserLimitRow>(
+                r#"
+                SELECT user_github_id, monthly_fargate_seconds_limit, updated_at
+                FROM user_limits
+                WHERE user_github_id = $1
+                "#,
+            )
+            .bind(user_github_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.map(Into::into))
+        })
+    }
+
+    fn set_user_limit(
+        &self,
+        user_github_id: i64,
+        monthly_fargate_seconds_limit: Option<i64>,
+    ) -> BoxFuture<'_, Result<UserLimit, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, UserLimitRow>(
+                r#"
+                INSERT INTO user_limits (user_github_id, monthly_fargate_seconds_limit, updated_at)
+                VALUES ($1, $2, now())
+                ON CONFLICT (user_github_id)
+                DO UPDATE SET
+                    monthly_fargate_seconds_limit = EXCLUDED.monthly_fargate_seconds_limit,
+                    updated_at = now()
+                RETURNING user_github_id, monthly_fargate_seconds_limit, updated_at
+                "#,
+            )
+            .bind(user_github_id)
+            .bind(monthly_fargate_seconds_limit)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(row.into())
+        })
+    }
+
+    fn upsert_edge_telemetry(
+        &self,
+        rollups: &[EdgeTelemetryRollup],
+    ) -> BoxFuture<'_, Result<u64, ApiError>> {
+        let rollups = rollups.to_vec();
+        Box::pin(async move {
+            let mut accepted = 0u64;
+            for item in rollups {
+                let res = sqlx::query(
+                    r#"
+                    INSERT INTO edge_telemetry_rollups (
+                        project_id, bucket_hour, request_count, cache_hit_count,
+                        status_2xx, status_4xx, status_5xx, latency_sum_ms, latency_max_ms
+                    )
+                    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+                    WHERE EXISTS (SELECT 1 FROM projects WHERE id = $1)
+                    ON CONFLICT (project_id, bucket_hour)
+                    DO UPDATE SET
+                        request_count = edge_telemetry_rollups.request_count + EXCLUDED.request_count,
+                        cache_hit_count = edge_telemetry_rollups.cache_hit_count + EXCLUDED.cache_hit_count,
+                        status_2xx = edge_telemetry_rollups.status_2xx + EXCLUDED.status_2xx,
+                        status_4xx = edge_telemetry_rollups.status_4xx + EXCLUDED.status_4xx,
+                        status_5xx = edge_telemetry_rollups.status_5xx + EXCLUDED.status_5xx,
+                        latency_sum_ms = edge_telemetry_rollups.latency_sum_ms + EXCLUDED.latency_sum_ms,
+                        latency_max_ms = GREATEST(edge_telemetry_rollups.latency_max_ms, EXCLUDED.latency_max_ms)
+                    "#,
+                )
+                .bind(item.project_id)
+                .bind(item.bucket_hour)
+                .bind(item.request_count)
+                .bind(item.cache_hit_count)
+                .bind(item.status_2xx)
+                .bind(item.status_4xx)
+                .bind(item.status_5xx)
+                .bind(item.latency_sum_ms)
+                .bind(item.latency_max_ms)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+
+                if res.rows_affected() > 0 {
+                    accepted += 1;
+                }
+            }
+            Ok(accepted)
+        })
+    }
+
+    fn list_edge_telemetry(
+        &self,
+        project_id: Uuid,
+        since: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>> {
+        Box::pin(async move {
+            let rows = sqlx::query_as::<_, EdgeTelemetryRollupRow>(
+                r#"
+                SELECT project_id, bucket_hour, request_count, cache_hit_count,
+                       status_2xx, status_4xx, status_5xx, latency_sum_ms, latency_max_ms
+                FROM edge_telemetry_rollups
+                WHERE project_id = $1 AND bucket_hour >= $2
+                ORDER BY bucket_hour ASC
+                "#,
+            )
+            .bind(project_id)
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct ComputeUsageEventRow {
+    id: Uuid,
+    user_github_id: Option<i64>,
+    project_id: Uuid,
+    environment: String,
+    deployment_id: Option<Uuid>,
+    started_at: DateTime<Utc>,
+    stopped_at: Option<DateTime<Utc>>,
+    duration_seconds: Option<i64>,
+    start_reason: String,
+    stop_reason: Option<String>,
+}
+
+impl From<ComputeUsageEventRow> for ComputeUsageEvent {
+    fn from(row: ComputeUsageEventRow) -> Self {
+        Self {
+            id: row.id,
+            user_github_id: row.user_github_id,
+            project_id: row.project_id,
+            environment: row.environment,
+            deployment_id: row.deployment_id,
+            started_at: row.started_at,
+            stopped_at: row.stopped_at,
+            duration_seconds: row.duration_seconds,
+            start_reason: row.start_reason,
+            stop_reason: row.stop_reason,
+        }
+    }
+}
+
+#[derive(FromRow)]
+struct MonthlyComputeTotalsRow {
+    fargate_seconds_used: i64,
+    wake_count: i64,
+    active_tasks: i64,
+}
+
+#[derive(FromRow)]
+struct UserLimitRow {
+    user_github_id: i64,
+    monthly_fargate_seconds_limit: Option<i64>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<UserLimitRow> for UserLimit {
+    fn from(row: UserLimitRow) -> Self {
+        Self {
+            user_github_id: row.user_github_id,
+            monthly_fargate_seconds_limit: row.monthly_fargate_seconds_limit,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(FromRow)]
+struct EdgeTelemetryRollupRow {
+    project_id: Uuid,
+    bucket_hour: DateTime<Utc>,
+    request_count: i64,
+    cache_hit_count: i64,
+    status_2xx: i64,
+    status_4xx: i64,
+    status_5xx: i64,
+    latency_sum_ms: i64,
+    latency_max_ms: i64,
+}
+
+impl From<EdgeTelemetryRollupRow> for EdgeTelemetryRollup {
+    fn from(row: EdgeTelemetryRollupRow) -> Self {
+        Self {
+            project_id: row.project_id,
+            bucket_hour: row.bucket_hour,
+            request_count: row.request_count,
+            cache_hit_count: row.cache_hit_count,
+            status_2xx: row.status_2xx,
+            status_4xx: row.status_4xx,
+            status_5xx: row.status_5xx,
+            latency_sum_ms: row.latency_sum_ms,
+            latency_max_ms: row.latency_max_ms,
+        }
     }
 }
 

@@ -13,6 +13,8 @@ export interface Env {
   STATIC_BUCKET: R2Bucket;
   ROUTES_KV: KVNamespace;
   APP_DOMAIN: string;
+  TELEMETRY_ENDPOINT?: string;
+  EDGE_INTERNAL_SECRET?: string;
 }
 
 // Keep in sync with apps/api/src/adapter/ecs/naming.rs
@@ -338,8 +340,58 @@ async function proxyToBackend(
   });
 }
 
+function reportEdgeTelemetry(
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
+  projectId: string,
+  status: number,
+  durationMs: number,
+  cacheHit: boolean,
+): void {
+  const endpoint = env.TELEMETRY_ENDPOINT?.trim();
+  const secret = env.EDGE_INTERNAL_SECRET?.trim();
+  if (!ctx || !endpoint || !secret) {
+    return;
+  }
+
+  const latency = Math.max(0, Math.round(durationMs));
+  const payload = {
+    events: [
+      {
+        project_id: projectId,
+        timestamp: new Date().toISOString(),
+        request_count: 1,
+        cache_hit_count: cacheHit ? 1 : 0,
+        status_2xx: status >= 200 && status < 300 ? 1 : 0,
+        status_4xx: status >= 400 && status < 500 ? 1 : 0,
+        status_5xx: status >= 500 ? 1 : 0,
+        latency_sum_ms: latency,
+        latency_max_ms: latency,
+      },
+    ],
+  };
+
+  const task = fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-shipyard-internal-secret': secret,
+    },
+    body: JSON.stringify(payload),
+  })
+    .then(() => undefined)
+    .catch(() => undefined);
+
+  ctx.waitUntil(task);
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx?: Pick<ExecutionContext, 'waitUntil'>,
+  ): Promise<Response> {
+    const startedAt = Date.now();
     const url = new URL(request.url);
     const subdomain = extractSubdomain(request.headers.get('host') || url.host, env.APP_DOMAIN);
     if (!subdomain) {
@@ -357,20 +409,20 @@ export default {
       return errorResponse(request, 404, `No active app found for '${subdomain}'.`);
     }
 
+    let response: Response;
     if (route.mode === 'backend') {
-      return proxyToBackend(request, route, url, url.pathname);
-    }
-
-    if (route.mode === 'fullstack' && isApiPath(url.pathname)) {
+      response = await proxyToBackend(request, route, url, url.pathname);
+    } else if (route.mode === 'fullstack' && isApiPath(url.pathname)) {
       const forwardPath = rewriteApiPath(url.pathname, route.strip_api_prefix);
-      return proxyToBackend(request, route, url, forwardPath);
+      response = await proxyToBackend(request, route, url, forwardPath);
+    } else if (route.mode === 'static' || route.mode === 'fullstack') {
+      response = await serveStatic(request, env, route, url.pathname);
+    } else {
+      console.error(`Unknown route mode '${String(route.mode)}' for '${subdomain}'`);
+      return errorResponse(request, 503, 'App route configuration is invalid.');
     }
 
-    if (route.mode === 'static' || route.mode === 'fullstack') {
-      return serveStatic(request, env, route, url.pathname);
-    }
-
-    console.error(`Unknown route mode '${String(route.mode)}' for '${subdomain}'`);
-    return errorResponse(request, 503, 'App route configuration is invalid.');
+    reportEdgeTelemetry(env, ctx, route.project_id, response.status, Date.now() - startedAt, false);
+    return response;
   },
 };
