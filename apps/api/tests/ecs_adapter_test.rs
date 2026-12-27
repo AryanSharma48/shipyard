@@ -1338,3 +1338,34 @@ async fn test_ecs_health_check_falls_back_to_root_on_4xx_only() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn test_ecs_is_awake_returns_true_after_sync_running_services() {
+    let (port, mock_url, _mock_state) = start_mock_ecs_server().await;
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+
+    let (project, build) =
+        seed_project_and_build(&store, "synced-app", "sha-sync", Some("sha256:sync111")).await;
+
+    let dep = orchestrator::execute_deployment(
+        &store,
+        &adapter,
+        project.id,
+        "sha-sync",
+        None,
+        Some(build.id),
+        Some("production"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dep.status, DeploymentStatus::Healthy);
+
+    // Simulate a control-plane restart with an empty in-memory route table.
+    let rebooted = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+    assert!(!rebooted.is_awake(project.id, "production").await);
+
+    let synced = rebooted.sync_running_services().await.unwrap();
+    assert_eq!(synced, 1);
+    assert!(rebooted.is_awake(project.id, "production").await);
+}

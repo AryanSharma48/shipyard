@@ -70,24 +70,6 @@ async fn main() {
         }
         Err(_) => Some(shipyard_api::models::DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT),
     };
-    let edge_internal_secret = std::env::var("EDGE_INTERNAL_SECRET").ok();
-    let default_monthly_limit = match std::env::var("DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT") {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("none")
-                || trimmed.eq_ignore_ascii_case("unlimited")
-                || trimmed == "0"
-            {
-                None
-            } else {
-                Some(trimmed.parse::<i64>().expect(
-                    "DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT must be a positive integer or 'unlimited'",
-                ))
-            }
-        }
-        Err(_) => Some(shipyard_api::models::DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT),
-    };
     state = state
         .with_github_config(github_api_base)
         .with_github_app(github_app)

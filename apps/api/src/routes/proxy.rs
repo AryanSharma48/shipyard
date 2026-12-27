@@ -1,6 +1,7 @@
 use crate::AppState;
 use crate::error::ApiError;
 use crate::models::Project;
+use crate::routes::telemetry::check_project_compute_cap;
 use axum::{
     Json,
     body::Bytes,
@@ -89,6 +90,94 @@ async fn forward_to_app(
         Err(err) => return Err(err),
     };
 
+    let sub_path = rest.trim_start_matches('/');
+    let no_wake_requested = headers
+        .get("x-shipyard-no-wake")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1");
+    let probe_path = sub_path.trim_end_matches('/');
+    let is_probe = method == Method::HEAD
+        || probe_path.eq_ignore_ascii_case("health")
+        || probe_path.eq_ignore_ascii_case("api/health")
+        || probe_path.eq_ignore_ascii_case("healthz");
+
+    if !state.adapter.is_awake(project.id, "production").await {
+        if no_wake_requested || is_probe {
+            return Ok(proxy_error_response(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Anchored for the night!",
+                &format!(
+                    "Project '{}' is currently sleeping and did not wake for a probe request.",
+                    project.name
+                ),
+                format!(
+                    "Project '{}' is sleeping; probe requests do not wake Fargate tasks",
+                    project.name
+                ),
+            ));
+        }
+
+        if let Some(cap) = check_project_compute_cap(&state, &project).await? {
+            return Ok(proxy_error_response(
+                &headers,
+                StatusCode::TOO_MANY_REQUESTS,
+                "Monthly compute limit reached",
+                &format!(
+                    "Project '{}' cannot wake because the account reached its monthly Fargate compute limit ({}s / {}s).",
+                    project.name, cap.used_seconds, cap.limit_seconds
+                ),
+                format!(
+                    "Monthly Fargate compute limit reached ({}s / {}s)",
+                    cap.used_seconds, cap.limit_seconds
+                ),
+            ));
+        }
+    }
+
+    let sub_path = rest.trim_start_matches('/');
+    let no_wake_requested = headers
+        .get("x-shipyard-no-wake")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1");
+    let is_probe = method == Method::HEAD
+        || sub_path.eq_ignore_ascii_case("health")
+        || sub_path.eq_ignore_ascii_case("api/health");
+
+    if !state.adapter.is_awake(project.id, "production").await {
+        if no_wake_requested || is_probe {
+            return Ok(proxy_error_response(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Anchored for the night!",
+                &format!(
+                    "Project '{}' is currently sleeping and did not wake for a probe request.",
+                    project.name
+                ),
+                format!(
+                    "Project '{}' is sleeping; probe requests do not wake Fargate tasks",
+                    project.name
+                ),
+            ));
+        }
+
+        if let Some(cap) = check_project_compute_cap(&state, &project).await? {
+            return Ok(proxy_error_response(
+                &headers,
+                StatusCode::TOO_MANY_REQUESTS,
+                "Monthly compute limit reached",
+                &format!(
+                    "Project '{}' cannot wake because the account reached its monthly Fargate compute limit ({}s / {}s).",
+                    project.name, cap.used_seconds, cap.limit_seconds
+                ),
+                format!(
+                    "Monthly Fargate compute limit reached ({}s / {}s)",
+                    cap.used_seconds, cap.limit_seconds
+                ),
+            ));
+        }
+    }
+
     let Some(upstream) = state
         .adapter
         .resolve_upstream(project.id, "production")
@@ -109,7 +198,6 @@ async fn forward_to_app(
         ));
     };
 
-    let sub_path = rest.trim_start_matches('/');
     let mut target_url = if sub_path.is_empty() {
         format!("{}/", upstream.trim_end_matches('/'))
     } else {
@@ -129,7 +217,9 @@ async fn forward_to_app(
         .timeout(Duration::from_secs(30));
 
     for (name, value) in &headers {
-        if !is_hop_by_hop_header(name.as_str()) {
+        if !is_hop_by_hop_header(name.as_str())
+            && !name.as_str().eq_ignore_ascii_case("x-shipyard-no-wake")
+        {
             builder = builder.header(name.as_str(), value.as_bytes());
         }
     }

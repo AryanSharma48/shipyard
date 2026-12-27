@@ -318,6 +318,10 @@ pub fn create_app(state: AppState) -> Router {
             "/internal/edge/telemetry",
             post(routes::telemetry::ingest_edge_telemetry),
         )
+        .route(
+            "/internal/edge/wake/{project_id}",
+            post(routes::telemetry::wake_project_from_edge),
+        )
         .route("/apps/{project_ref}", any(routes::proxy::proxy_app_root))
         .route("/apps/{project_ref}/", any(routes::proxy::proxy_app_root))
         .route(

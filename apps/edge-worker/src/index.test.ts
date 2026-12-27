@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker, {
   type EdgeRouteRecord,
   type Env,
+  computeCacheTtl,
   extractSubdomain,
   isApiPath,
+  isBotOrProbe,
   rewriteApiPath,
   sanitizeStaticPath,
 } from './index';
@@ -89,6 +91,65 @@ describe('host and path helpers', () => {
     expect(sanitizeStaticPath('/a/../b')).toBeNull();
     expect(sanitizeStaticPath('/bad\\path')).toBeNull();
     expect(sanitizeStaticPath('/%E0%A4%A')).toBeNull();
+  });
+
+  it('detects crawler/probe UAs on GET and allows write methods from API clients', () => {
+    const botUAs = [
+      'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+      'Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)',
+      'Twitterbot/1.0',
+      'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)',
+      'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+      'curl/8.4.0',
+      'python-requests/2.31.0',
+      'Go-http-client/2.0',
+      'Mozilla/5.0 (compatible; UptimeRobot/2.0)',
+    ];
+    for (const ua of botUAs) {
+      expect(
+        isBotOrProbe(new Request('https://app.shipyard.dev/api/items', { headers: { 'user-agent': ua } }), '/api/items'),
+        ua,
+      ).toBe(true);
+    }
+
+    const browserUAs = [
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 Version/17.4 Safari/605.1.15',
+      'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0',
+    ];
+    for (const ua of browserUAs) {
+      expect(
+        isBotOrProbe(new Request('https://app.shipyard.dev/api/items', { headers: { 'user-agent': ua } }), '/api/items'),
+        ua,
+      ).toBe(false);
+    }
+
+    // Write methods from API clients must be allowed to wake sleeping backends
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      expect(
+        isBotOrProbe(
+          new Request('https://app.shipyard.dev/api/webhooks', {
+            method,
+            headers: { 'user-agent': 'curl/8.4.0' },
+          }),
+          '/api/webhooks',
+        ),
+        method,
+      ).toBe(false);
+    }
+
+    // Health paths with or without trailing slash stay guarded
+    expect(isBotOrProbe(new Request('https://app.shipyard.dev/health/'), '/health/')).toBe(true);
+    expect(isBotOrProbe(new Request('https://app.shipyard.dev/healthz'), '/healthz')).toBe(true);
+  });
+
+  it('rejects Vary headers other than Accept-Encoding from edge caching', () => {
+    expect(computeCacheTtl(new Headers())).toBe(60);
+    expect(computeCacheTtl(new Headers({ vary: 'Accept-Encoding' }))).toBe(60);
+    expect(computeCacheTtl(new Headers({ vary: 'Cookie' }))).toBeNull();
+    expect(computeCacheTtl(new Headers({ vary: 'Accept-Encoding, Origin' }))).toBeNull();
+    expect(computeCacheTtl(new Headers({ vary: 'Authorization' }))).toBeNull();
+    expect(computeCacheTtl(new Headers({ vary: '*' }))).toBeNull();
   });
 });
 
@@ -505,5 +566,427 @@ describe('multi-tenant Worker fetch handler', () => {
         },
       ],
     });
+  });
+
+  it('caches public GET /api/* responses, bypasses auth/private, and invalidates on writes', async () => {
+    const store = new Map<string, { status: number; headers: Array<[string, string]>; body: string }>();
+    const fakeCache = {
+      async match(req: Request) {
+        const entry = store.get(req.url);
+        if (!entry) return undefined;
+        return new Response(entry.body, { status: entry.status, headers: entry.headers });
+      },
+      async put(req: Request, res: Response) {
+        const body = await res.text();
+        store.set(req.url, {
+          status: res.status,
+          headers: Array.from(res.headers.entries()),
+          body,
+        });
+      },
+      async delete(req: Request) {
+        return store.delete(req.url);
+      },
+    };
+    const origCaches = (globalThis as unknown as { caches?: unknown }).caches;
+    (globalThis as unknown as { caches: unknown }).caches = { default: fakeCache };
+
+    let upstreamHits = 0;
+    const telemetryEvents: Array<{ cache_hit_count: number }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/internal/edge/telemetry')) {
+        const parsed = JSON.parse(String(init?.body));
+        telemetryEvents.push(...parsed.events);
+        return new Response(JSON.stringify({ accepted: 1 }), { status: 200 });
+      }
+      upstreamHits += 1;
+      if (url.includes('/private')) {
+        return new Response('secret', {
+          status: 200,
+          headers: { 'cache-control': 'private, max-age=60' },
+        });
+      }
+      return new Response(JSON.stringify({ hit: upstreamHits }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const env: Env = {
+        ...makeEnv({
+          'route:shop': {
+            project_id: '22222222-2222-2222-2222-222222222222',
+            mode: 'fullstack',
+            active_deploy: 'p2/b2/',
+            backend_url: 'https://control.shipyard.dev/apps/shop',
+            strip_api_prefix: false,
+            cache_enabled: true,
+          },
+        }),
+        TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
+        EDGE_INTERNAL_SECRET: 'shared-secret',
+      };
+
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil(p: Promise<unknown>) {
+          pending.push(p);
+        },
+      };
+
+      // 1. First GET -> MISS and stored in cache
+      const r1 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
+      expect(r1.status).toBe(200);
+      expect(r1.headers.get('x-shipyard-cache')).toBe('MISS');
+      expect(await r1.json()).toEqual({ hit: 1 });
+      await Promise.all(pending.splice(0));
+
+      // 2. Second GET -> HIT from cache (no upstream call)
+      const r2 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
+      expect(r2.status).toBe(200);
+      expect(r2.headers.get('x-shipyard-cache')).toBe('HIT');
+      expect(await r2.json()).toEqual({ hit: 1 });
+      expect(upstreamHits).toBe(1);
+      await Promise.all(pending.splice(0));
+      expect(telemetryEvents[1].cache_hit_count).toBe(1);
+
+      // 3. Authenticated request -> BYPASS
+      const rAuth = await worker.fetch(
+        new Request('https://shop.shipyard.dev/api/todos', {
+          headers: { authorization: 'Bearer tok' },
+        }),
+        env,
+        ctx,
+      );
+      expect(rAuth.headers.get('x-shipyard-cache')).toBe('BYPASS');
+      expect(upstreamHits).toBe(2);
+
+      // 4. Upstream Cache-Control: private -> BYPASS and not cached
+      const rPriv = await worker.fetch(new Request('https://shop.shipyard.dev/api/private'), env, ctx);
+      expect(rPriv.headers.get('x-shipyard-cache')).toBe('BYPASS');
+      expect(store.has('https://shop.shipyard.dev/api/private')).toBe(false);
+
+      // 5. PATCH /api/todos/42 -> invalidates parent /api/todos
+      const rPatch = await worker.fetch(
+        new Request('https://shop.shipyard.dev/api/todos/42', { method: 'PATCH', body: '{}' }),
+        env,
+        ctx,
+      );
+      expect(rPatch.status).toBe(200);
+      await Promise.all(pending.splice(0));
+      expect(store.has('https://shop.shipyard.dev/api/todos')).toBe(false);
+    } finally {
+      (globalThis as unknown as { caches: unknown }).caches = origCaches;
+    }
+  });
+
+  it('pre-warms fullstack backends on real browser navigation and guards bots/probes', async () => {
+    const calls: Array<{ url: string; method: string; headers: Headers }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        headers: new Headers(init?.headers),
+      });
+      return new Response('ok', { status: 200 });
+    });
+
+    const env: Env = {
+      ...makeEnv(
+        {
+          'route:shop': {
+            project_id: '33333333-3333-3333-3333-333333333333',
+            mode: 'fullstack',
+            active_deploy: 'p3/b3/',
+            backend_url: 'https://control.shipyard.dev/apps/shop',
+            strip_api_prefix: false,
+            cache_enabled: true,
+          },
+        },
+        {
+          'p3/b3/index.html': {
+            body: '<html>shop</html>',
+            contentType: 'text/html; charset=utf-8',
+          },
+        },
+      ),
+      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
+      EDGE_INTERNAL_SECRET: 'shared-secret',
+    };
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(p: Promise<unknown>) {
+        pending.push(p);
+      },
+    };
+
+    // Real browser navigation -> serves R2 + fires background wake
+    const browserRes = await worker.fetch(
+      new Request('https://shop.shipyard.dev/dashboard', {
+        headers: {
+          'user-agent': 'Mozilla/5.0 Chrome/124.0',
+          'sec-fetch-mode': 'navigate',
+          'sec-fetch-dest': 'document',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(browserRes.status).toBe(200);
+    await Promise.all(pending.splice(0));
+    expect(
+      calls.some(
+        (c) =>
+          c.url === 'https://api.shipyard.dev/internal/edge/wake/33333333-3333-3333-3333-333333333333' &&
+          c.method === 'POST' &&
+          c.headers.get('x-shipyard-internal-secret') === 'shared-secret',
+      ),
+    ).toBe(true);
+
+    // Bot / curl request -> serves R2 but does NOT fire wake
+    calls.length = 0;
+    const botRes = await worker.fetch(
+      new Request('https://shop.shipyard.dev/', {
+        headers: {
+          'user-agent': 'curl/8.4.0',
+          'sec-fetch-mode': 'navigate',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(botRes.status).toBe(200);
+    await Promise.all(pending.splice(0));
+    expect(calls.some((c) => c.url.includes('/internal/edge/wake/'))).toBe(false);
+
+    // Direct /api/health probe -> attaches x-shipyard-no-wake: 1
+    calls.length = 0;
+    const probeRes = await worker.fetch(new Request('https://shop.shipyard.dev/api/health'), env, ctx);
+    expect(probeRes.status).toBe(200);
+    await Promise.all(pending.splice(0));
+    const backendCall = calls.find((c) => c.url.includes('control.shipyard.dev'));
+    expect(backendCall?.headers.get('x-shipyard-no-wake')).toBe('1');
+
+    // POST from curl/API client -> does NOT attach x-shipyard-no-wake so backend can wake
+    calls.length = 0;
+    const postRes = await worker.fetch(
+      new Request('https://shop.shipyard.dev/api/orders', {
+        method: 'POST',
+        headers: { 'user-agent': 'curl/8.4.0' },
+        body: '{}',
+      }),
+      env,
+      ctx,
+    );
+    expect(postRes.status).toBe(200);
+    await Promise.all(pending.splice(0));
+    const postCall = calls.find((c) => c.url.includes('control.shipyard.dev'));
+    expect(postCall?.headers.get('x-shipyard-no-wake')).toBeNull();
+  });
+
+  it('caches public GET /api/* responses, bypasses auth/private, and invalidates on writes', async () => {
+    const store = new Map<string, { status: number; headers: Array<[string, string]>; body: string }>();
+    const fakeCache = {
+      async match(req: Request) {
+        const entry = store.get(req.url);
+        if (!entry) return undefined;
+        return new Response(entry.body, { status: entry.status, headers: entry.headers });
+      },
+      async put(req: Request, res: Response) {
+        const body = await res.text();
+        store.set(req.url, {
+          status: res.status,
+          headers: Array.from(res.headers.entries()),
+          body,
+        });
+      },
+      async delete(req: Request) {
+        return store.delete(req.url);
+      },
+    };
+    const origCaches = (globalThis as unknown as { caches?: unknown }).caches;
+    (globalThis as unknown as { caches: unknown }).caches = { default: fakeCache };
+
+    let upstreamHits = 0;
+    const telemetryEvents: Array<{ cache_hit_count: number }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/internal/edge/telemetry')) {
+        const parsed = JSON.parse(String(init?.body));
+        telemetryEvents.push(...parsed.events);
+        return new Response(JSON.stringify({ accepted: 1 }), { status: 200 });
+      }
+      upstreamHits += 1;
+      if (url.includes('/private')) {
+        return new Response('secret', {
+          status: 200,
+          headers: { 'cache-control': 'private, max-age=60' },
+        });
+      }
+      return new Response(JSON.stringify({ hit: upstreamHits }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const env: Env = {
+        ...makeEnv({
+          'route:shop': {
+            project_id: '22222222-2222-2222-2222-222222222222',
+            mode: 'fullstack',
+            active_deploy: 'p2/b2/',
+            backend_url: 'https://control.shipyard.dev/apps/shop',
+            strip_api_prefix: false,
+            cache_enabled: true,
+          },
+        }),
+        TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
+        EDGE_INTERNAL_SECRET: 'shared-secret',
+      };
+
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil(p: Promise<unknown>) {
+          pending.push(p);
+        },
+      };
+
+      // 1. First GET -> MISS and stored in cache
+      const r1 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
+      expect(r1.status).toBe(200);
+      expect(r1.headers.get('x-shipyard-cache')).toBe('MISS');
+      expect(await r1.json()).toEqual({ hit: 1 });
+      await Promise.all(pending.splice(0));
+
+      // 2. Second GET -> HIT from cache (no upstream call)
+      const r2 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
+      expect(r2.status).toBe(200);
+      expect(r2.headers.get('x-shipyard-cache')).toBe('HIT');
+      expect(await r2.json()).toEqual({ hit: 1 });
+      expect(upstreamHits).toBe(1);
+      await Promise.all(pending.splice(0));
+      expect(telemetryEvents[1].cache_hit_count).toBe(1);
+
+      // 3. Authenticated request -> BYPASS
+      const rAuth = await worker.fetch(
+        new Request('https://shop.shipyard.dev/api/todos', {
+          headers: { authorization: 'Bearer tok' },
+        }),
+        env,
+        ctx,
+      );
+      expect(rAuth.headers.get('x-shipyard-cache')).toBe('BYPASS');
+      expect(upstreamHits).toBe(2);
+
+      // 4. Upstream Cache-Control: private -> BYPASS and not cached
+      const rPriv = await worker.fetch(new Request('https://shop.shipyard.dev/api/private'), env, ctx);
+      expect(rPriv.headers.get('x-shipyard-cache')).toBe('BYPASS');
+      expect(store.has('https://shop.shipyard.dev/api/private')).toBe(false);
+
+      // 5. PATCH /api/todos/42 -> invalidates parent /api/todos
+      const rPatch = await worker.fetch(
+        new Request('https://shop.shipyard.dev/api/todos/42', { method: 'PATCH', body: '{}' }),
+        env,
+        ctx,
+      );
+      expect(rPatch.status).toBe(200);
+      await Promise.all(pending.splice(0));
+      expect(store.has('https://shop.shipyard.dev/api/todos')).toBe(false);
+    } finally {
+      (globalThis as unknown as { caches: unknown }).caches = origCaches;
+    }
+  });
+
+  it('pre-warms fullstack backends on real browser navigation and guards bots/probes', async () => {
+    const calls: Array<{ url: string; method: string; headers: Headers }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        headers: new Headers(init?.headers),
+      });
+      return new Response('ok', { status: 200 });
+    });
+
+    const env: Env = {
+      ...makeEnv(
+        {
+          'route:shop': {
+            project_id: '33333333-3333-3333-3333-333333333333',
+            mode: 'fullstack',
+            active_deploy: 'p3/b3/',
+            backend_url: 'https://control.shipyard.dev/apps/shop',
+            strip_api_prefix: false,
+            cache_enabled: true,
+          },
+        },
+        {
+          'p3/b3/index.html': {
+            body: '<html>shop</html>',
+            contentType: 'text/html; charset=utf-8',
+          },
+        },
+      ),
+      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
+      EDGE_INTERNAL_SECRET: 'shared-secret',
+    };
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(p: Promise<unknown>) {
+        pending.push(p);
+      },
+    };
+
+    // Real browser navigation -> serves R2 + fires background wake
+    const browserRes = await worker.fetch(
+      new Request('https://shop.shipyard.dev/dashboard', {
+        headers: {
+          'user-agent': 'Mozilla/5.0 Chrome/124.0',
+          'sec-fetch-mode': 'navigate',
+          'sec-fetch-dest': 'document',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(browserRes.status).toBe(200);
+    await Promise.all(pending.splice(0));
+    expect(
+      calls.some(
+        (c) =>
+          c.url === 'https://api.shipyard.dev/internal/edge/wake/33333333-3333-3333-3333-333333333333' &&
+          c.method === 'POST' &&
+          c.headers.get('x-shipyard-internal-secret') === 'shared-secret',
+      ),
+    ).toBe(true);
+
+    // Bot / curl request -> serves R2 but does NOT fire wake
+    calls.length = 0;
+    const botRes = await worker.fetch(
+      new Request('https://shop.shipyard.dev/', {
+        headers: {
+          'user-agent': 'curl/8.4.0',
+          'sec-fetch-mode': 'navigate',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(botRes.status).toBe(200);
+    await Promise.all(pending.splice(0));
+    expect(calls.some((c) => c.url.includes('/internal/edge/wake/'))).toBe(false);
+
+    // Direct /api/health probe -> attaches x-shipyard-no-wake: 1
+    calls.length = 0;
+    const probeRes = await worker.fetch(new Request('https://shop.shipyard.dev/api/health'), env, ctx);
+    expect(probeRes.status).toBe(200);
+    await Promise.all(pending.splice(0));
+    const backendCall = calls.find((c) => c.url.includes('control.shipyard.dev'));
+    expect(backendCall?.headers.get('x-shipyard-no-wake')).toBe('1');
   });
 });

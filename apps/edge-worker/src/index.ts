@@ -14,6 +14,7 @@ export interface Env {
   ROUTES_KV: KVNamespace;
   APP_DOMAIN: string;
   TELEMETRY_ENDPOINT?: string;
+  WAKE_ENDPOINT_BASE?: string;
   EDGE_INTERNAL_SECRET?: string;
 }
 
@@ -44,6 +45,16 @@ const HOP_BY_HOP_HEADERS = [
 
 const SUBDOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const CONTENT_HASHED_RE = /[.-](?=[A-Za-z0-9_-]{8,}\.)(?=.*\d)[A-Za-z0-9_-]{8,}\.[^./]+$/;
+const DEFAULT_API_CACHE_TTL_SECS = 60;
+const MAX_API_CACHE_TTL_SECS = 300;
+const BOT_UA_RE =
+  /(?:bot\b|\b(?:crawler|spider|slurp|curl|wget|python-requests|go-http-client|uptime|pingdom|healthcheck|kube-probe|statuscake|datadog|newrelic|headlesschrome|facebookexternalhit)\b)/i;
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const DEFAULT_API_CACHE_TTL_SECS = 60;
+const MAX_API_CACHE_TTL_SECS = 300;
+const BOT_UA_RE =
+  /\b(bot|crawler|spider|slurp|curl|wget|python-requests|go-http-client|uptime|pingdom|healthcheck|kube-probe|statuscake|datadog|newrelic|headlesschrome)\b/i;
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function stripHopByHopHeaders(headers: Headers): void {
   const connection = headers.get('connection');
@@ -118,6 +129,298 @@ export function hasFileExtension(relPath: string): boolean {
   const last = relPath.split('/').pop() ?? '';
   const dot = last.lastIndexOf('.');
   return dot > 0 && dot < last.length - 1;
+}
+
+export function isHealthPath(pathname: string): boolean {
+  const lower = pathname.replace(/\/+$/, '').toLowerCase();
+  return lower === '/health' || lower === '/api/health' || lower === '/healthz';
+}
+
+export function isBotOrProbe(request: Request, pathname: string): boolean {
+  if (request.method === 'HEAD' || isHealthPath(pathname)) {
+    return true;
+  }
+  if (request.method !== 'GET') {
+    return false;
+  }
+  const ua = request.headers.get('user-agent') ?? '';
+  return BOT_UA_RE.test(ua);
+}
+
+export function isCacheableRequest(request: Request, route: EdgeRouteRecord): boolean {
+  if (!route.cache_enabled || request.method !== 'GET') {
+    return false;
+  }
+  if (request.headers.has('authorization') || request.headers.has('cookie')) {
+    return false;
+  }
+  const reqCc = (request.headers.get('cache-control') ?? '').toLowerCase();
+  if (reqCc.includes('no-store') || reqCc.includes('no-cache')) {
+    return false;
+  }
+  return true;
+}
+
+export function computeCacheTtl(headers: Headers): number | null {
+  if (headers.has('set-cookie')) {
+    return null;
+  }
+  const vary = headers.get('vary') ?? '';
+  if (
+    vary
+      .split(',')
+      .map((v) => v.trim().toLowerCase())
+      .some((v) => v.length > 0 && v !== 'accept-encoding')
+  ) {
+    return null;
+  }
+
+  const rawCc = headers.get('cache-control');
+  if (!rawCc) {
+    return DEFAULT_API_CACHE_TTL_SECS;
+  }
+
+  let sMaxAge: number | null = null;
+  let maxAge: number | null = null;
+  for (const part of rawCc.split(',')) {
+    const token = part.trim().toLowerCase();
+    if (!token) continue;
+    if (token === 'private' || token === 'no-store' || token === 'no-cache') {
+      return null;
+    }
+    if (token.startsWith('s-maxage=')) {
+      const n = Number.parseInt(token.slice('s-maxage='.length), 10);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      sMaxAge = n;
+    } else if (token.startsWith('max-age=')) {
+      const n = Number.parseInt(token.slice('max-age='.length), 10);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      maxAge = n;
+    }
+  }
+
+  const chosen = sMaxAge ?? maxAge ?? DEFAULT_API_CACHE_TTL_SECS;
+  return Math.min(chosen, MAX_API_CACHE_TTL_SECS);
+}
+
+export function invalidationUrlsFor(url: URL): string[] {
+  // shortcut: Cache API deletes exact URL keys; query-string variants expire via 60s TTL, upgrade to cache tags if needed
+  const cleanPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
+  const targets = new Set<string>([`${url.origin}${cleanPath}`]);
+  const lastSlash = cleanPath.lastIndexOf('/');
+  if (lastSlash > 0) {
+    const parent = cleanPath.slice(0, lastSlash);
+    if (parent && parent !== '/api') {
+      targets.add(`${url.origin}${parent}`);
+    }
+  }
+  return Array.from(targets);
+}
+
+export function shouldPrewarmBackend(
+  request: Request,
+  route: EdgeRouteRecord,
+  pathname: string,
+): boolean {
+  if (route.mode !== 'fullstack' || !route.backend_url?.trim()) {
+    return false;
+  }
+  if (request.method !== 'GET' || isApiPath(pathname) || isBotOrProbe(request, pathname)) {
+    return false;
+  }
+  const relPath = sanitizeStaticPath(pathname);
+  if (relPath === null) {
+    return false;
+  }
+  if (relPath !== '' && hasFileExtension(relPath) && !relPath.toLowerCase().endsWith('.html')) {
+    return false;
+  }
+  const fetchMode = (request.headers.get('sec-fetch-mode') ?? '').toLowerCase();
+  const fetchDest = (request.headers.get('sec-fetch-dest') ?? '').toLowerCase();
+  return fetchMode === 'navigate' || fetchDest === 'document';
+}
+
+function getDefaultCache(): Cache | null {
+  const globalCaches = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
+  return globalCaches?.default ?? null;
+}
+
+function resolveWakeEndpoint(env: Env, projectId: string): string | null {
+  const explicitBase = env.WAKE_ENDPOINT_BASE?.trim().replace(/\/+$/, '');
+  if (explicitBase) {
+    return `${explicitBase}/${encodeURIComponent(projectId)}`;
+  }
+  const telemetry = env.TELEMETRY_ENDPOINT?.trim();
+  if (telemetry && telemetry.endsWith('/internal/edge/telemetry')) {
+    const base = telemetry.slice(0, -'/internal/edge/telemetry'.length);
+    return `${base}/internal/edge/wake/${encodeURIComponent(projectId)}`;
+  }
+  return null;
+}
+
+function triggerPrewarmWake(
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
+  projectId: string,
+): void {
+  const secret = env.EDGE_INTERNAL_SECRET?.trim();
+  const wakeUrl = resolveWakeEndpoint(env, projectId);
+  if (!ctx || !secret || !wakeUrl) {
+    return;
+  }
+
+  const task = fetch(wakeUrl, {
+    method: 'POST',
+    headers: {
+      'x-shipyard-internal-secret': secret,
+    },
+  })
+    .then(() => undefined)
+    .catch(() => undefined);
+
+  ctx.waitUntil(task);
+}
+
+export function isHealthPath(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
+  return lower === '/health' || lower === '/api/health' || lower === '/healthz';
+}
+
+export function isBotOrProbe(request: Request, pathname: string): boolean {
+  if (request.method === 'HEAD' || isHealthPath(pathname)) {
+    return true;
+  }
+  const ua = request.headers.get('user-agent') ?? '';
+  return BOT_UA_RE.test(ua);
+}
+
+export function isCacheableRequest(request: Request, route: EdgeRouteRecord): boolean {
+  if (!route.cache_enabled || request.method !== 'GET') {
+    return false;
+  }
+  if (request.headers.has('authorization') || request.headers.has('cookie')) {
+    return false;
+  }
+  const reqCc = (request.headers.get('cache-control') ?? '').toLowerCase();
+  if (reqCc.includes('no-store') || reqCc.includes('no-cache')) {
+    return false;
+  }
+  return true;
+}
+
+export function computeCacheTtl(headers: Headers): number | null {
+  if (headers.has('set-cookie')) {
+    return null;
+  }
+  const vary = headers.get('vary') ?? '';
+  if (vary.split(',').some((v) => v.trim() === '*')) {
+    return null;
+  }
+
+  const rawCc = headers.get('cache-control');
+  if (!rawCc) {
+    return DEFAULT_API_CACHE_TTL_SECS;
+  }
+
+  let sMaxAge: number | null = null;
+  let maxAge: number | null = null;
+  for (const part of rawCc.split(',')) {
+    const token = part.trim().toLowerCase();
+    if (!token) continue;
+    if (token === 'private' || token === 'no-store' || token === 'no-cache') {
+      return null;
+    }
+    if (token.startsWith('s-maxage=')) {
+      const n = Number.parseInt(token.slice('s-maxage='.length), 10);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      sMaxAge = n;
+    } else if (token.startsWith('max-age=')) {
+      const n = Number.parseInt(token.slice('max-age='.length), 10);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      maxAge = n;
+    }
+  }
+
+  const chosen = sMaxAge ?? maxAge ?? DEFAULT_API_CACHE_TTL_SECS;
+  return Math.min(chosen, MAX_API_CACHE_TTL_SECS);
+}
+
+export function invalidationUrlsFor(url: URL): string[] {
+  // shortcut: Cache API deletes exact URL keys; query-string variants expire via 60s TTL, upgrade to cache tags if needed
+  const cleanPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
+  const targets = new Set<string>([`${url.origin}${cleanPath}`]);
+  const lastSlash = cleanPath.lastIndexOf('/');
+  if (lastSlash > 0) {
+    const parent = cleanPath.slice(0, lastSlash);
+    if (parent && parent !== '/api') {
+      targets.add(`${url.origin}${parent}`);
+    }
+  }
+  return Array.from(targets);
+}
+
+export function shouldPrewarmBackend(
+  request: Request,
+  route: EdgeRouteRecord,
+  pathname: string,
+): boolean {
+  if (route.mode !== 'fullstack' || !route.backend_url?.trim()) {
+    return false;
+  }
+  if (request.method !== 'GET' || isApiPath(pathname) || isBotOrProbe(request, pathname)) {
+    return false;
+  }
+  const relPath = sanitizeStaticPath(pathname);
+  if (relPath === null) {
+    return false;
+  }
+  if (relPath !== '' && hasFileExtension(relPath) && !relPath.toLowerCase().endsWith('.html')) {
+    return false;
+  }
+  const fetchMode = (request.headers.get('sec-fetch-mode') ?? '').toLowerCase();
+  const fetchDest = (request.headers.get('sec-fetch-dest') ?? '').toLowerCase();
+  return fetchMode === 'navigate' || fetchDest === 'document';
+}
+
+function getDefaultCache(): Cache | null {
+  const globalCaches = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
+  return globalCaches?.default ?? null;
+}
+
+function resolveWakeEndpoint(env: Env, projectId: string): string | null {
+  const explicitBase = env.WAKE_ENDPOINT_BASE?.trim().replace(/\/+$/, '');
+  if (explicitBase) {
+    return `${explicitBase}/${encodeURIComponent(projectId)}`;
+  }
+  const telemetry = env.TELEMETRY_ENDPOINT?.trim();
+  if (telemetry && telemetry.endsWith('/internal/edge/telemetry')) {
+    const base = telemetry.slice(0, -'/internal/edge/telemetry'.length);
+    return `${base}/internal/edge/wake/${encodeURIComponent(projectId)}`;
+  }
+  return null;
+}
+
+function triggerPrewarmWake(
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
+  projectId: string,
+): void {
+  const secret = env.EDGE_INTERNAL_SECRET?.trim();
+  const wakeUrl = resolveWakeEndpoint(env, projectId);
+  if (!ctx || !secret || !wakeUrl) {
+    return;
+  }
+
+  const task = fetch(wakeUrl, {
+    method: 'POST',
+    headers: {
+      'x-shipyard-internal-secret': secret,
+    },
+  })
+    .then(() => undefined)
+    .catch(() => undefined);
+
+  ctx.waitUntil(task);
 }
 
 function guessContentType(path: string): string {
@@ -274,17 +577,48 @@ async function proxyToBackend(
   route: EdgeRouteRecord,
   url: URL,
   forwardPath: string,
-): Promise<Response> {
+  ctx?: Pick<ExecutionContext, 'waitUntil'>,
+): Promise<{ response: Response; cacheHit: boolean }> {
+  const cache = getDefaultCache();
+  const cacheableReq = isCacheableRequest(request, route);
+  const cacheKey = cacheableReq ? new Request(url.toString(), { method: 'GET' }) : null;
+
+  if (cache && cacheKey) {
+    try {
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        const hitHeaders = new Headers(cached.headers);
+        hitHeaders.set('x-shipyard-cache', 'HIT');
+        return {
+          response: new Response(cached.body, {
+            status: cached.status,
+            statusText: cached.statusText,
+            headers: hitHeaders,
+          }),
+          cacheHit: true,
+        };
+      }
+    } catch {
+      // Cache lookup failure should never break live traffic.
+    }
+  }
+
   const backendBase = route.backend_url?.trim().replace(/\/+$/, '');
   if (!backendBase) {
-    return errorResponse(request, 503, 'Backend service is not active yet.');
+    return {
+      response: errorResponse(request, 503, 'Backend service is not active yet.'),
+      cacheHit: false,
+    };
   }
 
   let backendUrl: URL;
   try {
     backendUrl = new URL(backendBase);
   } catch {
-    return errorResponse(request, 503, 'Backend service URL is invalid.');
+    return {
+      response: errorResponse(request, 503, 'Backend service URL is invalid.'),
+      cacheHit: false,
+    };
   }
 
   const normalizedPath = forwardPath.startsWith('/') ? forwardPath : `/${forwardPath}`;
@@ -292,6 +626,10 @@ async function proxyToBackend(
 
   const outHeaders = new Headers(request.headers);
   stripHopByHopHeaders(outHeaders);
+  outHeaders.delete('x-shipyard-no-wake');
+  if (isBotOrProbe(request, url.pathname)) {
+    outHeaders.set('x-shipyard-no-wake', '1');
+  }
   const origHost = request.headers.get('host') || url.host;
   outHeaders.set('x-forwarded-host', origHost);
   outHeaders.set('x-forwarded-proto', url.protocol.replace(/:$/, '') || 'https');
@@ -312,7 +650,10 @@ async function proxyToBackend(
       redirect: 'manual',
     });
   } catch {
-    return errorResponse(request, 502, 'Backend upstream failed to respond.');
+    return {
+      response: errorResponse(request, 502, 'Backend upstream failed to respond.'),
+      cacheHit: false,
+    };
   }
 
   const respHeaders = new Headers(upstream.headers);
@@ -333,11 +674,63 @@ async function proxyToBackend(
     }
   }
 
-  return new Response(upstream.body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers: respHeaders,
-  });
+  let cacheStatus = 'BYPASS';
+  if (cache && cacheKey && upstream.status === 200) {
+    const ttl = computeCacheTtl(respHeaders);
+    if (ttl !== null) {
+      cacheStatus = 'MISS';
+      const [clientBody, cacheBody] = upstream.body ? upstream.body.tee() : [null, null];
+      const cacheHeaders = new Headers(respHeaders);
+      cacheHeaders.set('cache-control', `public, max-age=${ttl}`);
+      const toStore = new Response(cacheBody, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers: cacheHeaders,
+      });
+      const putPromise = cache.put(cacheKey, toStore).catch(() => undefined);
+      if (ctx) {
+        ctx.waitUntil(putPromise);
+      } else {
+        await putPromise;
+      }
+
+      respHeaders.set('x-shipyard-cache', cacheStatus);
+      return {
+        response: new Response(clientBody, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: respHeaders,
+        }),
+        cacheHit: false,
+      };
+    }
+  } else if (
+    cache &&
+    route.cache_enabled &&
+    WRITE_METHODS.has(request.method) &&
+    upstream.status >= 200 &&
+    upstream.status < 300
+  ) {
+    const urls = invalidationUrlsFor(url);
+    const purgePromise = Promise.all(
+      urls.map((u) => cache.delete(new Request(u, { method: 'GET' })).catch(() => false)),
+    ).then(() => undefined);
+    if (ctx) {
+      ctx.waitUntil(purgePromise);
+    } else {
+      await purgePromise;
+    }
+  }
+
+  respHeaders.set('x-shipyard-cache', cacheStatus);
+  return {
+    response: new Response(upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: respHeaders,
+    }),
+    cacheHit: false,
+  };
 }
 
 function reportEdgeTelemetry(
@@ -410,19 +803,34 @@ export default {
     }
 
     let response: Response;
+    let cacheHit = false;
     if (route.mode === 'backend') {
-      response = await proxyToBackend(request, route, url, url.pathname);
+      const result = await proxyToBackend(request, route, url, url.pathname, ctx);
+      response = result.response;
+      cacheHit = result.cacheHit;
     } else if (route.mode === 'fullstack' && isApiPath(url.pathname)) {
       const forwardPath = rewriteApiPath(url.pathname, route.strip_api_prefix);
-      response = await proxyToBackend(request, route, url, forwardPath);
+      const result = await proxyToBackend(request, route, url, forwardPath, ctx);
+      response = result.response;
+      cacheHit = result.cacheHit;
     } else if (route.mode === 'static' || route.mode === 'fullstack') {
       response = await serveStatic(request, env, route, url.pathname);
+      if (response.status === 200 && shouldPrewarmBackend(request, route, url.pathname)) {
+        triggerPrewarmWake(env, ctx, route.project_id);
+      }
     } else {
       console.error(`Unknown route mode '${String(route.mode)}' for '${subdomain}'`);
       return errorResponse(request, 503, 'App route configuration is invalid.');
     }
 
-    reportEdgeTelemetry(env, ctx, route.project_id, response.status, Date.now() - startedAt, false);
+    reportEdgeTelemetry(
+      env,
+      ctx,
+      route.project_id,
+      response.status,
+      Date.now() - startedAt,
+      cacheHit,
+    );
     return response;
   },
 };

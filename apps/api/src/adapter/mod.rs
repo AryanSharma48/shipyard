@@ -30,6 +30,11 @@ pub trait RuntimeAdapter: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Returns true if `(project_id, environment)` currently has an awake running container.
+    fn is_awake(&self, _project_id: Uuid, _environment: &str) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
     /// Scales down services that exceeded the idle timeout and returns the count put to sleep.
     fn sleep_idle_services(&self) -> BoxFuture<'_, Result<usize, ApiError>> {
         Box::pin(async { Ok(0) })
