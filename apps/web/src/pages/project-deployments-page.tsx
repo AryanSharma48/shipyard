@@ -139,7 +139,7 @@ export function ProjectDeploymentsPage() {
           <p className="text-sm font-medium text-foreground">No deployments yet</p>
           <p className="mx-auto max-w-md text-xs text-muted">
             Push a commit to your repository&apos;s default branch (with GitHub webhook configured)
-            or trigger a manual build to start a CodeBuild and ECS Fargate Spot deployment.
+            or trigger a manual build to start a build and deployment.
           </p>
         </div>
         <Button

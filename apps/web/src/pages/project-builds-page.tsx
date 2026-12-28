@@ -408,7 +408,7 @@ export function ProjectBuildsPage() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-foreground">
-                      Deploying to AWS Fargate
+                      Deploying container
                     </span>
                     {linkedDeployment && <StatusBadge status={linkedDeployment.status} />}
                   </div>

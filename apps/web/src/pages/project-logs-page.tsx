@@ -108,7 +108,7 @@ export function ProjectLogsPage() {
           lines={lines}
           isLoading={logsQuery.isLoading}
           isLive={autoTail}
-          emptyMessage="No runtime log events found. ECS Fargate Spot services scale to zero after 15 minutes of inactivity. Open your app URL to wake the container."
+          emptyMessage="No runtime log events found. Idle services scale to zero after 15 minutes of inactivity. Open your app URL to wake the container."
           downloadFilename={`shipyard-runtime-${environment}.log`}
         />
       )}

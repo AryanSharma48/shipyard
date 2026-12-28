@@ -382,8 +382,7 @@ export function ProjectEnvPage() {
               No variables configured for {environment}
             </p>
             <p className="text-xs text-muted">
-              Add runtime secrets or configuration keys that will be injected into your ECS Fargate
-              container.
+              Add runtime secrets or configuration keys that will be injected into your container.
             </p>
           </div>
         ) : (

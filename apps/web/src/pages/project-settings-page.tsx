@@ -615,7 +615,7 @@ export function ProjectSettingsPage() {
           <div>
             <h3 className="text-sm font-semibold text-foreground">Telemetry &amp; Compute Usage</h3>
             <p className="mt-1 text-xs text-muted">
-              Edge traffic over the last 24 hours and your monthly Fargate runtime.
+              Edge traffic over the last 24 hours and your monthly compute hours.
             </p>
           </div>
           {project.project_mode === 'static' && (
@@ -658,26 +658,28 @@ export function ProjectSettingsPage() {
           {project.project_mode === 'static' ? (
             <p className="text-xs text-muted">
               Static projects are served from Cloudflare R2 and stay live 24/7 without counting
-              toward your monthly Fargate compute cap.
+              toward your monthly compute cap.
             </p>
           ) : usageQuery.data ? (
             <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-foreground">
-                  Monthly Fargate Compute:{' '}
-                  <span className="font-mono tabular-nums">
+              <div className="flex flex-wrap items-end justify-between gap-2">
+                <div>
+                  <p className="text-[11px] uppercase tracking-wider text-muted">
+                    Monthly Compute Hours
+                  </p>
+                  <p className="mt-0.5 font-mono text-xl font-semibold tabular-nums text-foreground">
                     {(usageQuery.data.fargate_seconds_used / 3600).toFixed(2)}h
-                  </span>
-                  {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
-                    <span className="font-mono tabular-nums text-muted">
-                      {' '}
-                      / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
-                    </span>
-                  ) : (
-                    <span className="text-muted"> / Uncapped</span>
-                  )}
-                </span>
-                <span className="font-mono text-muted tabular-nums">
+                    {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
+                      <span className="text-sm font-normal text-muted">
+                        {' '}
+                        / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
+                      </span>
+                    ) : (
+                      <span className="text-sm font-normal text-muted"> / Uncapped</span>
+                    )}
+                  </p>
+                </div>
+                <span className="font-mono text-xs tabular-nums text-muted">
                   {usageQuery.data.wake_count} wake{usageQuery.data.wake_count === 1 ? '' : 's'} ·{' '}
                   {usageQuery.data.active_tasks} active
                 </span>

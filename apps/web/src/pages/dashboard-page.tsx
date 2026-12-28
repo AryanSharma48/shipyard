@@ -89,7 +89,7 @@ export function DashboardPage() {
               Signed in as <span className="font-medium text-foreground">@{user.username}</span>
             </>
           ) : (
-            'Manage your deployed AWS Fargate services.'
+            'Manage your deployed services.'
           )
         }
         actions={newProjectLink}
@@ -129,7 +129,7 @@ export function DashboardPage() {
             <div>
               <h2 className="text-sm font-semibold text-foreground">Usage &amp; Traffic (24h)</h2>
               <p className="mt-0.5 text-xs text-muted">
-                Monthly Fargate compute and edge traffic across your projects.
+                Monthly compute hours and edge traffic across your projects.
               </p>
             </div>
             <span className="font-mono text-xs tabular-nums text-muted">
@@ -138,24 +138,26 @@ export function DashboardPage() {
             </span>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-foreground">
-                Monthly Fargate Compute:{' '}
-                <span className="font-mono tabular-nums">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-muted">
+                  Monthly Compute Hours
+                </p>
+                <p className="mt-0.5 font-mono text-2xl font-semibold tabular-nums text-foreground">
                   {(usageQuery.data.fargate_seconds_used / 3600).toFixed(2)}h
-                </span>
-                {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
-                  <span className="font-mono tabular-nums text-muted">
-                    {' '}
-                    / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
-                  </span>
-                ) : (
-                  <span className="text-muted"> / Uncapped</span>
-                )}
-              </span>
+                  {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
+                    <span className="text-sm font-normal text-muted">
+                      {' '}
+                      / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
+                    </span>
+                  ) : (
+                    <span className="text-sm font-normal text-muted"> / Uncapped</span>
+                  )}
+                </p>
+              </div>
               {usageQuery.data.usage_percent !== null && (
-                <span className="font-mono tabular-nums text-muted">
+                <span className="font-mono text-xs tabular-nums text-muted">
                   {usageQuery.data.usage_percent.toFixed(0)}%
                 </span>
               )}
@@ -334,8 +336,7 @@ export function DashboardPage() {
               No projects yet
             </h2>
             <p className="mx-auto max-w-sm text-sm text-muted">
-              Connect a GitHub repository to synthesize a container and deploy to AWS ECS Fargate
-              Spot.
+              Connect a GitHub repository to synthesize a container and deploy it to the cloud.
             </p>
           </div>
           <Link

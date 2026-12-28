@@ -62,11 +62,11 @@ const FEATURE_TABS: readonly FeatureTab[] = [
     label: 'Rollouts',
     heading: 'Health-gated automatic rollbacks',
     paragraph:
-      'Every Fargate Spot task passes HTTP health verification before promotion, automatically restoring the last healthy revision on failure.',
+      'Every container task passes HTTP health verification before promotion, automatically restoring the last healthy revision on failure.',
     items: [
       { label: 'Health Gates', description: 'Verified before promotion', icon: ShieldCheck },
       { label: 'Auto Rollback', description: 'Restores prior revision', icon: RotateCcw },
-      { label: 'Fargate Spot', description: 'Serverless ECS runtime', icon: Server },
+      { label: 'Compute Runtime', description: 'Serverless containers', icon: Server },
       { label: 'State Machine', description: 'Durable release history', icon: Workflow },
     ],
   },
