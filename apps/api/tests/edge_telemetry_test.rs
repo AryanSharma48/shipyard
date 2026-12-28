@@ -815,3 +815,88 @@ async fn edge_telemetry_buffer_merges_and_flushes_after_delay() {
         .unwrap();
     assert_eq!(final_rows[0].request_count, 9);
 }
+
+#[tokio::test]
+async fn deleting_project_preserves_monthly_compute_usage_and_closes_open_sessions() {
+    let jwt_secret = "test-jwt-secret-delete-usage";
+    let user = AuthUser {
+        github_id: 7007,
+        username: "builder".to_string(),
+        avatar_url: None,
+        email: None,
+    };
+    let state = make_jwt_state(jwt_secret, None)
+        .with_default_monthly_fargate_seconds_limit(Some(DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT));
+
+    let project = state
+        .store
+        .create_project(make_project(
+            "ephemeral-api",
+            "https://github.com/builder/ephemeral-api",
+            user.github_id,
+            ProjectMode::Backend,
+        ))
+        .await
+        .unwrap();
+
+    // Record a completed session + an active session, then delete the project.
+    state
+        .store
+        .record_compute_start(
+            Some(user.github_id),
+            project.id,
+            "production",
+            None,
+            "deploy",
+        )
+        .await
+        .unwrap();
+    state
+        .store
+        .record_compute_stop(project.id, "production", "idle_sleep")
+        .await
+        .unwrap();
+    state
+        .store
+        .record_compute_start(Some(user.github_id), project.id, "production", None, "wake")
+        .await
+        .unwrap();
+
+    let app = create_app(state.clone());
+    let token = sign_jwt(&user, jwt_secret, 3600).unwrap();
+
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/projects/{}", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    // Monthly usage & wake count must remain intact, while active_tasks drops to 0.
+    let usage_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/usage")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage_resp.status(), StatusCode::OK);
+    let body = read_json(usage_resp).await;
+    assert_eq!(body["wake_count"], 2);
+    assert_eq!(body["active_tasks"], 0);
+    assert_eq!(
+        body["monthly_fargate_seconds_limit"],
+        DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT
+    );
+}

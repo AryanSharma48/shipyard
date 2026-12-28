@@ -21,6 +21,9 @@ const AuthCallbackPage = lazy(() =>
 const EvalsPage = lazy(() =>
   import('@/pages/evals-page').then((m) => ({ default: m.EvalsPage })),
 );
+const FullstackPage = lazy(() =>
+  import('@/pages/fullstack-page').then((m) => ({ default: m.FullstackPage })),
+);
 const DashboardPage = lazy(() =>
   import('@/pages/dashboard-page').then((m) => ({ default: m.DashboardPage })),
 );
@@ -141,6 +144,12 @@ const evalsRoute = createRoute({
   component: withSuspense(EvalsPage),
 });
 
+const fullstackRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: '/fullstack',
+  component: withSuspense(FullstackPage),
+});
+
 const adminRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/admin',
@@ -158,11 +167,12 @@ const newProjectRoute = createRoute({
   path: '/projects/new',
   validateSearch: (
     search: Record<string, unknown>,
-  ): { repo_url?: string; evals?: boolean } => ({
+  ): { repo_url?: string; evals?: boolean; mode?: 'fullstack' } => ({
     ...(typeof search.repo_url === 'string' ? { repo_url: search.repo_url } : {}),
     ...(search.evals === '1' || search.evals === 'true' || search.evals === true
       ? { evals: true }
       : {}),
+    ...(search.mode === 'fullstack' ? { mode: 'fullstack' as const } : {}),
   }),
   component: withSuspense(NewProjectPage),
 });
@@ -256,6 +266,7 @@ const routeTree = rootRoute.addChildren([
   unavailableRoute,
   authLayoutRoute.addChildren([
     dashboardRoute,
+    fullstackRoute,
     evalsRoute,
     adminRoute,
     newProjectRoute,

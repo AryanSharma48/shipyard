@@ -44,6 +44,14 @@ function NavContent({
           Projects
         </Link>
         <Link
+          to="/fullstack"
+          onClick={onNavigate}
+          aria-current={pathname === '/fullstack' ? 'page' : undefined}
+          className={navLinkClass(pathname === '/fullstack')}
+        >
+          Full-Stack
+        </Link>
+        <Link
           to="/evals"
           onClick={onNavigate}
           aria-current={pathname === '/evals' ? 'page' : undefined}

@@ -824,6 +824,26 @@ impl ProjectStore for PgProjectStore {
 
     fn delete_project(&self, id: Uuid) -> BoxFuture<'_, Result<bool, ApiError>> {
         Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+            let now = Utc::now();
+
+            // Close any still-running compute sessions before deleting the project so
+            // historical usage stays intact without continuing to accrue or stay active.
+            sqlx::query(
+                r#"
+                UPDATE compute_usage_events
+                SET stopped_at = $2,
+                    duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2 - started_at))::BIGINT),
+                    stop_reason = 'project_deleted'
+                WHERE project_id = $1 AND stopped_at IS NULL
+                "#,
+            )
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
             let result = sqlx::query(
                 r#"
                 DELETE FROM projects
@@ -831,10 +851,11 @@ impl ProjectStore for PgProjectStore {
                 "#,
             )
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
+            tx.commit().await.map_err(map_sqlx_error)?;
             Ok(result.rows_affected() > 0)
         })
     }

@@ -587,6 +587,17 @@ impl ProjectStore for MemoryProjectStore {
                     }
                 }
                 self.env_vars.write().await.retain(|(pid, _), _| *pid != id);
+
+                // Close any still-open compute usage sessions while preserving historical usage.
+                let now = Utc::now();
+                let mut usage = self.compute_usage_events.write().await;
+                for ev in usage.iter_mut() {
+                    if ev.project_id == id && ev.stopped_at.is_none() {
+                        ev.stopped_at = Some(now);
+                        ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
+                        ev.stop_reason = Some("project_deleted".to_string());
+                    }
+                }
             }
             Ok(removed)
         })

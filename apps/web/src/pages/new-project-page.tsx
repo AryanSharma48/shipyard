@@ -451,6 +451,9 @@ export function NewProjectPage() {
       return raw === '1' || raw === 'true';
     })(),
   ).current;
+  const fullstackFromLink = useRef(
+    new URLSearchParams(window.location.search).get('mode') === 'fullstack',
+  ).current;
   const lastInspectedKeyRef = useRef<string | null>(null);
   const inspectRequestIdRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -461,7 +464,9 @@ export function NewProjectPage() {
   const [branch, setBranch] = useState('main');
   const [name, setName] = useState(() => suggestNameFromRepoUrl(initialRepoUrl.current));
   const [rootDir, setRootDir] = useState<string>('');
-  const [appLayout, setAppLayout] = useState<'single' | 'fullstack'>('single');
+  const [appLayout, setAppLayout] = useState<'single' | 'fullstack'>(() =>
+    fullstackFromLink ? 'fullstack' : 'single',
+  );
   const [fallbackRuntime, setFallbackRuntime] = useState<'static' | 'backend' | null>(null);
   const [frontendRepoUrl, setFrontendRepoUrl] = useState('');
   const [frontendRootDir, setFrontendRootDir] = useState('');
