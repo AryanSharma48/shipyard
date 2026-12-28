@@ -50,11 +50,6 @@ const MAX_API_CACHE_TTL_SECS = 300;
 const BOT_UA_RE =
   /(?:bot\b|\b(?:crawler|spider|slurp|curl|wget|python-requests|go-http-client|uptime|pingdom|healthcheck|kube-probe|statuscake|datadog|newrelic|headlesschrome|facebookexternalhit)\b)/i;
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const DEFAULT_API_CACHE_TTL_SECS = 60;
-const MAX_API_CACHE_TTL_SECS = 300;
-const BOT_UA_RE =
-  /\b(bot|crawler|spider|slurp|curl|wget|python-requests|go-http-client|uptime|pingdom|healthcheck|kube-probe|statuscake|datadog|newrelic|headlesschrome)\b/i;
-const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function stripHopByHopHeaders(headers: Headers): void {
   const connection = headers.get('connection');
@@ -172,148 +167,6 @@ export function computeCacheTtl(headers: Headers): number | null {
       .map((v) => v.trim().toLowerCase())
       .some((v) => v.length > 0 && v !== 'accept-encoding')
   ) {
-    return null;
-  }
-
-  const rawCc = headers.get('cache-control');
-  if (!rawCc) {
-    return DEFAULT_API_CACHE_TTL_SECS;
-  }
-
-  let sMaxAge: number | null = null;
-  let maxAge: number | null = null;
-  for (const part of rawCc.split(',')) {
-    const token = part.trim().toLowerCase();
-    if (!token) continue;
-    if (token === 'private' || token === 'no-store' || token === 'no-cache') {
-      return null;
-    }
-    if (token.startsWith('s-maxage=')) {
-      const n = Number.parseInt(token.slice('s-maxage='.length), 10);
-      if (!Number.isFinite(n) || n <= 0) return null;
-      sMaxAge = n;
-    } else if (token.startsWith('max-age=')) {
-      const n = Number.parseInt(token.slice('max-age='.length), 10);
-      if (!Number.isFinite(n) || n <= 0) return null;
-      maxAge = n;
-    }
-  }
-
-  const chosen = sMaxAge ?? maxAge ?? DEFAULT_API_CACHE_TTL_SECS;
-  return Math.min(chosen, MAX_API_CACHE_TTL_SECS);
-}
-
-export function invalidationUrlsFor(url: URL): string[] {
-  // shortcut: Cache API deletes exact URL keys; query-string variants expire via 60s TTL, upgrade to cache tags if needed
-  const cleanPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
-  const targets = new Set<string>([`${url.origin}${cleanPath}`]);
-  const lastSlash = cleanPath.lastIndexOf('/');
-  if (lastSlash > 0) {
-    const parent = cleanPath.slice(0, lastSlash);
-    if (parent && parent !== '/api') {
-      targets.add(`${url.origin}${parent}`);
-    }
-  }
-  return Array.from(targets);
-}
-
-export function shouldPrewarmBackend(
-  request: Request,
-  route: EdgeRouteRecord,
-  pathname: string,
-): boolean {
-  if (route.mode !== 'fullstack' || !route.backend_url?.trim()) {
-    return false;
-  }
-  if (request.method !== 'GET' || isApiPath(pathname) || isBotOrProbe(request, pathname)) {
-    return false;
-  }
-  const relPath = sanitizeStaticPath(pathname);
-  if (relPath === null) {
-    return false;
-  }
-  if (relPath !== '' && hasFileExtension(relPath) && !relPath.toLowerCase().endsWith('.html')) {
-    return false;
-  }
-  const fetchMode = (request.headers.get('sec-fetch-mode') ?? '').toLowerCase();
-  const fetchDest = (request.headers.get('sec-fetch-dest') ?? '').toLowerCase();
-  return fetchMode === 'navigate' || fetchDest === 'document';
-}
-
-function getDefaultCache(): Cache | null {
-  const globalCaches = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
-  return globalCaches?.default ?? null;
-}
-
-function resolveWakeEndpoint(env: Env, projectId: string): string | null {
-  const explicitBase = env.WAKE_ENDPOINT_BASE?.trim().replace(/\/+$/, '');
-  if (explicitBase) {
-    return `${explicitBase}/${encodeURIComponent(projectId)}`;
-  }
-  const telemetry = env.TELEMETRY_ENDPOINT?.trim();
-  if (telemetry && telemetry.endsWith('/internal/edge/telemetry')) {
-    const base = telemetry.slice(0, -'/internal/edge/telemetry'.length);
-    return `${base}/internal/edge/wake/${encodeURIComponent(projectId)}`;
-  }
-  return null;
-}
-
-function triggerPrewarmWake(
-  env: Env,
-  ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
-  projectId: string,
-): void {
-  const secret = env.EDGE_INTERNAL_SECRET?.trim();
-  const wakeUrl = resolveWakeEndpoint(env, projectId);
-  if (!ctx || !secret || !wakeUrl) {
-    return;
-  }
-
-  const task = fetch(wakeUrl, {
-    method: 'POST',
-    headers: {
-      'x-shipyard-internal-secret': secret,
-    },
-  })
-    .then(() => undefined)
-    .catch(() => undefined);
-
-  ctx.waitUntil(task);
-}
-
-export function isHealthPath(pathname: string): boolean {
-  const lower = pathname.toLowerCase();
-  return lower === '/health' || lower === '/api/health' || lower === '/healthz';
-}
-
-export function isBotOrProbe(request: Request, pathname: string): boolean {
-  if (request.method === 'HEAD' || isHealthPath(pathname)) {
-    return true;
-  }
-  const ua = request.headers.get('user-agent') ?? '';
-  return BOT_UA_RE.test(ua);
-}
-
-export function isCacheableRequest(request: Request, route: EdgeRouteRecord): boolean {
-  if (!route.cache_enabled || request.method !== 'GET') {
-    return false;
-  }
-  if (request.headers.has('authorization') || request.headers.has('cookie')) {
-    return false;
-  }
-  const reqCc = (request.headers.get('cache-control') ?? '').toLowerCase();
-  if (reqCc.includes('no-store') || reqCc.includes('no-cache')) {
-    return false;
-  }
-  return true;
-}
-
-export function computeCacheTtl(headers: Headers): number | null {
-  if (headers.has('set-cookie')) {
-    return null;
-  }
-  const vary = headers.get('vary') ?? '';
-  if (vary.split(',').some((v) => v.trim() === '*')) {
     return null;
   }
 
@@ -733,6 +586,70 @@ async function proxyToBackend(
   };
 }
 
+const TELEMETRY_FLUSH_INTERVAL_MS = 30_000;
+const TELEMETRY_FLUSH_MAX_REQUESTS = 50;
+const TELEMETRY_MAX_BUCKETS = 200;
+
+interface BufferedTelemetryEvent {
+  project_id: string;
+  timestamp: string;
+  request_count: number;
+  cache_hit_count: number;
+  status_2xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  latency_sum_ms: number;
+  latency_max_ms: number;
+}
+
+const telemetryBuffer = new Map<string, BufferedTelemetryEvent>();
+let telemetryBufferedRequests = 0;
+let lastTelemetryFlushAt = 0;
+
+function sendTelemetryBatch(
+  endpoint: string,
+  secret: string,
+  events: BufferedTelemetryEvent[],
+): Promise<void> {
+  if (events.length === 0) {
+    return Promise.resolve();
+  }
+  return fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-shipyard-internal-secret': secret,
+    },
+    body: JSON.stringify({ events }),
+  })
+    .then(() => undefined)
+    .catch(() => undefined);
+}
+
+function drainTelemetryBuffer(now: number): BufferedTelemetryEvent[] {
+  const events = Array.from(telemetryBuffer.values());
+  telemetryBuffer.clear();
+  telemetryBufferedRequests = 0;
+  lastTelemetryFlushAt = now;
+  return events;
+}
+
+export function flushEdgeTelemetry(env: Env): Promise<void> {
+  const endpoint = env.TELEMETRY_ENDPOINT?.trim();
+  const secret = env.EDGE_INTERNAL_SECRET?.trim();
+  if (!endpoint || !secret || telemetryBuffer.size === 0) {
+    return Promise.resolve();
+  }
+  const events = drainTelemetryBuffer(Date.now());
+  return sendTelemetryBatch(endpoint, secret, events);
+}
+
+export function resetTelemetryBuffer(): void {
+  telemetryBuffer.clear();
+  telemetryBufferedRequests = 0;
+  lastTelemetryFlushAt = 0;
+}
+
 function reportEdgeTelemetry(
   env: Env,
   ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
@@ -747,35 +664,48 @@ function reportEdgeTelemetry(
     return;
   }
 
+  const now = Date.now();
+  const hourIso = new Date(Math.floor(now / 3_600_000) * 3_600_000).toISOString();
+  const key = `${projectId}|${hourIso}`;
   const latency = Math.max(0, Math.round(durationMs));
-  const payload = {
-    events: [
-      {
-        project_id: projectId,
-        timestamp: new Date().toISOString(),
-        request_count: 1,
-        cache_hit_count: cacheHit ? 1 : 0,
-        status_2xx: status >= 200 && status < 300 ? 1 : 0,
-        status_4xx: status >= 400 && status < 500 ? 1 : 0,
-        status_5xx: status >= 500 ? 1 : 0,
-        latency_sum_ms: latency,
-        latency_max_ms: latency,
-      },
-    ],
-  };
+  const is2xx = status >= 200 && status < 300 ? 1 : 0;
+  const is4xx = status >= 400 && status < 500 ? 1 : 0;
+  const is5xx = status >= 500 ? 1 : 0;
 
-  const task = fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-shipyard-internal-secret': secret,
-    },
-    body: JSON.stringify(payload),
-  })
-    .then(() => undefined)
-    .catch(() => undefined);
+  const existing = telemetryBuffer.get(key);
+  if (existing) {
+    existing.request_count += 1;
+    existing.cache_hit_count += cacheHit ? 1 : 0;
+    existing.status_2xx += is2xx;
+    existing.status_4xx += is4xx;
+    existing.status_5xx += is5xx;
+    existing.latency_sum_ms += latency;
+    existing.latency_max_ms = Math.max(existing.latency_max_ms, latency);
+  } else {
+    telemetryBuffer.set(key, {
+      project_id: projectId,
+      timestamp: hourIso,
+      request_count: 1,
+      cache_hit_count: cacheHit ? 1 : 0,
+      status_2xx: is2xx,
+      status_4xx: is4xx,
+      status_5xx: is5xx,
+      latency_sum_ms: latency,
+      latency_max_ms: latency,
+    });
+  }
+  telemetryBufferedRequests += 1;
 
-  ctx.waitUntil(task);
+  // shortcut: per-isolate in-memory buffer can lose tail events if Cloudflare evicts an idle isolate; upgrade to Cloudflare Queues if exact billing-grade counts are ever needed
+  const shouldFlush =
+    now - lastTelemetryFlushAt >= TELEMETRY_FLUSH_INTERVAL_MS ||
+    telemetryBufferedRequests >= TELEMETRY_FLUSH_MAX_REQUESTS ||
+    telemetryBuffer.size >= TELEMETRY_MAX_BUCKETS;
+
+  if (shouldFlush) {
+    const events = drainTelemetryBuffer(now);
+    ctx.waitUntil(sendTelemetryBatch(endpoint, secret, events));
+  }
 }
 
 export default {

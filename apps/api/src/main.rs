@@ -76,7 +76,10 @@ async fn main() {
         .with_oauth_config(OAuthConfig::from_env())
         .with_cf_kv(cf_kv.clone())
         .with_edge_internal_secret(edge_internal_secret)
-        .with_default_monthly_fargate_seconds_limit(default_monthly_limit);
+        .with_default_monthly_fargate_seconds_limit(default_monthly_limit)
+        .with_edge_telemetry_flush_interval(
+            shipyard_api::routes::telemetry::DEFAULT_TELEMETRY_FLUSH_INTERVAL,
+        );
 
     if let Ok(queue_url) = std::env::var("SQS_QUEUE_URL")
         && !queue_url.trim().is_empty()
@@ -227,6 +230,8 @@ async fn main() {
     });
 
     let shutdown_adapter = state.adapter.clone();
+    let shutdown_telemetry_buffer = state.edge_telemetry_buffer.clone();
+    let shutdown_store = state.store.clone();
     let app = create_app(state);
 
     let listener = TcpListener::bind("127.0.0.1:3000")
@@ -239,6 +244,26 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("Server failed");
+
+    if let Some(buffer) = shutdown_telemetry_buffer {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            buffer.flush(shutdown_store.as_ref()),
+        )
+        .await
+        {
+            Ok(Ok(count)) if count > 0 => {
+                println!("Graceful shutdown: flushed {count} buffered edge telemetry bucket(s)");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                eprintln!("Graceful shutdown telemetry flush error: {err}");
+            }
+            Err(_) => {
+                eprintln!("Graceful shutdown timed out waiting to flush edge telemetry");
+            }
+        }
+    }
 
     match tokio::time::timeout(
         Duration::from_secs(20),

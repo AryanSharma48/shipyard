@@ -26,7 +26,9 @@ use cloudflare::CloudflareKvClient;
 use github_app::GitHubAppClient;
 use queue::JobQueue;
 use routes::builds::LiveBuildLogCache;
+use routes::telemetry::EdgeTelemetryBuffer;
 use std::sync::Arc;
+use std::time::Duration;
 use store::ProjectStore;
 use tower_http::cors::CorsLayer;
 
@@ -49,6 +51,7 @@ pub struct AppState {
     pub cf_kv: Option<CloudflareKvClient>,
     pub edge_internal_secret: Option<String>,
     pub default_monthly_fargate_seconds_limit: Option<i64>,
+    pub edge_telemetry_buffer: Option<Arc<EdgeTelemetryBuffer>>,
 }
 
 impl AppState {
@@ -79,7 +82,17 @@ impl AppState {
             default_monthly_fargate_seconds_limit: Some(
                 models::DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT,
             ),
+            edge_telemetry_buffer: None,
         }
+    }
+
+    pub fn with_edge_telemetry_flush_interval(mut self, flush_interval: Duration) -> Self {
+        self.edge_telemetry_buffer = if flush_interval.is_zero() {
+            None
+        } else {
+            Some(Arc::new(EdgeTelemetryBuffer::new(flush_interval)))
+        };
+        self
     }
 
     pub fn with_edge_internal_secret(mut self, secret: Option<String>) -> Self {

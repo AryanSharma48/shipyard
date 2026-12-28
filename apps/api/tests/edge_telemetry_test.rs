@@ -710,3 +710,107 @@ async fn usage_and_admin_endpoints_aggregate_per_user_telemetry() {
     );
     assert!(bob_item.get("telemetry").is_none());
 }
+
+#[tokio::test]
+async fn edge_telemetry_buffer_merges_and_flushes_after_delay() {
+    let state = AppState::in_memory()
+        .with_edge_internal_secret(Some("edge-secret-123".to_string()))
+        .with_edge_telemetry_flush_interval(std::time::Duration::from_millis(80));
+
+    let project = make_project(
+        "buffered-app",
+        "https://github.com/alice/buffered-app",
+        101,
+        ProjectMode::Static,
+    );
+    let project = state.store.create_project(project).await.unwrap();
+    let store = state.store.clone();
+    let buffer = state.edge_telemetry_buffer.clone().unwrap();
+    let app = create_app(state);
+
+    let now = Utc::now().to_rfc3339();
+    for (reqs, hits, sum_ms, max_ms) in [(2, 1, 100, 60), (3, 1, 240, 120)] {
+        let payload = json!({
+            "events": [
+                {
+                    "project_id": project.id,
+                    "timestamp": now,
+                    "request_count": reqs,
+                    "cache_hit_count": hits,
+                    "status_2xx": reqs,
+                    "latency_sum_ms": sum_ms,
+                    "latency_max_ms": max_ms
+                }
+            ]
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/edge/telemetry")
+                    .header("content-type", "application/json")
+                    .header(INTERNAL_SECRET_HEADER, "edge-secret-123")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Nothing should have hit the store yet while the flush timer is pending.
+    let before = store
+        .list_edge_telemetry(project.id, Utc::now() - chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert!(before.is_empty());
+
+    // After the flush window elapses, both batches land as one merged hourly rollup.
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let after = store
+        .list_edge_telemetry(project.id, Utc::now() - chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].request_count, 5);
+    assert_eq!(after[0].cache_hit_count, 2);
+    assert_eq!(after[0].latency_sum_ms, 340);
+    assert_eq!(after[0].latency_max_ms, 120);
+
+    // Explicit shutdown flush persists immediately without waiting for the timer.
+    let payload3 = json!({
+        "events": [
+            {
+                "project_id": project.id,
+                "timestamp": now,
+                "request_count": 4,
+                "status_2xx": 4,
+                "latency_sum_ms": 80,
+                "latency_max_ms": 25
+            }
+        ]
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/internal/edge/telemetry")
+                .header("content-type", "application/json")
+                .header(INTERNAL_SECRET_HEADER, "edge-secret-123")
+                .body(Body::from(payload3.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let flushed = buffer.flush(store.as_ref()).await.unwrap();
+    assert_eq!(flushed, 1);
+
+    let final_rows = store
+        .list_edge_telemetry(project.id, Utc::now() - chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(final_rows[0].request_count, 9);
+}

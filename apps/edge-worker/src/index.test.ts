@@ -4,8 +4,10 @@ import worker, {
   type Env,
   computeCacheTtl,
   extractSubdomain,
+  flushEdgeTelemetry,
   isApiPath,
   isBotOrProbe,
+  resetTelemetryBuffer,
   rewriteApiPath,
   sanitizeStaticPath,
 } from './index';
@@ -58,6 +60,8 @@ function makeEnv(
 }
 
 afterEach(() => {
+  resetTelemetryBuffer();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -650,6 +654,7 @@ describe('multi-tenant Worker fetch handler', () => {
       expect(await r2.json()).toEqual({ hit: 1 });
       expect(upstreamHits).toBe(1);
       await Promise.all(pending.splice(0));
+      await flushEdgeTelemetry(env);
       expect(telemetryEvents[1].cache_hit_count).toBe(1);
 
       // 3. Authenticated request -> BYPASS
@@ -869,6 +874,7 @@ describe('multi-tenant Worker fetch handler', () => {
       expect(await r2.json()).toEqual({ hit: 1 });
       expect(upstreamHits).toBe(1);
       await Promise.all(pending.splice(0));
+      await flushEdgeTelemetry(env);
       expect(telemetryEvents[1].cache_hit_count).toBe(1);
 
       // 3. Authenticated request -> BYPASS
@@ -988,5 +994,70 @@ describe('multi-tenant Worker fetch handler', () => {
     await Promise.all(pending.splice(0));
     const backendCall = calls.find((c) => c.url.includes('control.shipyard.dev'));
     expect(backendCall?.headers.get('x-shipyard-no-wake')).toBe('1');
+  });
+
+  it('batches repeated requests within 30s into a single telemetry POST', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-28T12:00:00.000Z'));
+
+    const sentBatches: Array<Array<{ project_id: string; request_count: number; status_2xx: number }>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body));
+      sentBatches.push(parsed.events);
+      return new Response(JSON.stringify({ accepted: parsed.events.length }), { status: 200 });
+    });
+
+    const env: Env = {
+      ...makeEnv(
+        {
+          'route:docs': {
+            project_id: '11111111-1111-1111-1111-111111111111',
+            mode: 'static',
+            active_deploy: 'p1/b1/',
+            backend_url: null,
+            strip_api_prefix: false,
+            cache_enabled: true,
+          },
+        },
+        {
+          'p1/b1/index.html': {
+            body: '<html>ok</html>',
+            contentType: 'text/html; charset=utf-8',
+          },
+        },
+      ),
+      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
+      EDGE_INTERNAL_SECRET: 'shared-secret',
+    };
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(promise: Promise<unknown>) {
+        pending.push(promise);
+      },
+    };
+
+    // 1. First request after idle flushes immediately.
+    await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
+    await Promise.all(pending.splice(0));
+    expect(sentBatches).toHaveLength(1);
+    expect(sentBatches[0][0].request_count).toBe(1);
+
+    // 2. Burst of 3 requests within 30s stays buffered in memory (no extra POSTs).
+    vi.advanceTimersByTime(5_000);
+    await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
+    await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
+    await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
+    await Promise.all(pending.splice(0));
+    expect(sentBatches).toHaveLength(1);
+
+    // 3. After 30s elapse, the next request flushes all 4 accumulated requests in one POST.
+    vi.advanceTimersByTime(25_000);
+    await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
+    await Promise.all(pending.splice(0));
+    expect(sentBatches).toHaveLength(2);
+    expect(sentBatches[1]).toHaveLength(1);
+    expect(sentBatches[1][0].request_count).toBe(4);
+    expect(sentBatches[1][0].status_2xx).toBe(4);
   });
 });

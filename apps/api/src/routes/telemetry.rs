@@ -2,10 +2,11 @@ use crate::AppState;
 use crate::auth::{AuthUser, constant_time_eq, is_admin_username};
 use crate::error::ApiError;
 use crate::models::{
-    EdgeTelemetryBatchRequest, Project, ProjectMode, ProjectTelemetryResponse,
+    EdgeTelemetryBatchRequest, EdgeTelemetryRollup, Project, ProjectMode, ProjectTelemetryResponse,
     ProjectTelemetrySummary, UsageResponse, summarize_rollups, truncate_to_hour,
 };
 use crate::routes::projects::get_owned_project;
+use crate::store::ProjectStore;
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -16,12 +17,150 @@ use axum::{
 use chrono::{DateTime, Datelike, TimeDelta, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const INTERNAL_SECRET_HEADER: &str = "x-shipyard-internal-secret";
+pub const DEFAULT_TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_TELEMETRY_BATCH_SIZE: usize = 500;
+const MAX_BUFFERED_TELEMETRY_BUCKETS: usize = 500;
 const DEFAULT_WINDOW_HOURS: i64 = 24;
 const MAX_WINDOW_HOURS: i64 = 168;
+
+struct TelemetryBufferInner {
+    buckets: HashMap<(Uuid, DateTime<Utc>), EdgeTelemetryRollup>,
+    flush_scheduled: bool,
+}
+
+pub struct EdgeTelemetryBuffer {
+    flush_interval: Duration,
+    inner: Mutex<TelemetryBufferInner>,
+}
+
+fn merge_rollup(
+    buckets: &mut HashMap<(Uuid, DateTime<Utc>), EdgeTelemetryRollup>,
+    item: EdgeTelemetryRollup,
+) {
+    let key = (item.project_id, item.bucket_hour);
+    if let Some(existing) = buckets.get_mut(&key) {
+        existing.request_count = existing.request_count.saturating_add(item.request_count);
+        existing.cache_hit_count = existing
+            .cache_hit_count
+            .saturating_add(item.cache_hit_count);
+        existing.status_2xx = existing.status_2xx.saturating_add(item.status_2xx);
+        existing.status_4xx = existing.status_4xx.saturating_add(item.status_4xx);
+        existing.status_5xx = existing.status_5xx.saturating_add(item.status_5xx);
+        existing.latency_sum_ms = existing.latency_sum_ms.saturating_add(item.latency_sum_ms);
+        existing.latency_max_ms = existing.latency_max_ms.max(item.latency_max_ms);
+    } else if buckets.len() < MAX_BUFFERED_TELEMETRY_BUCKETS {
+        buckets.insert(key, item);
+    }
+}
+
+impl EdgeTelemetryBuffer {
+    pub fn new(flush_interval: Duration) -> Self {
+        Self {
+            flush_interval,
+            inner: Mutex::new(TelemetryBufferInner {
+                buckets: HashMap::new(),
+                flush_scheduled: false,
+            }),
+        }
+    }
+
+    pub async fn enqueue(
+        self: &Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        rollups: Vec<EdgeTelemetryRollup>,
+    ) {
+        let mut flush_now = None;
+        let mut schedule_timer = false;
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for item in rollups {
+                merge_rollup(&mut guard.buckets, item);
+            }
+            if guard.buckets.len() >= MAX_BUFFERED_TELEMETRY_BUCKETS {
+                flush_now = Some(guard.buckets.drain().map(|(_, v)| v).collect::<Vec<_>>());
+            } else if !guard.buckets.is_empty() && !guard.flush_scheduled {
+                guard.flush_scheduled = true;
+                schedule_timer = true;
+            }
+        }
+
+        if let Some(batch) = flush_now {
+            self.write_or_requeue(store, batch).await;
+            return;
+        }
+
+        if schedule_timer {
+            self.spawn_flush_timer(store);
+        }
+    }
+
+    pub async fn flush(&self, store: &dyn ProjectStore) -> Result<u64, ApiError> {
+        let batch: Vec<EdgeTelemetryRollup> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.buckets.drain().map(|(_, v)| v).collect()
+        };
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        match store.upsert_edge_telemetry(&batch).await {
+            Ok(accepted) => Ok(accepted),
+            Err(err) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for item in batch {
+                    merge_rollup(&mut guard.buckets, item);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn spawn_flush_timer(self: &Arc<Self>, store: Arc<dyn ProjectStore>) {
+        let buffer = Arc::clone(self);
+        let delay = self.flush_interval;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let batch: Vec<EdgeTelemetryRollup> = {
+                let mut guard = buffer.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.flush_scheduled = false;
+                guard.buckets.drain().map(|(_, v)| v).collect()
+            };
+            if !batch.is_empty() {
+                buffer.write_or_requeue(store, batch).await;
+            }
+        });
+    }
+
+    async fn write_or_requeue(
+        self: &Arc<Self>,
+        store: Arc<dyn ProjectStore>,
+        batch: Vec<EdgeTelemetryRollup>,
+    ) {
+        if let Err(err) = store.upsert_edge_telemetry(&batch).await {
+            eprintln!("Warning: failed to flush buffered edge telemetry: {err}");
+            let mut schedule_retry = false;
+            {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for item in batch {
+                    merge_rollup(&mut guard.buckets, item);
+                }
+                if !guard.buckets.is_empty() && !guard.flush_scheduled {
+                    guard.flush_scheduled = true;
+                    schedule_retry = true;
+                }
+            }
+            if schedule_retry {
+                self.spawn_flush_timer(store);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputeCapExceeded {
@@ -188,7 +327,13 @@ pub async fn ingest_edge_telemetry(
         .map(|ev| ev.into_rollup(now))
         .collect();
 
-    let accepted = state.store.upsert_edge_telemetry(&rollups).await?;
+    let accepted = if let Some(buffer) = &state.edge_telemetry_buffer {
+        let count = rollups.len() as u64;
+        buffer.enqueue(state.store.clone(), rollups).await;
+        count
+    } else {
+        state.store.upsert_edge_telemetry(&rollups).await?
+    };
     Ok(Json(IngestTelemetryResponse { accepted }))
 }
 
