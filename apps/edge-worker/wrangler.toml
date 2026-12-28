@@ -5,8 +5,8 @@ routes = [{ pattern = "*.shipyardcloud.site/*", zone_name = "shipyardcloud.site"
 
 [vars]
 APP_DOMAIN = "shipyardcloud.site"
-# Set TELEMETRY_ENDPOINT and run `wrangler secret put EDGE_INTERNAL_SECRET` to enable edge metrics & predictive pre-warming:
-# TELEMETRY_ENDPOINT = "https://api.shipyardcloud.site/internal/edge/telemetry"
+# Run `wrangler secret put EDGE_INTERNAL_SECRET` to enable edge metrics & predictive pre-warming:
+TELEMETRY_ENDPOINT = "https://api.shipyardcloud.site/internal/edge/telemetry"
 
 [[r2_buckets]]
 binding = "STATIC_BUCKET"
