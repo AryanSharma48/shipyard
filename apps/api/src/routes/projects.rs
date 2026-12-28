@@ -7,8 +7,8 @@ use crate::error::ApiError;
 use crate::github_app::GitHubInstallationRepo;
 use crate::models::{
     CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, ProjectMode,
-    ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, normalize_root_dir,
-    normalize_subdomain,
+    ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, default_eval_gate_enabled,
+    normalize_root_dir, normalize_subdomain,
 };
 use crate::orchestrator::resolve_edge_backend_url;
 use axum::{
@@ -245,6 +245,9 @@ pub async fn create_project(
         edge_cache_enabled: payload
             .edge_cache_enabled
             .unwrap_or_else(default_edge_cache_enabled),
+        eval_gate_enabled: payload
+            .eval_gate_enabled
+            .unwrap_or_else(default_eval_gate_enabled),
         subdomain,
         owner_github_id: auth_user.as_ref().map(|Extension(u)| u.github_id),
         owner_username: auth_user.map(|Extension(u)| u.username),
@@ -385,6 +388,7 @@ pub async fn update_project(
         backend_root_dir,
         strip_api_prefix: payload.strip_api_prefix,
         edge_cache_enabled: payload.edge_cache_enabled,
+        eval_gate_enabled: payload.eval_gate_enabled,
         subdomain,
     };
 
@@ -516,19 +520,14 @@ pub async fn inspect_project_repo(
     let access_token = if let Some(app) = &state.github_app
         && let Ok((owner, repo)) = parse_github_owner_repo(repo_url)
     {
-        match app
-            .token_for_repo(&owner, &repo, cached_id, caller_github_id)
+        app.token_for_repo(&owner, &repo, cached_id, caller_github_id)
             .await
-        {
-            Ok(Some((_, token))) => Some(token),
-            Ok(None) => None,
-            Err(err) => {
-                eprintln!(
-                    "Warning: GitHub App token mint failed during inspect for {owner}/{repo}: {err}"
-                );
-                None
-            }
-        }
+            .map(|resolved| resolved.map(|(_, token)| token))
+            .map_err(|err| {
+                ApiError::Internal(format!(
+                    "GitHub App token mint failed during inspect for {owner}/{repo}: {err}"
+                ))
+            })?
     } else {
         None
     };

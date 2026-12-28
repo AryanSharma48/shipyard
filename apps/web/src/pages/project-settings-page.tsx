@@ -51,6 +51,7 @@ export function ProjectSettingsPage() {
   const [backendRootDir, setBackendRootDir] = useState('');
   const [stripApiPrefix, setStripApiPrefix] = useState(false);
   const [edgeCacheEnabled, setEdgeCacheEnabled] = useState(true);
+  const [evalGateEnabled, setEvalGateEnabled] = useState(true);
   const [subdomain, setSubdomain] = useState('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -66,6 +67,7 @@ export function ProjectSettingsPage() {
   const projectBackendRootVal = project?.backend_root_dir ?? '';
   const projectStripPrefixVal = project?.strip_api_prefix ?? false;
   const projectEdgeCacheVal = project?.edge_cache_enabled ?? true;
+  const projectEvalGateVal = project?.eval_gate_enabled ?? true;
   const projectSubdomainVal = project?.subdomain ?? '';
 
   useEffect(() => {
@@ -81,6 +83,7 @@ export function ProjectSettingsPage() {
       setBackendRootDir(projectBackendRootVal);
       setStripApiPrefix(projectStripPrefixVal);
       setEdgeCacheEnabled(projectEdgeCacheVal);
+      setEvalGateEnabled(projectEvalGateVal);
       setSubdomain(projectSubdomainVal);
     }
   }, [
@@ -95,6 +98,7 @@ export function ProjectSettingsPage() {
     projectBackendRootVal,
     projectStripPrefixVal,
     projectEdgeCacheVal,
+    projectEvalGateVal,
     projectSubdomainVal,
   ]);
 
@@ -200,6 +204,9 @@ export function ProjectSettingsPage() {
     }
     if (edgeCacheEnabled !== (project.edge_cache_enabled ?? true)) {
       payload.edge_cache_enabled = edgeCacheEnabled;
+    }
+    if (evalGateEnabled !== (project.eval_gate_enabled ?? true)) {
+      payload.eval_gate_enabled = evalGateEnabled;
     }
     const nextSub = subdomain.trim().toLowerCase() || null;
     if (nextSub !== (project.subdomain ?? null)) {
@@ -541,6 +548,24 @@ export function ProjectSettingsPage() {
                   </span>
                 </label>
               )}
+
+              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={evalGateEnabled}
+                  onChange={(e) => setEvalGateEnabled(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+                />
+                <span>
+                  <span className="block font-medium text-foreground">
+                    Gate deployments with shipyard.eval.json
+                  </span>
+                  <span className="block text-muted">
+                    Run your eval suite after /health passes and block the traffic flip when cases
+                    fail. Turn off to deploy without evals.
+                  </span>
+                </span>
+              </label>
             </div>
           )}
 

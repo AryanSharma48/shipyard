@@ -128,6 +128,7 @@ fn make_project(mode: ProjectMode, subdomain: &str, frontend_repo_url: Option<&s
         backend_root_dir: None,
         strip_api_prefix: false,
         edge_cache_enabled: true,
+        eval_gate_enabled: true,
         subdomain: Some(subdomain.to_string()),
         owner_github_id: None,
         owner_username: None,

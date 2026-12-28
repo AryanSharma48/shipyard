@@ -22,8 +22,8 @@ pub use env_var::{
 pub use environment::Environment;
 pub use project::{
     CreateProjectRequest, InspectRepoRequest, MAX_PROJECT_NAME_LEN, Project, ProjectMode,
-    ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, normalize_root_dir,
-    normalize_subdomain,
+    ProjectUpdate, UpdateProjectRequest, default_edge_cache_enabled, default_eval_gate_enabled,
+    normalize_root_dir, normalize_subdomain,
 };
 pub use telemetry::{
     ComputeUsageEvent, DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT, EdgeTelemetryBatchRequest,

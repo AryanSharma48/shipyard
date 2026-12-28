@@ -36,6 +36,7 @@ struct ProjectRow {
     backend_root_dir: Option<String>,
     strip_api_prefix: bool,
     edge_cache_enabled: bool,
+    eval_gate_enabled: bool,
     subdomain: Option<String>,
     owner_github_id: Option<i64>,
     owner_username: Option<String>,
@@ -59,6 +60,7 @@ impl ProjectRow {
             backend_root_dir: self.backend_root_dir,
             strip_api_prefix: self.strip_api_prefix,
             edge_cache_enabled: self.edge_cache_enabled,
+            eval_gate_enabled: self.eval_gate_enabled,
             subdomain: self.subdomain,
             owner_github_id: self.owner_github_id,
             owner_username: self.owner_username,
@@ -362,15 +364,15 @@ impl ProjectStore for PgProjectStore {
                     id, name, slug, repo_url, default_branch, root_dir,
                     project_mode, frontend_repo_url, frontend_repo_full_name,
                     frontend_root_dir, frontend_build_output, backend_root_dir,
-                    strip_api_prefix, edge_cache_enabled, subdomain,
+                    strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                     owner_github_id, owner_username, github_installation_id,
                     created_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
                 RETURNING id, name, repo_url, default_branch, root_dir,
                           project_mode, frontend_repo_url, frontend_root_dir,
                           frontend_build_output, backend_root_dir,
-                          strip_api_prefix, edge_cache_enabled, subdomain,
+                          strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                           owner_github_id, owner_username, github_installation_id,
                           created_at, updated_at
                 "#,
@@ -389,6 +391,7 @@ impl ProjectStore for PgProjectStore {
             .bind(&project.backend_root_dir)
             .bind(project.strip_api_prefix)
             .bind(project.edge_cache_enabled)
+            .bind(project.eval_gate_enabled)
             .bind(&project.subdomain)
             .bind(project.owner_github_id)
             .bind(&project.owner_username)
@@ -411,7 +414,7 @@ impl ProjectStore for PgProjectStore {
                 SELECT id, name, repo_url, default_branch, root_dir,
                        project_mode, frontend_repo_url, frontend_root_dir,
                        frontend_build_output, backend_root_dir,
-                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                        owner_github_id, owner_username, github_installation_id,
                        created_at, updated_at
                 FROM projects
@@ -435,7 +438,7 @@ impl ProjectStore for PgProjectStore {
                 SELECT id, name, repo_url, default_branch, root_dir,
                        project_mode, frontend_repo_url, frontend_root_dir,
                        frontend_build_output, backend_root_dir,
-                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                        owner_github_id, owner_username, github_installation_id,
                        created_at, updated_at
                 FROM projects
@@ -460,7 +463,7 @@ impl ProjectStore for PgProjectStore {
                 SELECT id, name, repo_url, default_branch, root_dir,
                        project_mode, frontend_repo_url, frontend_root_dir,
                        frontend_build_output, backend_root_dir,
-                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                        owner_github_id, owner_username, github_installation_id,
                        created_at, updated_at
                 FROM projects
@@ -485,7 +488,7 @@ impl ProjectStore for PgProjectStore {
                 SELECT id, name, repo_url, default_branch, root_dir,
                        project_mode, frontend_repo_url, frontend_root_dir,
                        frontend_build_output, backend_root_dir,
-                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                        owner_github_id, owner_username, github_installation_id,
                        created_at, updated_at
                 FROM projects
@@ -592,7 +595,7 @@ impl ProjectStore for PgProjectStore {
                 SELECT id, name, repo_url, default_branch, root_dir,
                        project_mode, frontend_repo_url, frontend_root_dir,
                        frontend_build_output, backend_root_dir,
-                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                        owner_github_id, owner_username, github_installation_id,
                        created_at, updated_at
                 FROM projects
@@ -624,7 +627,7 @@ impl ProjectStore for PgProjectStore {
                 SELECT id, name, repo_url, default_branch, root_dir,
                        project_mode, frontend_repo_url, frontend_root_dir,
                        frontend_build_output, backend_root_dir,
-                       strip_api_prefix, edge_cache_enabled, subdomain,
+                       strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                        owner_github_id, owner_username, github_installation_id,
                        created_at, updated_at
                 FROM projects
@@ -663,6 +666,9 @@ impl ProjectStore for PgProjectStore {
             let next_edge_cache_enabled = patch
                 .edge_cache_enabled
                 .unwrap_or(existing.edge_cache_enabled);
+            let next_eval_gate_enabled = patch
+                .eval_gate_enabled
+                .unwrap_or(existing.eval_gate_enabled);
             let next_subdomain = patch.subdomain.unwrap_or(existing.subdomain);
             let now = Utc::now();
             let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
@@ -717,13 +723,14 @@ impl ProjectStore for PgProjectStore {
                     backend_root_dir = $11,
                     strip_api_prefix = $12,
                     edge_cache_enabled = $13,
-                    subdomain = $14,
-                    updated_at = $15
+                    eval_gate_enabled = $14,
+                    subdomain = $15,
+                    updated_at = $16
                 WHERE id = $1
                 RETURNING id, name, repo_url, default_branch, root_dir,
                           project_mode, frontend_repo_url, frontend_root_dir,
                           frontend_build_output, backend_root_dir,
-                          strip_api_prefix, edge_cache_enabled, subdomain,
+                          strip_api_prefix, edge_cache_enabled, eval_gate_enabled, subdomain,
                           owner_github_id, owner_username, github_installation_id,
                           created_at, updated_at
                 "#,
@@ -741,6 +748,7 @@ impl ProjectStore for PgProjectStore {
             .bind(&next_backend_root_dir)
             .bind(next_strip_api_prefix)
             .bind(next_edge_cache_enabled)
+            .bind(next_eval_gate_enabled)
             .bind(&next_subdomain)
             .bind(now)
             .fetch_one(&mut *tx)

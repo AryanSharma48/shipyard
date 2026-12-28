@@ -34,6 +34,7 @@ fn make_project(name: &str, repo_url: &str, owner_github_id: i64, mode: ProjectM
         backend_root_dir: None,
         strip_api_prefix: false,
         edge_cache_enabled: true,
+        eval_gate_enabled: true,
         subdomain: None,
         owner_github_id: Some(owner_github_id),
         owner_username: None,

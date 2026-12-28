@@ -349,4 +349,48 @@ describe('NewProjectPage onboarding flow', () => {
     await user.type(rootDirInput, 'docs');
     expect(submitButton).toBeDisabled();
   });
+
+  it('sends the eval gate checkbox state when creating a project', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, '', '/projects/new?evals=1');
+
+    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
+      configured: true,
+      installed: true,
+      installation_id: 99,
+      repositories: [
+        {
+          full_name: 'acme/monorepo',
+          html_url: 'https://github.com/acme/monorepo',
+          default_branch: 'main',
+          private: false,
+        },
+      ],
+    });
+    vi.spyOn(api, 'inspectRepo').mockResolvedValue(MOCK_INSPECTION);
+    const createSpy = vi.spyOn(api, 'createProject').mockResolvedValue(MOCK_PROJECT);
+    vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue(MOCK_BUILD_BUILDING);
+    vi.spyOn(api, 'getBuild').mockResolvedValue(MOCK_BUILD_BUILDING);
+    vi.spyOn(api, 'listProjectDeployments').mockResolvedValue([MOCK_DEPLOY_HEALTHY]);
+
+    renderNewProjectPage();
+
+    await user.click(await screen.findByRole('button', { name: /acme\/monorepo/i }));
+    await screen.findByText('/apps/api');
+
+    const checkbox = screen.getByRole('checkbox', {
+      name: /Verify releases with shipyard\.eval\.json before flipping traffic/i,
+    });
+    expect(checkbox).toBeChecked();
+    await user.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: /start deployment/i }));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ eval_gate_enabled: false }),
+      );
+    });
+  });
 });

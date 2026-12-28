@@ -491,6 +491,9 @@ impl ProjectStore for MemoryProjectStore {
                 if let Some(edge_cache_enabled) = patch.edge_cache_enabled {
                     project.edge_cache_enabled = edge_cache_enabled;
                 }
+                if let Some(eval_gate_enabled) = patch.eval_gate_enabled {
+                    project.eval_gate_enabled = eval_gate_enabled;
+                }
                 if let Some(subdomain) = patch.subdomain {
                     project.subdomain = subdomain;
                 }

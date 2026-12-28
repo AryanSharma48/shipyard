@@ -640,6 +640,7 @@ async fn admin_access_requests_includes_approved_user_projects_and_status() {
             backend_root_dir: None,
             strip_api_prefix: false,
             edge_cache_enabled: true,
+            eval_gate_enabled: true,
             subdomain: None,
             owner_github_id: Some(202),
             owner_username: Some("accepted-dev".to_string()),

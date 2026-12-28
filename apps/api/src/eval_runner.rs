@@ -19,6 +19,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_EVAL_CONFIG_BYTES: usize = 512 * 1024;
 const MAX_JUDGE_TEXT_CHARS: usize = 16_000;
 const PASS_RATE_EPSILON: f64 = 1e-9;
+const EVAL_CASE_CONCURRENCY: usize = 8;
 
 fn default_min_pass_rate() -> f64 {
     DEFAULT_MIN_PASS_RATE
@@ -131,6 +132,10 @@ fn is_valid_env_var_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
 fn validate_judge_base_url(raw: &str) -> Result<(), ApiError> {
     let parsed = reqwest::Url::parse(raw).map_err(|_| {
         ApiError::BadRequest(format!(
@@ -143,7 +148,7 @@ fn validate_judge_base_url(raw: &str) -> Result<(), ApiError> {
         ))
     })?;
 
-    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    let is_loopback = is_loopback_host(host);
     match parsed.scheme() {
         "https" => {}
         "http" if is_loopback => {}
@@ -163,14 +168,11 @@ fn validate_judge_base_url(raw: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn is_private_or_metadata_host(host: &str) -> bool {
-    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
-    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
-        return false;
-    };
+fn is_private_or_metadata_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            v4.is_private()
+            v4.is_loopback()
+                || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
@@ -178,12 +180,77 @@ fn is_private_or_metadata_host(host: &str) -> bool {
         }
         std::net::IpAddr::V6(v6) => {
             let seg0 = v6.segments()[0];
-            v6.is_unspecified()
+            v6.is_loopback()
+                || v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg0 & 0xfe00) == 0xfc00
                 || (seg0 & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_private_or_metadata_ip(std::net::IpAddr::V4(v4)))
         }
     }
+}
+
+fn is_private_or_metadata_host(host: &str) -> bool {
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    is_private_or_metadata_ip(ip)
+}
+
+fn judge_http_client() -> Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
+        .clone()
+}
+
+/// Resolves the judge host and rejects private/loopback/link-local targets so DNS names
+/// cannot bypass the literal-IP validation done when parsing the config.
+async fn validate_judge_endpoint(base_url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(base_url)
+        .map_err(|err| format!("invalid judge base_url '{base_url}': {err}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "judge base_url is missing a host".to_string())?;
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        if !is_loopback_host(host) && is_private_or_metadata_ip(ip) {
+            return Err(
+                "judge base_url cannot target private or link-local IP addresses".to_string(),
+            );
+        }
+        return Ok(());
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let resolved: Vec<std::net::IpAddr> = tokio::net::lookup_host((trimmed, port))
+        .await
+        .map_err(|err| format!("could not resolve judge host '{trimmed}': {err}"))?
+        .map(|addr| addr.ip())
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!(
+            "judge host '{trimmed}' did not resolve to any address"
+        ));
+    }
+    if resolved.iter().copied().any(is_private_or_metadata_ip) {
+        return Err(format!(
+            "judge host '{trimmed}' resolves to a private or link-local address"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -493,9 +560,53 @@ pub async fn fetch_repo_eval_config(
     Ok(None)
 }
 
-struct ResolvedJudge<'a> {
+/// Confirms the repository is readable without an installation token (e.g. public repo),
+/// so a 404 on the eval config is not silently misread as "no eval config" for private repos.
+pub async fn github_repo_readable(
+    http: &Client,
+    github_api_base: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<bool, ApiError> {
+    let base = github_api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(ApiError::Internal(
+            "GitHub API base URL is not configured".to_string(),
+        ));
+    }
+    let url = format!("{base}/repos/{owner}/{repo}");
+    let response = http
+        .get(&url)
+        .header(USER_AGENT, "shipyard-cloud")
+        .header(ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|err| {
+            ApiError::Internal(format!(
+                "GitHub API repository access check for {owner}/{repo} failed: {err}"
+            ))
+        })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+    ) {
+        return Ok(false);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let snippet: String = body.chars().take(300).collect();
+    Err(ApiError::Internal(format!(
+        "GitHub API returned HTTP {status} while checking access to {owner}/{repo}: {snippet}"
+    )))
+}
+
+#[derive(Clone)]
+struct ResolvedJudge {
     config: JudgeConfig,
-    api_key: &'a str,
+    api_key: String,
 }
 
 pub async fn run_evals(config: &EvalConfig, base_url: &str, http: &Client) -> EvalOutcome {
@@ -523,7 +634,8 @@ pub async fn run_evals_with_env(
                     "Missing project environment variable '{}' required for LLM judge in {EVAL_CONFIG_FILENAME}",
                     judge.api_key_env
                 ))
-            })?;
+            })?
+            .to_string();
         Some(ResolvedJudge {
             config: judge,
             api_key,
@@ -532,11 +644,49 @@ pub async fn run_evals_with_env(
         None
     };
 
-    let base = base_url.trim().trim_end_matches('/');
-    let mut results = Vec::with_capacity(config.cases.len());
-    for case in &config.cases {
-        results.push(run_case(case, base, config.timeout_ms, http, resolved_judge.as_ref()).await);
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    let mut results: Vec<Option<EvalCaseResult>> = vec![None; config.cases.len()];
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(EVAL_CASE_CONCURRENCY));
+    let mut tasks: tokio::task::JoinSet<(usize, EvalCaseResult)> = tokio::task::JoinSet::new();
+    for (index, case) in config.cases.iter().enumerate() {
+        let case = case.clone();
+        let base = base.clone();
+        let timeout_ms = config.timeout_ms;
+        let http = http.clone();
+        let judge = resolved_judge.clone();
+        let semaphore = semaphore.clone();
+        tasks.spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            let result = run_case(&case, &base, timeout_ms, &http, judge.as_ref()).await;
+            (index, result)
+        });
     }
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((index, result)) = joined
+            && let Some(slot) = results.get_mut(index)
+        {
+            *slot = Some(result);
+        }
+    }
+    let results: Vec<EvalCaseResult> = results
+        .into_iter()
+        .enumerate()
+        .map(|(index, result)| {
+            result.unwrap_or_else(|| EvalCaseResult {
+                name: config
+                    .cases
+                    .get(index)
+                    .map(|case| case.name.clone())
+                    .unwrap_or_else(|| format!("case #{}", index + 1)),
+                passed: false,
+                status_code: None,
+                latency_ms: 0,
+                reasons: vec!["eval case task failed".to_string()],
+                score: None,
+                judge_reason: None,
+            })
+        })
+        .collect();
 
     let total = results.len();
     let passed = results.iter().filter(|result| result.passed).count();
@@ -576,7 +726,7 @@ async fn run_case(
     base_url: &str,
     timeout_ms: u64,
     http: &Client,
-    judge: Option<&ResolvedJudge<'_>>,
+    judge: Option<&ResolvedJudge>,
 ) -> EvalCaseResult {
     let mut reasons: Vec<String> = Vec::new();
     let url = format!("{base_url}{}", case.path.trim());
@@ -698,8 +848,7 @@ async fn run_case(
         ) {
             Ok(candidate_text) => {
                 let min_score = case.min_score.unwrap_or(resolved_judge.config.min_score);
-                match call_llm_judge(http, resolved_judge, case, &candidate_text, timeout_ms).await
-                {
+                match call_llm_judge(resolved_judge, case, &candidate_text, timeout_ms).await {
                     Ok(verdict) => {
                         score = Some(verdict.score);
                         judge_reason = Some(verdict.reason.clone());
@@ -762,14 +911,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Debug)]
 struct JudgeVerdict {
     score: f64,
     reason: String,
 }
 
 async fn call_llm_judge(
-    http: &Client,
-    judge: &ResolvedJudge<'_>,
+    judge: &ResolvedJudge,
     case: &EvalCase,
     candidate_output: &str,
     timeout_ms: u64,
@@ -816,6 +965,10 @@ async fn call_llm_judge(
         user_payload.insert("rag_context".to_string(), serde_json::json!(contexts));
     }
 
+    validate_judge_endpoint(&judge.config.base_url)
+        .await
+        .map_err(|err| format!("judge endpoint rejected: {err}"))?;
+
     let url = format!("{}/chat/completions", judge.config.base_url);
     let payload = serde_json::json!({
         "model": judge.config.model,
@@ -827,9 +980,9 @@ async fn call_llm_judge(
         ]
     });
 
-    let resp = http
+    let resp = judge_http_client()
         .post(&url)
-        .bearer_auth(judge.api_key)
+        .bearer_auth(judge.api_key.as_str())
         .timeout(Duration::from_millis(timeout_ms.max(DEFAULT_TIMEOUT_MS)))
         .json(&payload)
         .send()
@@ -1353,6 +1506,15 @@ mod tests {
         assert!(
             EvalConfig::parse(
                 r#"{
+                    "judge": {"base_url": "https://127.0.0.2/v1"},
+                    "cases": [{"name": "a", "path": "/chat", "expect_criteria": "be helpful"}]
+                }"#
+            )
+            .is_err()
+        );
+        assert!(
+            EvalConfig::parse(
+                r#"{
                     "cases": [{"name": "a", "path": "/chat", "min_score": 1.5, "expect_criteria": "ok"}]
                 }"#
             )
@@ -1527,5 +1689,104 @@ mod tests {
         assert!(!outcome.summary.cases[1].passed);
         assert_eq!(outcome.summary.cases[1].score, Some(0.25));
         assert!(outcome.summary.cases[2].score.is_none());
+    }
+
+    #[tokio::test]
+    async fn github_repo_readable_detects_access() {
+        let http = crate::aws::default_http_client();
+
+        let ok_app = Router::new().route(
+            "/repos/acme/public",
+            get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
+        );
+        let ok_base = spawn_server(ok_app).await;
+        assert!(
+            github_repo_readable(&http, &ok_base, "acme", "public")
+                .await
+                .unwrap()
+        );
+
+        let denied_app = Router::new().route(
+            "/repos/acme/private",
+            get(|| async { AxumStatusCode::NOT_FOUND }),
+        );
+        let denied_base = spawn_server(denied_app).await;
+        assert!(
+            !github_repo_readable(&http, &denied_base, "acme", "private")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn judge_rejects_loopback_alias_and_does_not_follow_redirects() {
+        assert!(
+            validate_judge_endpoint("https://127.0.0.2/v1")
+                .await
+                .is_err()
+        );
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let target_app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": { "content": r#"{"score": 1.0, "reason": "ok"}"# }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let target_base = spawn_server(target_app).await;
+        let target_url = format!("{target_base}/chat/completions");
+
+        let redirect_app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let location = target_url.clone();
+                async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::LOCATION,
+                        axum::http::HeaderValue::from_str(&location).unwrap(),
+                    );
+                    (AxumStatusCode::FOUND, headers).into_response()
+                }
+            }),
+        );
+        let redirect_base = spawn_server(redirect_app).await;
+
+        let config = EvalConfig::parse(
+            &serde_json::json!({
+                "judge": {
+                    "base_url": redirect_base,
+                    "api_key_env": "JUDGE_KEY",
+                    "model": "gpt-4o-mini"
+                },
+                "cases": [{
+                    "name": "Redirected",
+                    "path": "/",
+                    "expect_criteria": "be helpful"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let case = config.cases[0].clone();
+        let judge = ResolvedJudge {
+            config: config.effective_judge(),
+            api_key: "sk-test".to_string(),
+        };
+
+        let err = call_llm_judge(&judge, &case, "answer", 5000)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 302"), "unexpected judge error: {err}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -8,7 +8,7 @@ use shipyard_api::adapter::RuntimeAdapter;
 use shipyard_api::cloudflare::{CloudflareKvClient, CloudflareKvConfig, EdgeRouteRecord};
 use shipyard_api::error::ApiError;
 use shipyard_api::models::{
-    Deployment, DeploymentStatus, EvalStatus, Project, ProjectMode, TargetType,
+    Deployment, DeploymentStatus, EvalStatus, Project, ProjectMode, ProjectUpdate, TargetType,
 };
 use shipyard_api::orchestrator::{DeployOptions, execute_deployment_with_options};
 use shipyard_api::store::{BoxFuture, MemoryProjectStore, ProjectStore};
@@ -64,6 +64,29 @@ impl RuntimeAdapter for EvalTestAdapter {
     ) -> BoxFuture<'_, Result<(), ApiError>> {
         self.rollback_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
+    }
+}
+
+struct NoUpstreamEvalAdapter {
+    target_url: String,
+}
+
+impl RuntimeAdapter for NoUpstreamEvalAdapter {
+    fn deploy(&self, _deployment: &Deployment) -> BoxFuture<'_, Result<Option<String>, ApiError>> {
+        let url = self.target_url.clone();
+        Box::pin(async move { Ok(Some(url)) })
+    }
+
+    fn check_health(&self, _deployment: &Deployment) -> BoxFuture<'_, Result<bool, ApiError>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn resolve_upstream(
+        &self,
+        _project_id: Uuid,
+        _environment: &str,
+    ) -> BoxFuture<'_, Result<Option<String>, ApiError>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -199,6 +222,7 @@ fn make_project(subdomain: &str) -> Project {
         backend_root_dir: None,
         strip_api_prefix: false,
         edge_cache_enabled: true,
+        eval_gate_enabled: true,
         subdomain: Some(subdomain.to_string()),
         owner_github_id: None,
         owner_username: None,
@@ -313,6 +337,103 @@ async fn repo_without_eval_config_flips_kv_and_marks_healthy() {
 
     let route = kv.get_route("eval-none").await.unwrap().unwrap();
     assert_eq!(route.backend_url.as_deref(), Some(candidate_url.as_str()));
+
+    candidate_server.abort();
+    github_server.abort();
+    kv_server.abort();
+}
+
+#[tokio::test]
+async fn project_with_eval_gate_disabled_skips_evals_and_promotes() {
+    let (candidate_url, candidate_server) = spawn_candidate().await;
+    let mut files = HashMap::new();
+    files.insert("shipyard.eval.json".to_string(), failing_config());
+    let (github_url, seen, github_server) = spawn_mock_github(files).await;
+    let (kv, _kv_map, kv_server) = spawn_mock_kv().await;
+
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter: Arc<dyn RuntimeAdapter> = Arc::new(EvalTestAdapter::new(candidate_url.clone()));
+    let project = store
+        .create_project(make_project("eval-disabled"))
+        .await
+        .unwrap();
+    let disabled = store
+        .update_project(
+            project.id,
+            ProjectUpdate {
+                eval_gate_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!disabled.eval_gate_enabled);
+
+    let deployment = execute_deployment_with_options(
+        &store,
+        &adapter,
+        project.id,
+        "sha-disabled",
+        DeployOptions {
+            cf_kv: Some(&kv),
+            github_api_base: Some(&github_url),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(deployment.status, DeploymentStatus::Healthy);
+    assert_eq!(deployment.eval_status, None);
+    assert!(seen.lock().unwrap().is_empty());
+    let route = kv.get_route("eval-disabled").await.unwrap().unwrap();
+    assert_eq!(route.backend_url.as_deref(), Some(candidate_url.as_str()));
+
+    candidate_server.abort();
+    github_server.abort();
+    kv_server.abort();
+}
+
+#[tokio::test]
+async fn unresolved_candidate_upstream_blocks_gate_instead_of_grading_live_url() {
+    let (candidate_url, candidate_server) = spawn_candidate().await;
+    let mut files = HashMap::new();
+    files.insert("shipyard.eval.json".to_string(), valid_config());
+    let (github_url, _seen, github_server) = spawn_mock_github(files).await;
+    let (kv, _kv_map, kv_server) = spawn_mock_kv().await;
+
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let adapter: Arc<dyn RuntimeAdapter> = Arc::new(NoUpstreamEvalAdapter {
+        target_url: candidate_url.clone(),
+    });
+    let project = store
+        .create_project(make_project("eval-no-upstream"))
+        .await
+        .unwrap();
+
+    let deployment = execute_deployment_with_options(
+        &store,
+        &adapter,
+        project.id,
+        "sha-no-upstream",
+        DeployOptions {
+            cf_kv: Some(&kv),
+            github_api_base: Some(&github_url),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(deployment.status, DeploymentStatus::Failed);
+    assert_eq!(deployment.eval_status, Some(EvalStatus::Error));
+    assert!(
+        deployment
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("could not resolve a candidate upstream URL"))
+    );
+    assert!(kv.get_route("eval-no-upstream").await.unwrap().is_none());
 
     candidate_server.abort();
     github_server.abort();

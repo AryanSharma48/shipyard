@@ -940,7 +940,9 @@ export function NewProjectPage() {
         ...(resolvedMode === 'fullstack' && backendRootDir.trim()
           ? { backend_root_dir: backendRootDir.trim() }
           : {}),
-        ...(includesBackend ? { edge_cache_enabled: edgeCacheEnabled } : {}),
+        ...(includesBackend
+          ? { edge_cache_enabled: edgeCacheEnabled, eval_gate_enabled: evalsEnabled }
+          : {}),
         ...(subdomain.trim() ? { subdomain: subdomain.trim() } : {}),
       },
       envVariables,

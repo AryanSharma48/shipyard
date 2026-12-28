@@ -60,6 +60,10 @@ pub fn default_edge_cache_enabled() -> bool {
     true
 }
 
+pub fn default_eval_gate_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectMode {
@@ -142,6 +146,8 @@ pub struct Project {
     pub strip_api_prefix: bool,
     #[serde(default = "default_edge_cache_enabled")]
     pub edge_cache_enabled: bool,
+    #[serde(default = "default_eval_gate_enabled")]
+    pub eval_gate_enabled: bool,
     #[serde(default)]
     pub subdomain: Option<String>,
     pub owner_github_id: Option<i64>,
@@ -206,6 +212,7 @@ pub struct ProjectUpdate {
     pub backend_root_dir: Option<Option<String>>,
     pub strip_api_prefix: Option<bool>,
     pub edge_cache_enabled: Option<bool>,
+    pub eval_gate_enabled: Option<bool>,
     pub subdomain: Option<Option<String>>,
 }
 
@@ -230,6 +237,8 @@ pub struct CreateProjectRequest {
     pub strip_api_prefix: Option<bool>,
     #[serde(default)]
     pub edge_cache_enabled: Option<bool>,
+    #[serde(default)]
+    pub eval_gate_enabled: Option<bool>,
     #[serde(default)]
     pub subdomain: Option<String>,
 }
@@ -283,6 +292,8 @@ pub struct UpdateProjectRequest {
     pub strip_api_prefix: Option<bool>,
     #[serde(default)]
     pub edge_cache_enabled: Option<bool>,
+    #[serde(default)]
+    pub eval_gate_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_optional_root_dir")]
     pub subdomain: Option<Option<String>>,
 }

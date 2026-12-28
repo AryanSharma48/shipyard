@@ -528,6 +528,7 @@ async fn seed_project_and_build(
         backend_root_dir: None,
         strip_api_prefix: false,
         edge_cache_enabled: true,
+        eval_gate_enabled: true,
         subdomain: None,
         owner_github_id: None,
         owner_username: None,

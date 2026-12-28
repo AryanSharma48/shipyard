@@ -446,7 +446,7 @@ pub async fn execute_rollback(
     adapter: &Arc<dyn RuntimeAdapter>,
     deployment: Deployment,
 ) -> Result<Deployment, ApiError> {
-    execute_rollback_with_kv(store, adapter, deployment, None).await
+    execute_rollback_with_kv(store, adapter, deployment, None, None, None).await
 }
 
 pub async fn execute_rollback_with_kv(
@@ -454,6 +454,8 @@ pub async fn execute_rollback_with_kv(
     adapter: &Arc<dyn RuntimeAdapter>,
     deployment: Deployment,
     cf_kv: Option<&CloudflareKvClient>,
+    github_api_base: Option<&str>,
+    github_app: Option<&GitHubAppClient>,
 ) -> Result<Deployment, ApiError> {
     let project = store.get_project(deployment.project_id).await?;
 
@@ -483,6 +485,8 @@ pub async fn execute_rollback_with_kv(
                     frontend_deploy_prefix: deployment.frontend_deploy_prefix,
                     skip_backend_deploy,
                     cf_kv,
+                    github_api_base,
+                    github_app,
                     ..Default::default()
                 },
             )
@@ -520,6 +524,12 @@ async fn evaluate_eval_gate(
     adapter: &Arc<dyn RuntimeAdapter>,
     opts: &DeployOptions<'_>,
 ) -> EvalGateDecision {
+    if let Some(project) = project
+        && !project.eval_gate_enabled
+    {
+        return EvalGateDecision::Continue;
+    }
+
     let http = default_http_client();
 
     let config = if let Some(override_config) = opts.eval_config_override {
@@ -548,11 +558,12 @@ async fn evaluate_eval_gate(
                 Ok(Some((_, token))) => Some(token),
                 Ok(None) => None,
                 Err(err) => {
-                    eprintln!(
-                        "Warning: GitHub App token mint failed while fetching {} for {owner}/{repo}: {err}",
+                    let message = format!(
+                        "GitHub App token mint failed while fetching {} for {owner}/{repo}: {err}",
                         eval_runner::EVAL_CONFIG_FILENAME
                     );
-                    None
+                    persist_eval_error(store, deployment.id, &message).await;
+                    return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
                 }
             }
         } else {
@@ -571,7 +582,28 @@ async fn evaluate_eval_gate(
         .await
         {
             Ok(Some(config)) => config,
-            Ok(None) => return EvalGateDecision::Continue,
+            Ok(None) => {
+                if access_token.is_none() && opts.github_app.is_some() {
+                    match eval_runner::github_repo_readable(&http, api_base, &owner, &repo).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let message = format!(
+                                "GitHub repository {owner}/{repo} is not readable while checking for {}",
+                                eval_runner::EVAL_CONFIG_FILENAME
+                            );
+                            persist_eval_error(store, deployment.id, &message).await;
+                            return EvalGateDecision::Blocked(format!(
+                                "Eval gate error: {message}"
+                            ));
+                        }
+                        Err(err) => {
+                            persist_eval_error(store, deployment.id, &err.to_string()).await;
+                            return EvalGateDecision::Blocked(format!("Eval gate error: {err}"));
+                        }
+                    }
+                }
+                return EvalGateDecision::Continue;
+            }
             Err(err) => {
                 persist_eval_error(store, deployment.id, &err.to_string()).await;
                 return EvalGateDecision::Blocked(format!("Eval gate error: {err}"));
@@ -579,30 +611,23 @@ async fn evaluate_eval_gate(
         }
     };
 
-    let candidate_url = match adapter
+    let base_url = match adapter
         .resolve_upstream(deployment.project_id, env_name)
         .await
     {
-        Ok(Some(url)) => Some(url),
-        Ok(None) => None,
-        Err(err) => {
-            eprintln!("Warning: failed to resolve candidate upstream for eval gate: {err}");
-            None
+        Ok(Some(url)) => url,
+        Ok(None) => {
+            let message =
+                "could not resolve a candidate upstream URL for the eval gate".to_string();
+            persist_eval_error(store, deployment.id, &message).await;
+            return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
         }
-    }
-    .or_else(|| {
-        deployment
-            .target_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_string)
-    });
-
-    let Some(base_url) = candidate_url else {
-        let message = "no candidate upstream URL available for eval gate".to_string();
-        persist_eval_error(store, deployment.id, &message).await;
-        return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+        Err(err) => {
+            let message =
+                format!("failed to resolve candidate upstream URL for the eval gate: {err}");
+            persist_eval_error(store, deployment.id, &message).await;
+            return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+        }
     };
 
     let project_env: std::collections::BTreeMap<String, String> = if config.uses_judge() {

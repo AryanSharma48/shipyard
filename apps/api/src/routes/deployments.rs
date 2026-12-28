@@ -96,6 +96,8 @@ pub async fn rollback_deployment(
         &state.adapter,
         existing,
         state.cf_kv.as_ref(),
+        state.eval_github_api_base(),
+        state.github_app.as_deref(),
     )
     .await?;
     Ok(Json(rolled_back))

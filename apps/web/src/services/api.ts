@@ -40,6 +40,7 @@ export interface Project {
   backend_root_dir?: string | null;
   strip_api_prefix?: boolean;
   edge_cache_enabled?: boolean;
+  eval_gate_enabled?: boolean;
   subdomain?: string | null;
   owner_username: string | null;
   github_installation_id?: number | null;
@@ -59,6 +60,7 @@ export interface CreateProjectRequest {
   backend_root_dir?: string | null;
   strip_api_prefix?: boolean;
   edge_cache_enabled?: boolean;
+  eval_gate_enabled?: boolean;
   subdomain?: string | null;
 }
 
@@ -73,6 +75,7 @@ export interface UpdateProjectRequest {
   backend_root_dir?: string | null;
   strip_api_prefix?: boolean;
   edge_cache_enabled?: boolean;
+  eval_gate_enabled?: boolean;
   subdomain?: string | null;
 }
 

@@ -100,6 +100,7 @@ async fn create_and_update_project_modes_and_validation() {
     assert_eq!(created.backend_root_dir.as_deref(), Some("api"));
     assert!(!created.strip_api_prefix);
     assert!(created.edge_cache_enabled);
+    assert!(created.eval_gate_enabled);
     assert_eq!(created.subdomain.as_deref(), Some("shop-app"));
 
     let patch_req = Request::builder()
@@ -109,6 +110,7 @@ async fn create_and_update_project_modes_and_validation() {
         .body(Body::from(
             json!({
                 "edge_cache_enabled": false,
+                "eval_gate_enabled": false,
                 "strip_api_prefix": true
             })
             .to_string(),
@@ -118,6 +120,7 @@ async fn create_and_update_project_modes_and_validation() {
     assert_eq!(patch_resp.status(), StatusCode::OK);
     let updated: Project = serde_json::from_value(read_json(patch_resp).await).unwrap();
     assert!(!updated.edge_cache_enabled);
+    assert!(!updated.eval_gate_enabled);
     assert!(updated.strip_api_prefix);
 
     // 2b. Changing project_mode after creation is rejected (400)
