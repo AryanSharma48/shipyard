@@ -4,6 +4,7 @@ pub mod aws;
 pub mod builder;
 pub mod cloudflare;
 pub mod error;
+pub mod eval_runner;
 pub mod github_app;
 pub mod models;
 pub mod orchestrator;
@@ -37,6 +38,7 @@ pub struct AppState {
     pub webhook_secret: String,
     pub api_key: Option<String>,
     pub github_api_base: String,
+    github_api_configured: bool,
     pub github_app: Option<Arc<GitHubAppClient>>,
     pub oauth: OAuthConfig,
     pub auth_sessions: Arc<AuthSessionStore>,
@@ -63,6 +65,7 @@ impl AppState {
             webhook_secret,
             api_key: None,
             github_api_base: "https://api.github.com".to_string(),
+            github_api_configured: false,
             github_app: None,
             oauth: OAuthConfig::default(),
             auth_sessions: Arc::new(AuthSessionStore::new()),
@@ -129,8 +132,14 @@ impl AppState {
         let base = api_base.into().trim().trim_end_matches('/').to_string();
         if !base.is_empty() {
             self.github_api_base = base;
+            self.github_api_configured = true;
         }
         self
+    }
+
+    pub fn eval_github_api_base(&self) -> Option<&str> {
+        self.github_api_configured
+            .then_some(self.github_api_base.as_str())
     }
 
     pub fn with_github_app(mut self, github_app: Option<Arc<GitHubAppClient>>) -> Self {

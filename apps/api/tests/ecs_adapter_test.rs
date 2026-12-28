@@ -1328,6 +1328,9 @@ async fn test_ecs_health_check_falls_back_to_root_on_4xx_only() {
             started_at: None,
             finished_at: None,
             failure_reason: None,
+            eval_status: None,
+            eval_pass_rate: None,
+            eval_summary: None,
         };
 
         let healthy = adapter.check_health(&deployment).await.unwrap();

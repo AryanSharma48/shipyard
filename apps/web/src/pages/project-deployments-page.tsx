@@ -1,17 +1,47 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useParams } from '@tanstack/react-router';
+import { Link, useParams } from '@tanstack/react-router';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
 import { Alert } from '@/components/ui/alert';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Panel } from '@/components/ui/panel';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, safeHttpUrl, shortSha } from '@/lib/utils';
-import { api, type Deployment } from '@/services/api';
+import {
+  api,
+  isEvalSummary,
+  type Deployment,
+  type EvalSummary,
+  type EvalSummaryPayload,
+} from '@/services/api';
 
 const ACTIVE_STATUSES = new Set(['queued', 'deploying', 'verifying', 'rolling_back', 'rollingback']);
+
+function evalPercent(rate?: number | null): string | null {
+  if (typeof rate !== 'number' || Number.isNaN(rate)) return null;
+  return `${Math.round(rate * 100)}%`;
+}
+
+function evalDetailPercent(rate?: number | null): string {
+  if (typeof rate !== 'number' || Number.isNaN(rate)) return '—';
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
+function evalPillLabel(dep: Deployment): string {
+  if (dep.eval_status === 'error') return 'Eval error';
+  const percent = evalPercent(dep.eval_pass_rate);
+  if (percent) return `Eval ${percent}`;
+  return dep.eval_status === 'failed' ? 'Eval failed' : 'Eval';
+}
+
+function evalSummaryError(summary?: EvalSummaryPayload | null): string | null {
+  if (summary && typeof summary === 'object' && 'error' in summary) {
+    return typeof summary.error === 'string' ? summary.error : 'Eval configuration error';
+  }
+  return null;
+}
 
 export function ProjectDeploymentsPage() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
@@ -62,6 +92,26 @@ export function ProjectDeploymentsPage() {
 
   const selectedStatus = selected?.status.toLowerCase();
   const canRollback = selectedStatus === 'superseded' || selectedStatus === 'failed';
+
+  const evalDeployments = deployments.filter((dep) => Boolean(dep.eval_status));
+  const latestEvalDeployment = evalDeployments[0];
+  const latestEvalSummary =
+    latestEvalDeployment && isEvalSummary(latestEvalDeployment.eval_summary)
+      ? latestEvalDeployment.eval_summary
+      : null;
+  const evalPassRates = evalDeployments
+    .map((dep) => dep.eval_pass_rate)
+    .filter((rate): rate is number => typeof rate === 'number' && !Number.isNaN(rate));
+  const averageEvalPassRate =
+    evalPassRates.length > 0
+      ? evalPassRates.reduce((sum, rate) => sum + rate, 0) / evalPassRates.length
+      : null;
+  const evalRolloutsBlocked = evalDeployments.filter(
+    (dep) => dep.eval_status === 'failed' || dep.eval_status === 'error',
+  ).length;
+  const selectedEvalSummary: EvalSummary | null =
+    selected && isEvalSummary(selected.eval_summary) ? selected.eval_summary : null;
+  const selectedEvalError = selected ? evalSummaryError(selected.eval_summary) : null;
 
   const rollbackMutation = useMutation({
     mutationFn: api.rollbackDeployment,
@@ -156,8 +206,74 @@ export function ProjectDeploymentsPage() {
   }
 
   return (
-    <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-      <Panel className="overflow-hidden lg:col-span-5">
+    <div className="space-y-5">
+      {evalDeployments.length > 0 ? (
+        <Panel className="p-4">
+          <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <div>
+              <dt className="text-[11px] font-medium text-muted">Latest eval status</dt>
+              <dd className="mt-1 flex items-center gap-2 text-xs text-foreground">
+                {latestEvalDeployment?.eval_status ? (
+                  <StatusBadge status={latestEvalDeployment.eval_status} />
+                ) : (
+                  '—'
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[11px] font-medium text-muted">Latest pass rate</dt>
+              <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-foreground">
+                {evalPercent(latestEvalDeployment?.eval_pass_rate) ?? '—'}
+                {latestEvalSummary && (
+                  <span className="ml-1.5 font-sans text-xs font-normal text-muted">
+                    · {latestEvalSummary.passed}/{latestEvalSummary.total}
+                  </span>
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[11px] font-medium text-muted">Average pass rate</dt>
+              <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-foreground">
+                {evalPercent(averageEvalPassRate) ?? '—'}
+                <span className="ml-1.5 font-sans text-xs font-normal text-muted">
+                  · {evalPassRates.length} {evalPassRates.length === 1 ? 'release' : 'releases'}
+                </span>
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[11px] font-medium text-muted">Rollouts blocked</dt>
+              <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-foreground">
+                {evalRolloutsBlocked}
+              </dd>
+            </div>
+          </dl>
+        </Panel>
+      ) : (
+        <Panel className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center">
+          <div className="space-y-0.5">
+            <p className="text-xs font-medium text-foreground">
+              Eval-gated rollouts are opt-in
+            </p>
+            <p className="text-xs text-muted">
+              Add <code className="font-mono text-foreground">shipyard.eval.json</code> to your
+              repository to run HTTP checks on candidate containers before traffic flips.
+            </p>
+          </div>
+          <Link
+            to="/evals"
+            className={buttonVariants({
+              variant: 'secondary',
+              size: 'sm',
+              className: 'shrink-0',
+            })}
+          >
+            Eval docs
+          </Link>
+        </Panel>
+      )}
+
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+        <Panel className="overflow-hidden lg:col-span-5">
         <div className="border-b border-border px-4 py-3 text-xs font-semibold text-muted">
           Releases ({deployments.length})
         </div>
@@ -180,11 +296,23 @@ export function ProjectDeploymentsPage() {
                 )}
               >
                 <span className="min-w-0 space-y-1">
-                  <span className="flex items-center gap-2">
+                  <span className="flex flex-wrap items-center gap-2">
                     <StatusBadge status={dep.status} />
                     <span className="font-mono text-xs text-foreground">
                       {dep.commit_sha.slice(0, 7)}
                     </span>
+                    {dep.eval_status && (
+                      <span
+                        className={cn(
+                          'inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium tabular-nums',
+                          dep.eval_status === 'passed'
+                            ? 'border-success-border bg-success-surface text-success-ink'
+                            : 'border-danger-border bg-danger-surface text-danger-ink',
+                        )}
+                      >
+                        {evalPillLabel(dep)}
+                      </span>
+                    )}
                   </span>
                   <span className="block truncate font-mono text-xs text-muted">
                     {dep.environment} · {dep.target_type}
@@ -283,8 +411,87 @@ export function ProjectDeploymentsPage() {
               </div>
             )}
           </dl>
+
+          {selected.eval_status && (
+            <section className="space-y-3 border-t border-border pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-foreground">Eval gate telemetry</h3>
+                  <StatusBadge status={selected.eval_status} />
+                </div>
+                {selectedEvalSummary && (
+                  <p className="text-xs text-muted">
+                    {evalDetailPercent(selected.eval_pass_rate)} pass rate ·{' '}
+                    {selectedEvalSummary.passed}/{selectedEvalSummary.total} cases · min{' '}
+                    {Math.round(selectedEvalSummary.min_pass_rate * 100)}%
+                  </p>
+                )}
+              </div>
+
+              {selectedEvalSummary ? (
+                <div className="overflow-x-auto rounded-control border border-border">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-canvas text-[11px] text-muted">
+                      <tr>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          Case
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          Result
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          HTTP status
+                        </th>
+                        <th scope="col" className="px-3 py-2 text-right font-medium">
+                          Latency (ms)
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          Reasons
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {selectedEvalSummary.cases.map((ca, index) => (
+                        <tr key={`${ca.name}-${index}`}>
+                          <td className="px-3 py-2 font-medium text-foreground">{ca.name}</td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={cn(
+                                'font-medium',
+                                ca.passed ? 'text-success-ink' : 'text-danger-ink',
+                              )}
+                            >
+                              {ca.passed ? 'Passed' : 'Failed'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-foreground">
+                            {ca.status_code ?? '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-foreground">
+                            {ca.latency_ms}
+                          </td>
+                          <td className="px-3 py-2 leading-relaxed text-muted">
+                            {ca.reasons.length > 0 ? ca.reasons.join('; ') : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : selectedEvalError ? (
+                <Alert variant="danger" className="font-mono">
+                  {selectedEvalError}
+                </Alert>
+              ) : (
+                <p className="text-xs text-muted">
+                  No per-case eval details were recorded for this release.
+                </p>
+              )}
+            </section>
+          )}
         </Panel>
       )}
+      </div>
     </div>
   );
 }

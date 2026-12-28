@@ -12,7 +12,9 @@ pub use build::{
     GitHubInstallationRepositoriesEvent, GitHubPushEvent, GitHubRepository, MAX_BUILD_LOG_BYTES,
     format_bounded_logs,
 };
-pub use deployment::{CreateDeploymentRequest, Deployment, DeploymentStatus, TargetType};
+pub use deployment::{
+    CreateDeploymentRequest, Deployment, DeploymentStatus, EvalStatus, TargetType,
+};
 pub use env_var::{
     EnvScopeQuery, MASKED_ENV_VALUE, MaskedEnvVar, ProjectEnvVar, ProjectEnvVarsResponse,
     UpsertEnvVarsRequest, mask_env_value, normalize_environment, validate_env_key,

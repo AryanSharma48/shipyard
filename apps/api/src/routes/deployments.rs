@@ -29,6 +29,8 @@ pub async fn create_deployment(
             build_id: payload.build_id,
             environment: payload.environment.as_deref(),
             cf_kv: state.cf_kv.as_ref(),
+            github_api_base: state.eval_github_api_base(),
+            github_app: state.github_app.as_deref(),
             ..Default::default()
         },
     )

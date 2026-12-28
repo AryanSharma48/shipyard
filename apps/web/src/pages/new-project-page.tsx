@@ -16,6 +16,7 @@ import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/components/ui/page-header';
 import { Panel } from '@/components/ui/panel';
 import { parseDotEnv, POSIX_ENV_KEY_RE, type ParsedEnvEntry } from '@/lib/env-parser';
+import { EVAL_CONFIG_FILENAME, MINIMAL_EVAL_CONFIG_TEMPLATE } from '@/lib/eval-template';
 import { notifyAndCloseIfGitHubPopup, openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, parseRepoInput, shortSha } from '@/lib/utils';
@@ -87,6 +88,11 @@ function formatElapsed(startIso?: string | null, nowMs?: number): string | null 
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
   return `${mins}m ${secs}s`;
+}
+
+function evalPassRateLabel(rate?: number | null): string | null {
+  if (typeof rate !== 'number' || Number.isNaN(rate)) return null;
+  return `${Math.round(rate * 100)}%`;
 }
 
 function StepTab({
@@ -281,6 +287,14 @@ function FirstDeploymentProgress({ session }: { session: DeploySession }) {
               {project.name} has been built, deployed, and passed health checks. You can manage
               deployments, logs, and environment variables from the project dashboard.
             </p>
+            {linkedDeployment?.eval_status && (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                <StatusBadge status={linkedDeployment.eval_status} />
+                {evalPassRateLabel(linkedDeployment.eval_pass_rate) && (
+                  <span>Eval pass rate {evalPassRateLabel(linkedDeployment.eval_pass_rate)}</span>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-col justify-between gap-3 rounded-control border border-border bg-canvas px-4 py-3 sm:flex-row sm:items-center">
@@ -342,12 +356,20 @@ function FirstDeploymentProgress({ session }: { session: DeploySession }) {
               {linkedDeployment && isDeployFailed && (
                 <StatusBadge status={linkedDeployment.status} />
               )}
+              {linkedDeployment?.eval_status && isDeployFailed && (
+                <StatusBadge status={linkedDeployment.eval_status} />
+              )}
             </div>
             <p className="text-xs leading-relaxed text-muted">
               {buildError ||
                 (isBuildFailed ? build?.failure_reason : linkedDeployment?.failure_reason) ||
                 'Check the build logs in the project dashboard for details.'}
             </p>
+            {linkedDeployment?.eval_status && evalPassRateLabel(linkedDeployment.eval_pass_rate) && (
+              <p className="text-xs font-medium text-muted">
+                Eval pass rate: {evalPassRateLabel(linkedDeployment.eval_pass_rate)}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-border pt-4">
@@ -423,9 +445,17 @@ export function NewProjectPage() {
   const queryClient = useQueryClient();
 
   const initialRepoUrl = useRef(initialRepoUrlFromSearch());
+  const evalsFromLink = useRef(
+    (() => {
+      const raw = new URLSearchParams(window.location.search).get('evals');
+      return raw === '1' || raw === 'true';
+    })(),
+  ).current;
   const lastInspectedKeyRef = useRef<string | null>(null);
   const inspectRequestIdRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const evalsSectionRef = useRef<HTMLElement>(null);
+  const evalsScrolledRef = useRef(false);
 
   const [repoUrl, setRepoUrl] = useState(() => initialRepoUrl.current);
   const [branch, setBranch] = useState('main');
@@ -438,6 +468,7 @@ export function NewProjectPage() {
   const [frontendBuildOutput, setFrontendBuildOutput] = useState('');
   const [backendRootDir, setBackendRootDir] = useState('');
   const [edgeCacheEnabled, setEdgeCacheEnabled] = useState(true);
+  const [evalsEnabled, setEvalsEnabled] = useState(evalsFromLink);
   const [subdomain, setSubdomain] = useState('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
@@ -473,6 +504,9 @@ export function NewProjectPage() {
         if (resolvedKey) lastInspectedKeyRef.current = resolvedKey;
       }
       setName((prev) => (prev.trim() ? prev : suggestNameFromRepoUrl(data.repo_url)));
+      if (data.has_eval_config) {
+        setEvalsEnabled(true);
+      }
       if (data.suggested_root_dir) {
         setRootDir(data.suggested_root_dir === '.' ? '' : data.suggested_root_dir);
       } else if (data.root_deployable) {
@@ -511,6 +545,18 @@ export function NewProjectPage() {
   useEffect(() => {
     notifyAndCloseIfGitHubPopup();
   }, []);
+
+  useEffect(() => {
+    if (!evalsFromLink || evalsScrolledRef.current) return;
+    const el = evalsSectionRef.current;
+    if (!el) return;
+    evalsScrolledRef.current = true;
+    if (typeof el.scrollIntoView !== 'function') return;
+    const reduceMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+  });
 
   // Auto-inspect whenever a valid GitHub repo URL + branch is entered or prefilled.
   useEffect(() => {
@@ -688,6 +734,15 @@ export function NewProjectPage() {
     applyParsedEnvEntries(entries, skipped, rowId);
   };
 
+  const handleCopyEvalTemplate = async () => {
+    try {
+      await navigator.clipboard.writeText(MINIMAL_EVAL_CONFIG_TEMPLATE);
+      toast.success(`Copied ${EVAL_CONFIG_FILENAME} template.`);
+    } catch {
+      toast.error('Could not copy the template.');
+    }
+  };
+
   const handleEnvFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -822,6 +877,9 @@ export function NewProjectPage() {
           branch: branch.trim() || undefined,
         });
         setInspection(fresh);
+        if (fresh.has_eval_config) {
+          setEvalsEnabled(true);
+        }
         const rootSel = normalizedRootDir === '' || normalizedRootDir === '.';
         const dirMatch = rootSel
           ? undefined
@@ -1529,11 +1587,96 @@ export function NewProjectPage() {
             </section>
           )}
 
-          {/* 5. Environment variables */}
+          {/* 5. Eval-gated rollouts (backend & fullstack only) */}
+          {includesBackend && (
+            <section
+              ref={evalsSectionRef}
+              id="eval-gate"
+              data-eval-highlighted={evalsFromLink ? 'true' : undefined}
+              className={cn('space-y-3 p-6', evalsFromLink && 'bg-accent/[0.04]')}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-foreground">
+                  5. Eval-gated rollouts
+                </h2>
+                {evalsFromLink && (
+                  <span className="inline-flex items-center rounded-full border border-accent bg-panel px-2.5 py-0.5 text-[11px] font-medium text-accent">
+                    Highlighted
+                  </span>
+                )}
+              </div>
+
+              <div
+                className={cn(
+                  'space-y-3 rounded-control border p-4',
+                  evalsFromLink ? 'border-accent bg-panel' : 'border-border bg-canvas',
+                )}
+              >
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-foreground">
+                  <input
+                    id="evals-enabled"
+                    type="checkbox"
+                    checked={evalsEnabled}
+                    onChange={(e) => setEvalsEnabled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-panel"
+                  />
+                  <span>
+                    <span className="block font-semibold text-foreground">
+                      Verify releases with{' '}
+                      <code className="font-mono">{EVAL_CONFIG_FILENAME}</code> before flipping
+                      traffic
+                    </span>
+                    <span className="mt-0.5 block text-muted">
+                      Shipyard runs your HTTP eval cases against the candidate container after
+                      /health passes. Failing evals skip the traffic flip and roll back
+                      automatically.
+                    </span>
+                  </span>
+                </label>
+
+                {evalsEnabled && inspection?.has_eval_config && (
+                  <Alert variant="success" role="status">
+                    Found {inspection.eval_config_path || EVAL_CONFIG_FILENAME} — Shipyard will run
+                    your eval suite before every traffic flip.
+                  </Alert>
+                )}
+
+                {evalsEnabled && !inspection?.has_eval_config && (
+                  <div className="space-y-2 rounded-control border border-border bg-panel p-3">
+                    <p className="text-xs font-medium text-foreground">
+                      Add <code className="font-mono">{EVAL_CONFIG_FILENAME}</code> to your
+                      repository to enable the gate.
+                    </p>
+                    <pre className="overflow-x-auto rounded-control border border-border bg-canvas p-3 font-mono text-[11px] leading-relaxed text-foreground">
+                      <code>{MINIMAL_EVAL_CONFIG_TEMPLATE}</code>
+                    </pre>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={handleCopyEvalTemplate}
+                      >
+                        Copy JSON
+                      </Button>
+                      <Link
+                        to="/evals"
+                        className="text-xs font-medium text-accent hover:underline"
+                      >
+                        How to configure evals
+                      </Link>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* 6. Environment variables (5. when evals section is hidden) */}
           <section className="space-y-3 p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-foreground">
-                {includesBackend ? '5.' : '4.'} Environment variables
+                {includesBackend ? '6.' : '4.'} Environment variables
               </h2>
               <div className="flex items-center gap-2">
                 <input
@@ -1703,6 +1846,18 @@ export function NewProjectPage() {
                   <dt className="text-muted">Edge caching</dt>
                   <dd className="font-medium text-foreground">
                     {edgeCacheEnabled ? 'On' : 'Off'}
+                  </dd>
+                </div>
+              )}
+              {includesBackend && (
+                <div className="flex items-center justify-between gap-3 py-2.5">
+                  <dt className="text-muted">Eval gate</dt>
+                  <dd className="font-medium text-foreground">
+                    {!evalsEnabled
+                      ? 'Off'
+                      : inspection?.has_eval_config
+                        ? 'Detected'
+                        : 'Waiting for file'}
                   </dd>
                 </div>
               )}

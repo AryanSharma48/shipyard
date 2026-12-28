@@ -8,6 +8,8 @@ interface StatusBadgeProps {
 const STATUS_STYLE: Record<string, { dot: string; label: string }> = {
   healthy: { dot: 'bg-status-healthy', label: 'Healthy' },
   succeeded: { dot: 'bg-status-healthy', label: 'Succeeded' },
+  passed: { dot: 'bg-status-healthy', label: 'Passed' },
+  error: { dot: 'bg-status-failed', label: 'Error' },
   building: { dot: 'bg-status-building', label: 'Building' },
   deploying: { dot: 'bg-status-deploying', label: 'Deploying' },
   verifying: { dot: 'bg-status-deploying', label: 'Verifying' },

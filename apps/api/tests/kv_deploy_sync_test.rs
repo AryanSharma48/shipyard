@@ -787,6 +787,9 @@ async fn kv_get_error_on_legacy_fullstack_deploy_does_not_clobber_active_deploy(
             started_at: Some(Utc::now()),
             finished_at: Some(Utc::now()),
             failure_reason: None,
+            eval_status: None,
+            eval_pass_rate: None,
+            eval_summary: None,
         })
         .await
         .unwrap();
@@ -841,6 +844,9 @@ fn resolve_edge_backend_url_avoids_edge_subdomain_proxy_loop() {
         started_at: None,
         finished_at: None,
         failure_reason: None,
+        eval_status: None,
+        eval_pass_rate: None,
+        eval_summary: None,
     };
 
     // With SHIPYARD_PUBLIC_BASE_URL set, uses control-plane /apps/{project_id}.
@@ -952,6 +958,9 @@ async fn patch_project_retry_reconciles_kv_and_tolerates_old_key_delete_error() 
             started_at: Some(Utc::now()),
             finished_at: Some(Utc::now()),
             failure_reason: None,
+            eval_status: None,
+            eval_pass_rate: None,
+            eval_summary: None,
         })
         .await
         .unwrap();
@@ -1049,6 +1058,9 @@ async fn rollback_to_legacy_fullstack_deployment_preserves_live_active_deploy() 
             started_at: Some(Utc::now()),
             finished_at: Some(Utc::now()),
             failure_reason: None,
+            eval_status: None,
+            eval_pass_rate: None,
+            eval_summary: None,
         })
         .await
         .unwrap();

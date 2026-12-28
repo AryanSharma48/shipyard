@@ -43,6 +43,14 @@ function NavContent({
         >
           Projects
         </Link>
+        <Link
+          to="/evals"
+          onClick={onNavigate}
+          aria-current={pathname === '/evals' ? 'page' : undefined}
+          className={navLinkClass(pathname === '/evals')}
+        >
+          Evals
+        </Link>
         {isAdmin && (
           <Link
             to="/admin"

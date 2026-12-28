@@ -3,9 +3,9 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
     AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, BuildTarget,
-    ComputeUsageEvent, Deployment, DeploymentStatus, EdgeTelemetryRollup, MAX_BUILD_LOG_BYTES,
-    MonthlyComputeTotals, Project, ProjectEnvVar, ProjectMode, ProjectUpdate, TargetType,
-    UserLimit, format_bounded_logs,
+    ComputeUsageEvent, Deployment, DeploymentStatus, EdgeTelemetryRollup, EvalStatus,
+    MAX_BUILD_LOG_BYTES, MonthlyComputeTotals, Project, ProjectEnvVar, ProjectMode, ProjectUpdate,
+    TargetType, UserLimit, format_bounded_logs,
 };
 use crate::store::{BoxFuture, ProjectStore, normalize_repo_full_name};
 use chrono::{DateTime, Utc};
@@ -80,6 +80,9 @@ struct DeploymentRow {
     status: String,
     target_url: Option<String>,
     frontend_deploy_prefix: Option<String>,
+    eval_status: Option<String>,
+    eval_pass_rate: Option<f64>,
+    eval_summary: Option<serde_json::Value>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
@@ -88,6 +91,11 @@ struct DeploymentRow {
 
 impl DeploymentRow {
     fn into_domain(self) -> Result<Deployment, ApiError> {
+        let eval_status = self
+            .eval_status
+            .as_deref()
+            .map(EvalStatus::parse)
+            .transpose()?;
         Ok(Deployment {
             id: self.id,
             project_id: self.project_id,
@@ -102,6 +110,9 @@ impl DeploymentRow {
             started_at: self.started_at,
             finished_at: self.finished_at,
             failure_reason: self.failure_reason,
+            eval_status,
+            eval_pass_rate: self.eval_pass_rate,
+            eval_summary: self.eval_summary,
         })
     }
 }
@@ -891,11 +902,13 @@ impl ProjectStore for PgProjectStore {
                 r#"
                 INSERT INTO deployments (
                     id, project_id, build_id, environment, commit_sha, target_type, status,
-                    target_url, frontend_deploy_prefix, failure_reason, created_at, started_at, finished_at
+                    target_url, frontend_deploy_prefix, failure_reason, eval_status, eval_pass_rate,
+                    eval_summary, created_at, started_at, finished_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                 RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
-                          target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
+                          target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                          created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(deployment.id)
@@ -908,6 +921,9 @@ impl ProjectStore for PgProjectStore {
             .bind(&deployment.target_url)
             .bind(&deployment.frontend_deploy_prefix)
             .bind(&deployment.failure_reason)
+            .bind(deployment.eval_status.map(|status| status.as_str()))
+            .bind(deployment.eval_pass_rate)
+            .bind(deployment.eval_summary.clone())
             .bind(deployment.created_at)
             .bind(deployment.started_at)
             .bind(deployment.finished_at)
@@ -926,7 +942,8 @@ impl ProjectStore for PgProjectStore {
             let row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                       created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE id = $1
                 "#,
@@ -949,7 +966,8 @@ impl ProjectStore for PgProjectStore {
             let rows = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                       created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE project_id = $1
                 ORDER BY created_at DESC
@@ -976,7 +994,8 @@ impl ProjectStore for PgProjectStore {
             let row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                       created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE project_id = $1 AND environment = $2 AND status = 'healthy'
                 ORDER BY created_at DESC
@@ -1005,7 +1024,8 @@ impl ProjectStore for PgProjectStore {
             let current_row = sqlx::query_as::<_, DeploymentRow>(
                 r#"
                 SELECT id, project_id, build_id, environment, commit_sha, target_type, status,
-                       target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
+                       target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                       created_at, started_at, finished_at, failure_reason
                 FROM deployments
                 WHERE id = $1
                 FOR UPDATE
@@ -1076,7 +1096,8 @@ impl ProjectStore for PgProjectStore {
                     failure_reason = $5
                 WHERE id = $1
                 RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
-                          target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
+                          target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                          created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(id)
@@ -1106,11 +1127,45 @@ impl ProjectStore for PgProjectStore {
                 SET target_url = $2
                 WHERE id = $1
                 RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
-                          target_url, frontend_deploy_prefix, created_at, started_at, finished_at, failure_reason
+                          target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                          created_at, started_at, finished_at, failure_reason
                 "#,
             )
             .bind(id)
             .bind(target_url)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| ApiError::NotFound(format!("Deployment with ID '{id}' not found")))?;
+
+            row.into_domain()
+        })
+    }
+
+    fn set_deployment_eval_result(
+        &self,
+        id: Uuid,
+        eval_status: EvalStatus,
+        eval_pass_rate: Option<f64>,
+        eval_summary: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<Deployment, ApiError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, DeploymentRow>(
+                r#"
+                UPDATE deployments
+                SET eval_status = $2,
+                    eval_pass_rate = $3,
+                    eval_summary = $4
+                WHERE id = $1
+                RETURNING id, project_id, build_id, environment, commit_sha, target_type, status,
+                          target_url, frontend_deploy_prefix, eval_status, eval_pass_rate, eval_summary,
+                          created_at, started_at, finished_at, failure_reason
+                "#,
+            )
+            .bind(id)
+            .bind(eval_status.as_str())
+            .bind(eval_pass_rate)
+            .bind(eval_summary)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_sqlx_error)?

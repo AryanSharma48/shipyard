@@ -322,6 +322,9 @@ async fn test_overlapping_active_deployment_returns_conflict() {
         started_at: Some(chrono::Utc::now()),
         finished_at: None,
         failure_reason: None,
+        eval_status: None,
+        eval_pass_rate: None,
+        eval_summary: None,
     };
     state.store.create_deployment(active).await.unwrap();
 
@@ -697,6 +700,9 @@ async fn test_environments_do_not_conflict_with_each_other() {
             started_at: Some(chrono::Utc::now()),
             finished_at: None,
             failure_reason: None,
+            eval_status: None,
+            eval_pass_rate: None,
+            eval_summary: None,
         })
         .await
         .unwrap();
@@ -855,6 +861,9 @@ async fn test_fail_stale_active_deployments_unblocks_new_deployments() {
         started_at: Some(now),
         finished_at: None,
         failure_reason: None,
+        eval_status: None,
+        eval_pass_rate: None,
+        eval_summary: None,
     };
     store.create_deployment(stuck.clone()).await.unwrap();
 

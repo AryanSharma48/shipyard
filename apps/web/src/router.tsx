@@ -18,6 +18,9 @@ import { NotFoundPage } from '@/pages/not-found-page';
 const AuthCallbackPage = lazy(() =>
   import('@/pages/auth-callback-page').then((m) => ({ default: m.AuthCallbackPage })),
 );
+const EvalsPage = lazy(() =>
+  import('@/pages/evals-page').then((m) => ({ default: m.EvalsPage })),
+);
 const DashboardPage = lazy(() =>
   import('@/pages/dashboard-page').then((m) => ({ default: m.DashboardPage })),
 );
@@ -96,6 +99,17 @@ const loginRoute = createRoute({
   component: LoginPage,
 });
 
+const evalsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/evals',
+  beforeLoad: () => {
+    if (isMaintenanceMode()) {
+      throw redirect({ to: '/503', replace: true });
+    }
+  },
+  component: withSuspense(EvalsPage),
+});
+
 const authCallbackRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/auth/callback',
@@ -147,8 +161,13 @@ const adminRoute = createRoute({
 const newProjectRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/projects/new',
-  validateSearch: (search: Record<string, unknown>): { repo_url?: string } => ({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { repo_url?: string; evals?: boolean } => ({
     ...(typeof search.repo_url === 'string' ? { repo_url: search.repo_url } : {}),
+    ...(search.evals === '1' || search.evals === 'true' || search.evals === true
+      ? { evals: true }
+      : {}),
   }),
   component: withSuspense(NewProjectPage),
 });
@@ -236,6 +255,7 @@ const unavailableRoute = createRoute({
 const routeTree = rootRoute.addChildren([
   indexRoute,
   loginRoute,
+  evalsRoute,
   authCallbackRoute,
   forbiddenRoute,
   serverErrorRoute,

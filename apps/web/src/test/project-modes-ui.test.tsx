@@ -123,7 +123,7 @@ describe('Project modes web UI', () => {
     expect(screen.getByRole('heading', { name: '2. Project type' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '3. Settings' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '4. API routing' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '5. Environment variables' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '6. Environment variables' })).toBeInTheDocument();
     expect(screen.getByText('Your app will be live at')).toBeInTheDocument();
     const previewLink = screen.getByRole('link', { name: /your-project/i });
     expect(previewLink).toHaveAttribute('target', '_blank');

@@ -344,6 +344,10 @@ export function HomePage() {
                     <span>Production Pipeline</span>
                     <span>02</span>
                   </a>
+                  <Link to="/evals" className="st-menu-item" onClick={() => setMenuOpen(false)}>
+                    <span>Evals</span>
+                    <span>03</span>
+                  </Link>
                   <a
                     href="https://github.com/aryansharma48/shipyard"
                     target="_blank"

@@ -447,6 +447,10 @@ pub struct RepoInspection {
     pub needs_root_dir_selection: bool,
     pub suggested_root_dir: Option<String>,
     pub directories: Vec<DetectedDirectory>,
+    #[serde(default)]
+    pub has_eval_config: bool,
+    #[serde(default)]
+    pub eval_config_path: Option<String>,
 }
 
 const KNOWN_MANIFESTS: &[&str] = &[
@@ -594,6 +598,16 @@ pub fn inspect_repo_paths(repo_url: &str, branch: &str, blob_paths: &[String]) -
             (!directories.is_empty(), None)
         };
 
+    let eval_config_path = if root_files.contains(crate::eval_runner::EVAL_CONFIG_FILENAME) {
+        Some(crate::eval_runner::EVAL_CONFIG_FILENAME.to_string())
+    } else {
+        dir_files
+            .iter()
+            .filter(|(_, files)| files.contains(crate::eval_runner::EVAL_CONFIG_FILENAME))
+            .map(|(dir, _)| format!("{dir}/{}", crate::eval_runner::EVAL_CONFIG_FILENAME))
+            .min_by_key(|path| (path.matches('/').count(), path.clone()))
+    };
+
     RepoInspection {
         repo_url: repo_url.to_string(),
         branch: branch.to_string(),
@@ -607,6 +621,8 @@ pub fn inspect_repo_paths(repo_url: &str, branch: &str, blob_paths: &[String]) -
         needs_root_dir_selection,
         suggested_root_dir,
         directories,
+        has_eval_config: eval_config_path.is_some(),
+        eval_config_path,
     }
 }
 

@@ -1,8 +1,11 @@
 use crate::adapter::RuntimeAdapter;
-use crate::aws::non_empty_env;
+use crate::aws::{default_http_client, non_empty_env};
+use crate::builder::parse_github_owner_repo;
 use crate::cloudflare::{CloudflareKvClient, EdgeRouteRecord};
 use crate::error::ApiError;
-use crate::models::{Deployment, DeploymentStatus, Project, ProjectMode, TargetType};
+use crate::eval_runner::{self, EvalConfig};
+use crate::github_app::GitHubAppClient;
+use crate::models::{Deployment, DeploymentStatus, EvalStatus, Project, ProjectMode, TargetType};
 use crate::store::ProjectStore;
 use chrono::Utc;
 use std::sync::Arc;
@@ -16,6 +19,14 @@ pub struct DeployOptions<'a> {
     pub frontend_deploy_prefix: Option<String>,
     pub skip_backend_deploy: bool,
     pub cf_kv: Option<&'a CloudflareKvClient>,
+    pub github_api_base: Option<&'a str>,
+    pub github_app: Option<&'a GitHubAppClient>,
+    pub eval_config_override: Option<&'a EvalConfig>,
+}
+
+enum EvalGateDecision {
+    Continue,
+    Blocked(String),
 }
 
 /// Resolves the backend proxy URL stored in Cloudflare KV for a project's live backend.
@@ -157,7 +168,7 @@ pub async fn execute_deployment_with_options(
         None
     };
 
-    let effective_frontend_prefix = opts.frontend_deploy_prefix.or_else(|| {
+    let effective_frontend_prefix = opts.frontend_deploy_prefix.clone().or_else(|| {
         if project
             .as_ref()
             .is_some_and(|p| p.project_mode == ProjectMode::Fullstack)
@@ -215,6 +226,9 @@ pub async fn execute_deployment_with_options(
                 started_at: None,
                 finished_at: None,
                 failure_reason: None,
+                eval_status: None,
+                eval_pass_rate: None,
+                eval_summary: None,
             })
             .await?;
 
@@ -283,6 +297,9 @@ pub async fn execute_deployment_with_options(
         started_at: None,
         finished_at: None,
         failure_reason: None,
+        eval_status: None,
+        eval_pass_rate: None,
+        eval_summary: None,
     };
 
     let saved = store.create_deployment(deployment).await?;
@@ -330,7 +347,29 @@ pub async fn execute_deployment_with_options(
 
     match adapter.check_health(&verifying).await {
         Ok(true) => {
-            // Flip the single KV pointer only after backend /health passes.
+            if let EvalGateDecision::Blocked(reason) = evaluate_eval_gate(
+                store,
+                project.as_ref(),
+                &verifying,
+                &env_name,
+                adapter,
+                &opts,
+            )
+            .await
+            {
+                return handle_failure_and_auto_rollback(
+                    store,
+                    adapter,
+                    saved.id,
+                    reason,
+                    previous_healthy.as_ref(),
+                    project.as_ref(),
+                    opts.cf_kv,
+                )
+                .await;
+            }
+
+            // Flip the single KV pointer only after backend /health and eval gates pass.
             if env_name == "production"
                 && let (Some(kv), Some(proj)) = (opts.cf_kv, project.as_ref())
             {
@@ -444,6 +483,7 @@ pub async fn execute_rollback_with_kv(
                     frontend_deploy_prefix: deployment.frontend_deploy_prefix,
                     skip_backend_deploy,
                     cf_kv,
+                    ..Default::default()
                 },
             )
             .await
@@ -469,6 +509,138 @@ pub async fn execute_rollback_with_kv(
             "Cannot rollback deployment '{}' from status '{other:?}'",
             deployment.id
         ))),
+    }
+}
+
+async fn evaluate_eval_gate(
+    store: &Arc<dyn ProjectStore>,
+    project: Option<&Project>,
+    deployment: &Deployment,
+    env_name: &str,
+    adapter: &Arc<dyn RuntimeAdapter>,
+    opts: &DeployOptions<'_>,
+) -> EvalGateDecision {
+    let http = default_http_client();
+
+    let config = if let Some(override_config) = opts.eval_config_override {
+        override_config.clone()
+    } else {
+        let Some(project) = project else {
+            return EvalGateDecision::Continue;
+        };
+        let Some(api_base) = opts.github_api_base else {
+            return EvalGateDecision::Continue;
+        };
+        let Ok((owner, repo)) = parse_github_owner_repo(&project.repo_url) else {
+            return EvalGateDecision::Continue;
+        };
+
+        let access_token = if let Some(app) = opts.github_app {
+            match app
+                .token_for_repo(
+                    &owner,
+                    &repo,
+                    project.github_installation_id,
+                    project.owner_github_id,
+                )
+                .await
+            {
+                Ok(Some((_, token))) => Some(token),
+                Ok(None) => None,
+                Err(err) => {
+                    eprintln!(
+                        "Warning: GitHub App token mint failed while fetching {} for {owner}/{repo}: {err}",
+                        eval_runner::EVAL_CONFIG_FILENAME
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        match eval_runner::fetch_repo_eval_config(
+            &http,
+            api_base,
+            access_token.as_deref(),
+            &owner,
+            &repo,
+            &deployment.commit_sha,
+            project.effective_backend_root_dir(),
+        )
+        .await
+        {
+            Ok(Some(config)) => config,
+            Ok(None) => return EvalGateDecision::Continue,
+            Err(err) => {
+                persist_eval_error(store, deployment.id, &err.to_string()).await;
+                return EvalGateDecision::Blocked(format!("Eval gate error: {err}"));
+            }
+        }
+    };
+
+    let candidate_url = match adapter
+        .resolve_upstream(deployment.project_id, env_name)
+        .await
+    {
+        Ok(Some(url)) => Some(url),
+        Ok(None) => None,
+        Err(err) => {
+            eprintln!("Warning: failed to resolve candidate upstream for eval gate: {err}");
+            None
+        }
+    }
+    .or_else(|| {
+        deployment
+            .target_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+    });
+
+    let Some(base_url) = candidate_url else {
+        let message = "no candidate upstream URL available for eval gate".to_string();
+        persist_eval_error(store, deployment.id, &message).await;
+        return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+    };
+
+    let outcome = eval_runner::run_evals(&config, &base_url, &http).await;
+    let summary_json = serde_json::to_value(&outcome.summary).ok();
+    if let Err(err) = store
+        .set_deployment_eval_result(
+            deployment.id,
+            outcome.status,
+            Some(outcome.pass_rate),
+            summary_json,
+        )
+        .await
+    {
+        return EvalGateDecision::Blocked(format!(
+            "Eval gate error: failed to persist eval result: {err}"
+        ));
+    }
+
+    if outcome.status == EvalStatus::Passed {
+        EvalGateDecision::Continue
+    } else {
+        EvalGateDecision::Blocked(eval_runner::gate_failure_reason(&outcome.summary))
+    }
+}
+
+async fn persist_eval_error(store: &Arc<dyn ProjectStore>, deployment_id: Uuid, message: &str) {
+    if let Err(err) = store
+        .set_deployment_eval_result(
+            deployment_id,
+            EvalStatus::Error,
+            None,
+            Some(serde_json::json!({ "error": message })),
+        )
+        .await
+    {
+        eprintln!(
+            "Warning: failed to persist eval gate error for deployment '{deployment_id}': {err}"
+        );
     }
 }
 

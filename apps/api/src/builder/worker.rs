@@ -2,6 +2,7 @@ use crate::adapter::RuntimeAdapter;
 use crate::builder::docker::{BuildFailure, ContainerRunner, MockContainerRunner};
 use crate::cloudflare::{CloudflareKvClient, CloudflareKvConfig};
 use crate::error::ApiError;
+use crate::github_app::GitHubAppClient;
 use crate::models::{Build, BuildStatus, BuildTarget, Deployment, ProjectMode};
 use crate::orchestrator::{DeployOptions, execute_deployment_with_options};
 use crate::queue::{BuildJob, JobQueue};
@@ -17,6 +18,8 @@ pub struct BuildWorker {
     pub runner: Arc<dyn ContainerRunner>,
     pub r2: Option<R2Client>,
     pub cf_kv: Option<CloudflareKvClient>,
+    pub github_api_base: Option<String>,
+    pub github_app: Option<Arc<GitHubAppClient>>,
 }
 
 impl BuildWorker {
@@ -28,6 +31,8 @@ impl BuildWorker {
             runner: Arc::new(MockContainerRunner::new()),
             r2: R2Config::from_env().map(R2Client::new),
             cf_kv: CloudflareKvConfig::from_env().map(CloudflareKvClient::new),
+            github_api_base: None,
+            github_app: None,
         }
     }
 
@@ -43,6 +48,8 @@ impl BuildWorker {
             runner: Arc::new(MockContainerRunner::new()),
             r2: R2Config::from_env().map(R2Client::new),
             cf_kv: CloudflareKvConfig::from_env().map(CloudflareKvClient::new),
+            github_api_base: None,
+            github_app: None,
         }
     }
 
@@ -59,6 +66,8 @@ impl BuildWorker {
             runner,
             r2: R2Config::from_env().map(R2Client::new),
             cf_kv: CloudflareKvConfig::from_env().map(CloudflareKvClient::new),
+            github_api_base: None,
+            github_app: None,
         }
     }
 
@@ -69,6 +78,21 @@ impl BuildWorker {
 
     pub fn with_cf_kv(mut self, cf_kv: Option<CloudflareKvClient>) -> Self {
         self.cf_kv = cf_kv;
+        self
+    }
+
+    pub fn with_github_config(mut self, github_api_base: impl Into<String>) -> Self {
+        let base = github_api_base
+            .into()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.github_api_base = (!base.is_empty()).then_some(base);
+        self
+    }
+
+    pub fn with_github_app(mut self, github_app: Option<Arc<GitHubAppClient>>) -> Self {
+        self.github_app = github_app;
         self
     }
 
@@ -145,7 +169,7 @@ impl BuildWorker {
             }
         };
 
-        let deploy_opts = match (project.project_mode, build.build_target) {
+        let mut deploy_opts = match (project.project_mode, build.build_target) {
             (ProjectMode::Static, BuildTarget::Frontend) => DeployOptions {
                 build_id: Some(build.id),
                 frontend_deploy_prefix: build.artifact_prefix.clone(),
@@ -258,6 +282,9 @@ impl BuildWorker {
             }
             _ => return None,
         };
+
+        deploy_opts.github_api_base = self.github_api_base.as_deref();
+        deploy_opts.github_app = self.github_app.as_deref();
 
         match execute_deployment_with_options(
             &self.store,

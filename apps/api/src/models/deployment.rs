@@ -105,7 +105,36 @@ impl DeploymentStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalStatus {
+    Passed,
+    Failed,
+    Error,
+}
+
+impl EvalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EvalStatus::Passed => "passed",
+            EvalStatus::Failed => "failed",
+            EvalStatus::Error => "error",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, ApiError> {
+        match value.trim().to_lowercase().as_str() {
+            "passed" => Ok(EvalStatus::Passed),
+            "failed" => Ok(EvalStatus::Failed),
+            "error" => Ok(EvalStatus::Error),
+            other => Err(ApiError::Internal(format!(
+                "Invalid deployment eval status in database: '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Deployment {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -115,12 +144,17 @@ pub struct Deployment {
     pub target_type: TargetType,
     pub status: DeploymentStatus,
     pub target_url: Option<String>,
-    #[serde(default)]
     pub frontend_deploy_prefix: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub eval_status: Option<EvalStatus>,
+    #[serde(default)]
+    pub eval_pass_rate: Option<f64>,
+    #[serde(default)]
+    pub eval_summary: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -106,6 +106,37 @@ export interface RepoInspection {
   needs_root_dir_selection: boolean;
   suggested_root_dir: string | null;
   directories: DetectedDirectory[];
+  has_eval_config?: boolean;
+  eval_config_path?: string | null;
+}
+
+export type EvalStatus = 'passed' | 'failed' | 'error';
+
+export interface EvalCaseSummary {
+  name: string;
+  passed: boolean;
+  status_code: number | null;
+  latency_ms: number;
+  reasons: string[];
+}
+
+export interface EvalSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  pass_rate?: number;
+  min_pass_rate: number;
+  cases: EvalCaseSummary[];
+}
+
+export interface EvalErrorSummary {
+  error?: string;
+}
+
+export type EvalSummaryPayload = EvalSummary | EvalErrorSummary;
+
+export function isEvalSummary(value: unknown): value is EvalSummary {
+  return Boolean(value && typeof value === 'object' && 'cases' in value);
 }
 
 export interface Deployment {
@@ -121,6 +152,9 @@ export interface Deployment {
   started_at: string | null;
   finished_at: string | null;
   failure_reason: string | null;
+  eval_status?: EvalStatus | null;
+  eval_pass_rate?: number | null;
+  eval_summary?: EvalSummaryPayload | null;
 }
 
 export interface Build {

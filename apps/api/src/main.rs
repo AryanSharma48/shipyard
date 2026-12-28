@@ -196,6 +196,8 @@ async fn main() {
             Arc::new(runner),
         )
         .with_cf_kv(cf_kv.clone())
+        .with_github_config(state.github_api_base.clone())
+        .with_github_app(state.github_app.clone())
     } else {
         println!("ECR_REPOSITORY_URL not set; using MockContainerRunner");
         BuildWorker::with_adapter(
@@ -204,6 +206,8 @@ async fn main() {
             state.adapter.clone(),
         )
         .with_cf_kv(cf_kv.clone())
+        .with_github_config(state.github_api_base.clone())
+        .with_github_app(state.github_app.clone())
     };
     tokio::spawn(async move {
         loop {

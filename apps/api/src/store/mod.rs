@@ -5,8 +5,8 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
     AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, ComputeUsageEvent,
-    Deployment, DeploymentStatus, EdgeTelemetryRollup, MAX_BUILD_LOG_BYTES, MonthlyComputeTotals,
-    Project, ProjectEnvVar, ProjectUpdate, UserLimit, format_bounded_logs,
+    Deployment, DeploymentStatus, EdgeTelemetryRollup, EvalStatus, MAX_BUILD_LOG_BYTES,
+    MonthlyComputeTotals, Project, ProjectEnvVar, ProjectUpdate, UserLimit, format_bounded_logs,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -106,6 +106,13 @@ pub trait ProjectStore: Send + Sync {
         &self,
         id: Uuid,
         target_url: String,
+    ) -> BoxFuture<'_, Result<Deployment, ApiError>>;
+    fn set_deployment_eval_result(
+        &self,
+        id: Uuid,
+        eval_status: EvalStatus,
+        eval_pass_rate: Option<f64>,
+        eval_summary: Option<serde_json::Value>,
     ) -> BoxFuture<'_, Result<Deployment, ApiError>>;
     fn fail_stale_active_deployments(&self, reason: &str) -> BoxFuture<'_, Result<u64, ApiError>>;
 
@@ -731,6 +738,25 @@ impl ProjectStore for MemoryProjectStore {
                 ApiError::NotFound(format!("Deployment with ID '{id}' not found"))
             })?;
             deployment.target_url = Some(target_url);
+            Ok(deployment.clone())
+        })
+    }
+
+    fn set_deployment_eval_result(
+        &self,
+        id: Uuid,
+        eval_status: EvalStatus,
+        eval_pass_rate: Option<f64>,
+        eval_summary: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<Deployment, ApiError>> {
+        Box::pin(async move {
+            let mut deployments = self.deployments.write().await;
+            let deployment = deployments
+                .get_mut(&id)
+                .ok_or_else(|| ApiError::NotFound(format!("Deployment '{id}' not found")))?;
+            deployment.eval_status = Some(eval_status);
+            deployment.eval_pass_rate = eval_pass_rate;
+            deployment.eval_summary = eval_summary;
             Ok(deployment.clone())
         })
     }

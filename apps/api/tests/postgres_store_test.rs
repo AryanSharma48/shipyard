@@ -239,6 +239,9 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
         started_at: None,
         finished_at: None,
         failure_reason: None,
+        eval_status: None,
+        eval_pass_rate: None,
+        eval_summary: None,
     };
     store.create_deployment(active_dep).await.unwrap();
 
@@ -256,6 +259,9 @@ async fn test_pg_build_and_deployment_lifecycle_and_superseding() {
         started_at: None,
         finished_at: None,
         failure_reason: None,
+        eval_status: None,
+        eval_pass_rate: None,
+        eval_summary: None,
     };
     let conflict_err = store.create_deployment(overlapping).await.unwrap_err();
     assert!(matches!(conflict_err, ApiError::Conflict(_)));
@@ -349,6 +355,9 @@ async fn test_pg_control_plane_restart_durability() {
                 started_at: None,
                 finished_at: None,
                 failure_reason: None,
+                eval_status: None,
+                eval_pass_rate: None,
+                eval_summary: None,
             })
             .await
             .unwrap();

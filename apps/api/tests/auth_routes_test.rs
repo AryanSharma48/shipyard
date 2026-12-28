@@ -665,6 +665,9 @@ async fn admin_access_requests_includes_approved_user_projects_and_status() {
             started_at: Some(now),
             finished_at: Some(now),
             failure_reason: None,
+            eval_status: None,
+            eval_pass_rate: None,
+            eval_summary: None,
         })
         .await
         .unwrap();
