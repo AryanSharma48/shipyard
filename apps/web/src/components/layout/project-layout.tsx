@@ -180,7 +180,7 @@ export function ProjectLayout() {
         </div>
       </div>
 
-      <div className="overflow-x-auto border-b border-border">
+      <div className="overflow-x-auto overflow-y-hidden border-b border-border">
         <nav className="flex min-w-max items-center gap-6" aria-label="Project sections">
           {tabs.map((tab) => (
             <Link
@@ -190,7 +190,7 @@ export function ProjectLayout() {
               aria-current={tab.active ? 'page' : undefined}
               data-state={tab.active ? 'current' : undefined}
               className={cn(
-                '-mb-px whitespace-nowrap border-b-2 pb-2.5 text-sm font-medium transition-colors duration-150',
+                'whitespace-nowrap border-b-2 pb-2.5 text-sm font-medium transition-colors duration-150',
                 tab.active
                   ? 'border-accent text-foreground'
                   : 'border-transparent text-muted hover:text-foreground',

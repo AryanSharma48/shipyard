@@ -1627,9 +1627,10 @@ export function NewProjectPage() {
                       traffic
                     </span>
                     <span className="mt-0.5 block text-muted">
-                      Shipyard runs your HTTP eval cases against the candidate container after
-                      /health passes. Failing evals skip the traffic flip and roll back
-                      automatically.
+                      Shipyard runs LLM-as-a-judge rubrics and RAG groundedness checks against the
+                      candidate container after /health passes, using the BYOK API key env var named
+                      in <code className="font-mono">judge.api_key_env</code>. Failing evals skip
+                      the traffic flip and roll back automatically.
                     </span>
                   </span>
                 </label>

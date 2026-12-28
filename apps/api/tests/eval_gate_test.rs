@@ -582,3 +582,118 @@ async fn manual_deploy_route_wires_eval_gate_from_configured_github_base() {
     github_server.abort();
     kv_server.abort();
 }
+
+#[tokio::test]
+async fn llm_judge_and_rag_eval_uses_project_byok_env_var_and_records_scores() {
+    let judge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let judge_addr = judge_listener.local_addr().unwrap();
+    let judge_router = Router::new().route(
+        "/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"score": 0.95, "reason": "Answer is grounded in the context."}"#
+                    }
+                }]
+            }))
+        }),
+    );
+    let judge_server = tokio::spawn(async move {
+        let _ = axum::serve(judge_listener, judge_router).await;
+    });
+    let judge_base = format!("http://{judge_addr}");
+
+    let (candidate_url, candidate_server) = spawn_candidate().await;
+    let eval_json = serde_json::json!({
+        "min_pass_rate": 1.0,
+        "judge": {
+            "api_key_env": "CUSTOM_JUDGE_KEY",
+            "base_url": judge_base,
+            "model": "gpt-4o-mini",
+            "min_score": 0.8
+        },
+        "cases": [
+            {
+                "name": "Status groundedness",
+                "method": "GET",
+                "path": "/api/status",
+                "response_path": "status",
+                "expect_criteria": "Reports ok status",
+                "context": "Service status is ok."
+            }
+        ]
+    })
+    .to_string();
+
+    let mut files = HashMap::new();
+    files.insert(
+        "shipyard.eval.json".to_string(),
+        (StatusCode::OK, eval_json),
+    );
+    let (github_url, _seen, github_server) = spawn_mock_github(files).await;
+    let (kv, _kv_map, kv_server) = spawn_mock_kv().await;
+
+    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
+    let project = store.create_project(make_project("eval-ai")).await.unwrap();
+    let adapter: Arc<dyn RuntimeAdapter> = Arc::new(EvalTestAdapter::new(candidate_url.clone()));
+
+    // 1. Without CUSTOM_JUDGE_KEY set in project env vars, gate fails cleanly with EvalStatus::Error.
+    let missing_key_dep = execute_deployment_with_options(
+        &store,
+        &adapter,
+        project.id,
+        "sha-missing-key",
+        DeployOptions {
+            cf_kv: Some(&kv),
+            github_api_base: Some(&github_url),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_key_dep.status, DeploymentStatus::Failed);
+    assert_eq!(missing_key_dep.eval_status, Some(EvalStatus::Error));
+    assert!(
+        missing_key_dep
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("CUSTOM_JUDGE_KEY"))
+    );
+    assert!(kv.get_route("eval-ai").await.unwrap().is_none());
+
+    // 2. After adding CUSTOM_JUDGE_KEY to project env vars, judge runs and promotes release.
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("CUSTOM_JUDGE_KEY".to_string(), "sk-test-byok".to_string());
+    store
+        .upsert_env_vars(project.id, "production", &vars)
+        .await
+        .unwrap();
+
+    let passed_dep = execute_deployment_with_options(
+        &store,
+        &adapter,
+        project.id,
+        "sha-ai-pass",
+        DeployOptions {
+            cf_kv: Some(&kv),
+            github_api_base: Some(&github_url),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(passed_dep.status, DeploymentStatus::Healthy);
+    assert_eq!(passed_dep.eval_status, Some(EvalStatus::Passed));
+    assert_eq!(passed_dep.eval_pass_rate, Some(1.0));
+    let summary = passed_dep.eval_summary.as_ref().unwrap();
+    assert_eq!(summary["avg_score"], 0.95);
+    assert_eq!(summary["judge_model"], "gpt-4o-mini");
+    assert_eq!(summary["cases"][0]["score"], 0.95);
+    assert!(kv.get_route("eval-ai").await.unwrap().is_some());
+
+    judge_server.abort();
+    candidate_server.abort();
+    github_server.abort();
+    kv_server.abort();
+}

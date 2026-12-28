@@ -424,6 +424,10 @@ export function ProjectDeploymentsPage() {
                     {evalDetailPercent(selected.eval_pass_rate)} pass rate ·{' '}
                     {selectedEvalSummary.passed}/{selectedEvalSummary.total} cases · min{' '}
                     {Math.round(selectedEvalSummary.min_pass_rate * 100)}%
+                    {typeof selectedEvalSummary.avg_score === 'number' && (
+                      <> · avg score {selectedEvalSummary.avg_score.toFixed(2)}</>
+                    )}
+                    {selectedEvalSummary.judge_model && <> · {selectedEvalSummary.judge_model}</>}
                   </p>
                 )}
               </div>
@@ -439,6 +443,9 @@ export function ProjectDeploymentsPage() {
                         <th scope="col" className="px-3 py-2 font-medium">
                           Result
                         </th>
+                        <th scope="col" className="px-3 py-2 text-right font-medium">
+                          Score
+                        </th>
                         <th scope="col" className="px-3 py-2 font-medium">
                           HTTP status
                         </th>
@@ -446,7 +453,7 @@ export function ProjectDeploymentsPage() {
                           Latency (ms)
                         </th>
                         <th scope="col" className="px-3 py-2 font-medium">
-                          Reasons
+                          Judge / reasons
                         </th>
                       </tr>
                     </thead>
@@ -464,6 +471,9 @@ export function ProjectDeploymentsPage() {
                               {ca.passed ? 'Passed' : 'Failed'}
                             </span>
                           </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-foreground">
+                            {typeof ca.score === 'number' ? ca.score.toFixed(2) : '—'}
+                          </td>
                           <td className="px-3 py-2 font-mono tabular-nums text-foreground">
                             {ca.status_code ?? '—'}
                           </td>
@@ -471,7 +481,9 @@ export function ProjectDeploymentsPage() {
                             {ca.latency_ms}
                           </td>
                           <td className="px-3 py-2 leading-relaxed text-muted">
-                            {ca.reasons.length > 0 ? ca.reasons.join('; ') : '—'}
+                            {ca.reasons.length > 0
+                              ? ca.reasons.join('; ')
+                              : ca.judge_reason || '—'}
                           </td>
                         </tr>
                       ))}

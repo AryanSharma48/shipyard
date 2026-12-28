@@ -118,6 +118,8 @@ export interface EvalCaseSummary {
   status_code: number | null;
   latency_ms: number;
   reasons: string[];
+  score?: number | null;
+  judge_reason?: string | null;
 }
 
 export interface EvalSummary {
@@ -126,6 +128,8 @@ export interface EvalSummary {
   failed: number;
   pass_rate?: number;
   min_pass_rate: number;
+  avg_score?: number | null;
+  judge_model?: string | null;
   cases: EvalCaseSummary[];
 }
 

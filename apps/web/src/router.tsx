@@ -99,17 +99,6 @@ const loginRoute = createRoute({
   component: LoginPage,
 });
 
-const evalsRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: '/evals',
-  beforeLoad: () => {
-    if (isMaintenanceMode()) {
-      throw redirect({ to: '/503', replace: true });
-    }
-  },
-  component: withSuspense(EvalsPage),
-});
-
 const authCallbackRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/auth/callback',
@@ -144,6 +133,12 @@ const dashboardRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/dashboard',
   component: withSuspense(DashboardPage),
+});
+
+const evalsRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: '/evals',
+  component: withSuspense(EvalsPage),
 });
 
 const adminRoute = createRoute({
@@ -255,13 +250,13 @@ const unavailableRoute = createRoute({
 const routeTree = rootRoute.addChildren([
   indexRoute,
   loginRoute,
-  evalsRoute,
   authCallbackRoute,
   forbiddenRoute,
   serverErrorRoute,
   unavailableRoute,
   authLayoutRoute.addChildren([
     dashboardRoute,
+    evalsRoute,
     adminRoute,
     newProjectRoute,
     projectLayoutRoute.addChildren([

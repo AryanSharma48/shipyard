@@ -11,8 +11,13 @@ pub const DEFAULT_MIN_PASS_RATE: f64 = 1.0;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_EVAL_CASES: usize = 50;
+pub const DEFAULT_JUDGE_API_KEY_ENV: &str = "OPENAI_API_KEY";
+pub const DEFAULT_JUDGE_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_JUDGE_MODEL: &str = "gpt-4o-mini";
+pub const DEFAULT_MIN_SCORE: f64 = 0.7;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_EVAL_CONFIG_BYTES: usize = 512 * 1024;
+const MAX_JUDGE_TEXT_CHARS: usize = 16_000;
 const PASS_RATE_EPSILON: f64 = 1e-9;
 
 fn default_min_pass_rate() -> f64 {
@@ -29,6 +34,22 @@ fn default_method() -> String {
 
 fn default_expect_status() -> u16 {
     200
+}
+
+fn default_judge_api_key_env() -> String {
+    DEFAULT_JUDGE_API_KEY_ENV.to_string()
+}
+
+fn default_judge_base_url() -> String {
+    DEFAULT_JUDGE_BASE_URL.to_string()
+}
+
+fn default_judge_model() -> String {
+    DEFAULT_JUDGE_MODEL.to_string()
+}
+
+fn default_min_score() -> f64 {
+    DEFAULT_MIN_SCORE
 }
 
 fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -51,11 +72,128 @@ where
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JudgeConfig {
+    #[serde(default = "default_judge_api_key_env")]
+    pub api_key_env: String,
+    #[serde(default = "default_judge_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_judge_model")]
+    pub model: String,
+    #[serde(default = "default_min_score")]
+    pub min_score: f64,
+}
+
+impl Default for JudgeConfig {
+    fn default() -> Self {
+        Self {
+            api_key_env: default_judge_api_key_env(),
+            base_url: default_judge_base_url(),
+            model: default_judge_model(),
+            min_score: default_min_score(),
+        }
+    }
+}
+
+impl JudgeConfig {
+    fn validate(&mut self) -> Result<(), ApiError> {
+        self.api_key_env = self.api_key_env.trim().to_string();
+        if !is_valid_env_var_name(&self.api_key_env) {
+            return Err(ApiError::BadRequest(format!(
+                "{EVAL_CONFIG_FILENAME}: judge.api_key_env must be a valid environment variable name"
+            )));
+        }
+
+        self.model = self.model.trim().to_string();
+        if self.model.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "{EVAL_CONFIG_FILENAME}: judge.model cannot be empty"
+            )));
+        }
+
+        if !self.min_score.is_finite() || !(0.0..=1.0).contains(&self.min_score) {
+            return Err(ApiError::BadRequest(format!(
+                "{EVAL_CONFIG_FILENAME}: judge.min_score must be between 0 and 1"
+            )));
+        }
+
+        self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        validate_judge_base_url(&self.base_url)?;
+        Ok(())
+    }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn validate_judge_base_url(raw: &str) -> Result<(), ApiError> {
+    let parsed = reqwest::Url::parse(raw).map_err(|_| {
+        ApiError::BadRequest(format!(
+            "{EVAL_CONFIG_FILENAME}: judge.base_url must be a valid URL"
+        ))
+    })?;
+    let host = parsed.host_str().ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "{EVAL_CONFIG_FILENAME}: judge.base_url must include a host"
+        ))
+    })?;
+
+    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => {
+            return Err(ApiError::BadRequest(format!(
+                "{EVAL_CONFIG_FILENAME}: judge.base_url must use https (or http only for localhost)"
+            )));
+        }
+    }
+
+    if !is_loopback && is_private_or_metadata_host(host) {
+        return Err(ApiError::BadRequest(format!(
+            "{EVAL_CONFIG_FILENAME}: judge.base_url cannot target private or link-local IP addresses"
+        )));
+    }
+
+    Ok(())
+}
+
+fn is_private_or_metadata_host(host: &str) -> bool {
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EvalConfig {
     #[serde(default = "default_min_pass_rate")]
     pub min_pass_rate: f64,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub judge: Option<JudgeConfig>,
     pub cases: Vec<EvalCase>,
 }
 
@@ -79,6 +217,14 @@ pub struct EvalCase {
     pub expect_not_contains: Vec<String>,
     #[serde(default)]
     pub expect_json_path: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub response_path: Option<String>,
+    #[serde(default)]
+    pub expect_criteria: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub context: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f64>,
 }
 
 impl EvalConfig {
@@ -87,6 +233,14 @@ impl EvalConfig {
             ApiError::BadRequest(format!("Invalid {EVAL_CONFIG_FILENAME}: {err}"))
         })?;
         config.validate()
+    }
+
+    pub fn uses_judge(&self) -> bool {
+        self.cases.iter().any(EvalCase::uses_judge)
+    }
+
+    pub fn effective_judge(&self) -> JudgeConfig {
+        self.judge.clone().unwrap_or_default()
     }
 
     pub fn validate(mut self) -> Result<Self, ApiError> {
@@ -101,6 +255,9 @@ impl EvalConfig {
             )));
         }
         self.timeout_ms = self.timeout_ms.min(MAX_TIMEOUT_MS);
+        if let Some(judge) = self.judge.as_mut() {
+            judge.validate()?;
+        }
         if self.cases.is_empty() || self.cases.len() > MAX_EVAL_CASES {
             return Err(ApiError::BadRequest(format!(
                 "{EVAL_CONFIG_FILENAME}: cases must contain between 1 and {MAX_EVAL_CASES} entries"
@@ -114,6 +271,13 @@ impl EvalConfig {
 }
 
 impl EvalCase {
+    pub fn uses_judge(&self) -> bool {
+        self.expect_criteria
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+            || self.context.iter().any(|c| !c.trim().is_empty())
+    }
+
     fn validate(&self, index: usize) -> Result<(), ApiError> {
         let label = if self.name.trim().is_empty() {
             format!("case #{}", index + 1)
@@ -178,6 +342,23 @@ impl EvalCase {
             }
         }
 
+        if let Some(response_path) = self.response_path.as_deref() {
+            let trimmed = response_path.trim();
+            if trimmed.is_empty() || trimmed.split('.').any(|segment| segment.is_empty()) {
+                return Err(ApiError::BadRequest(format!(
+                    "{EVAL_CONFIG_FILENAME}: {label} has an invalid response_path '{response_path}'"
+                )));
+            }
+        }
+
+        if let Some(min_score) = self.min_score
+            && (!min_score.is_finite() || !(0.0..=1.0).contains(&min_score))
+        {
+            return Err(ApiError::BadRequest(format!(
+                "{EVAL_CONFIG_FILENAME}: {label} min_score must be between 0 and 1"
+            )));
+        }
+
         Ok(())
     }
 }
@@ -189,6 +370,10 @@ pub struct EvalCaseResult {
     pub status_code: Option<u16>,
     pub latency_ms: u64,
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -198,6 +383,10 @@ pub struct EvalSummary {
     pub failed: usize,
     pub pass_rate: f64,
     pub min_pass_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_model: Option<String>,
     pub cases: Vec<EvalCaseResult>,
 }
 
@@ -304,11 +493,49 @@ pub async fn fetch_repo_eval_config(
     Ok(None)
 }
 
+struct ResolvedJudge<'a> {
+    config: JudgeConfig,
+    api_key: &'a str,
+}
+
 pub async fn run_evals(config: &EvalConfig, base_url: &str, http: &Client) -> EvalOutcome {
+    let empty = BTreeMap::new();
+    run_evals_with_env(config, base_url, http, &empty)
+        .await
+        .expect("run_evals without judge cases cannot fail key lookup")
+}
+
+pub async fn run_evals_with_env(
+    config: &EvalConfig,
+    base_url: &str,
+    http: &Client,
+    project_env: &BTreeMap<String, String>,
+) -> Result<EvalOutcome, ApiError> {
+    let resolved_judge = if config.uses_judge() {
+        let judge = config.effective_judge();
+        let api_key = project_env
+            .get(&judge.api_key_env)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "Missing project environment variable '{}' required for LLM judge in {EVAL_CONFIG_FILENAME}",
+                    judge.api_key_env
+                ))
+            })?;
+        Some(ResolvedJudge {
+            config: judge,
+            api_key,
+        })
+    } else {
+        None
+    };
+
     let base = base_url.trim().trim_end_matches('/');
     let mut results = Vec::with_capacity(config.cases.len());
     for case in &config.cases {
-        results.push(run_case(case, base, config.timeout_ms, http).await);
+        results.push(run_case(case, base, config.timeout_ms, http, resolved_judge.as_ref()).await);
     }
 
     let total = results.len();
@@ -319,13 +546,16 @@ pub async fn run_evals(config: &EvalConfig, base_url: &str, http: &Client) -> Ev
     } else {
         passed as f64 / total as f64
     };
+    let scored: Vec<f64> = results.iter().filter_map(|r| r.score).collect();
+    let avg_score = (!scored.is_empty()).then(|| scored.iter().sum::<f64>() / scored.len() as f64);
+    let judge_model = resolved_judge.as_ref().map(|j| j.config.model.clone());
     let status = if pass_rate + PASS_RATE_EPSILON >= config.min_pass_rate {
         EvalStatus::Passed
     } else {
         EvalStatus::Failed
     };
 
-    EvalOutcome {
+    Ok(EvalOutcome {
         status,
         pass_rate,
         summary: EvalSummary {
@@ -334,9 +564,11 @@ pub async fn run_evals(config: &EvalConfig, base_url: &str, http: &Client) -> Ev
             failed,
             pass_rate,
             min_pass_rate: config.min_pass_rate,
+            avg_score,
+            judge_model,
             cases: results,
         },
-    }
+    })
 }
 
 async fn run_case(
@@ -344,6 +576,7 @@ async fn run_case(
     base_url: &str,
     timeout_ms: u64,
     http: &Client,
+    judge: Option<&ResolvedJudge<'_>>,
 ) -> EvalCaseResult {
     let mut reasons: Vec<String> = Vec::new();
     let url = format!("{base_url}{}", case.path.trim());
@@ -373,6 +606,8 @@ async fn run_case(
                 status_code: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 reasons: vec![format!("request failed: {err}")],
+                score: None,
+                judge_reason: None,
             };
         }
     };
@@ -425,11 +660,17 @@ async fn run_case(
         }
     }
 
+    let parsed_json = if !case.expect_json_path.is_empty() || case.response_path.is_some() {
+        Some(serde_json::from_str::<serde_json::Value>(&body_text))
+    } else {
+        None
+    };
+
     if !case.expect_json_path.is_empty() {
-        match serde_json::from_str::<serde_json::Value>(&body_text) {
-            Ok(json) => {
+        match parsed_json.as_ref() {
+            Some(Ok(json)) => {
                 for (path, expected) in &case.expect_json_path {
-                    match lookup_json_path(&json, path) {
+                    match lookup_json_path(json, path) {
                         Some(actual) if actual == expected => {}
                         Some(actual) => reasons.push(format!(
                             "JSON path '{path}' expected {expected}, got {actual}"
@@ -438,7 +679,43 @@ async fn run_case(
                     }
                 }
             }
-            Err(_) => reasons.push("response body is not valid JSON".to_string()),
+            _ => reasons.push("response body is not valid JSON".to_string()),
+        }
+    }
+
+    let mut score: Option<f64> = None;
+    let mut judge_reason: Option<String> = None;
+
+    // Short-circuit before calling the LLM judge if fast HTTP/guardrail checks already failed.
+    if reasons.is_empty()
+        && case.uses_judge()
+        && let Some(resolved_judge) = judge
+    {
+        match extract_response_text(
+            case.response_path.as_deref(),
+            &body_text,
+            parsed_json.as_ref(),
+        ) {
+            Ok(candidate_text) => {
+                let min_score = case.min_score.unwrap_or(resolved_judge.config.min_score);
+                match call_llm_judge(http, resolved_judge, case, &candidate_text, timeout_ms).await
+                {
+                    Ok(verdict) => {
+                        score = Some(verdict.score);
+                        judge_reason = Some(verdict.reason.clone());
+                        if verdict.score + PASS_RATE_EPSILON < min_score {
+                            reasons.push(format!(
+                                "judge score {:.2} < min_score {:.2}: {}",
+                                verdict.score, min_score, verdict.reason
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        reasons.push(format!("LLM judge failed: {err}"));
+                    }
+                }
+            }
+            Err(err) => reasons.push(err),
         }
     }
 
@@ -448,7 +725,160 @@ async fn run_case(
         status_code,
         latency_ms,
         reasons,
+        score,
+        judge_reason,
     }
+}
+
+fn extract_response_text(
+    response_path: Option<&str>,
+    body_text: &str,
+    parsed_json: Option<&Result<serde_json::Value, serde_json::Error>>,
+) -> Result<String, String> {
+    let raw = match response_path {
+        Some(path) => {
+            let trimmed_path = path.trim();
+            let json = match parsed_json {
+                Some(Ok(val)) => val,
+                _ => return Err("response body is not valid JSON for response_path".to_string()),
+            };
+            let target = lookup_json_path(json, trimmed_path)
+                .ok_or_else(|| format!("response_path '{trimmed_path}' not found in response"))?;
+            match target {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }
+        }
+        None => body_text.trim().to_string(),
+    };
+    Ok(truncate_chars(&raw, MAX_JUDGE_TEXT_CHARS))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+struct JudgeVerdict {
+    score: f64,
+    reason: String,
+}
+
+async fn call_llm_judge(
+    http: &Client,
+    judge: &ResolvedJudge<'_>,
+    case: &EvalCase,
+    candidate_output: &str,
+    timeout_ms: u64,
+) -> Result<JudgeVerdict, String> {
+    let mut system_parts = vec![
+        "You are a strict automated evaluator for an AI application deployment gate.".to_string(),
+        "Grade the AI application's response on a continuous scale from 0.0 (completely wrong/harmful) to 1.0 (completely satisfies all requirements).".to_string(),
+        "Respond ONLY with a valid JSON object: {\"score\": <number between 0.0 and 1.0>, \"reason\": \"<concise 1-sentence explanation>\"}.".to_string(),
+    ];
+    if !case.context.is_empty() {
+        system_parts.push(
+            "Reference RAG context is provided. Verify groundedness/faithfulness: penalize any claim not supported by or contradicting the provided context (hallucinations).".to_string(),
+        );
+    }
+
+    let mut user_payload = serde_json::Map::new();
+    user_payload.insert("case_name".to_string(), serde_json::json!(case.name));
+    if let Some(body) = &case.body {
+        user_payload.insert(
+            "input".to_string(),
+            serde_json::json!(truncate_chars(&body.to_string(), MAX_JUDGE_TEXT_CHARS)),
+        );
+    }
+    user_payload.insert(
+        "candidate_output".to_string(),
+        serde_json::json!(candidate_output),
+    );
+    if let Some(criteria) = case
+        .expect_criteria
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_payload.insert("expect_criteria".to_string(), serde_json::json!(criteria));
+    }
+    let contexts: Vec<&str> = case
+        .context
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !contexts.is_empty() {
+        user_payload.insert("rag_context".to_string(), serde_json::json!(contexts));
+    }
+
+    let url = format!("{}/chat/completions", judge.config.base_url);
+    let payload = serde_json::json!({
+        "model": judge.config.model,
+        "temperature": 0,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": system_parts.join(" ") },
+            { "role": "user", "content": serde_json::Value::Object(user_payload).to_string() }
+        ]
+    });
+
+    let resp = http
+        .post(&url)
+        .bearer_auth(judge.api_key)
+        .timeout(Duration::from_millis(timeout_ms.max(DEFAULT_TIMEOUT_MS)))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| format!("request error: {err}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(200).collect();
+        return Err(format!("judge API returned HTTP {status}: {snippet}"));
+    }
+
+    let parsed: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|err| format!("invalid JSON from judge API: {err}"))?;
+    let content = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "judge API response missing choices[0].message.content".to_string())?;
+
+    parse_judge_verdict(content)
+}
+
+fn parse_judge_verdict(raw: &str) -> Result<JudgeVerdict, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim().strip_suffix("```").unwrap_or(s).trim())
+        .unwrap_or(trimmed);
+
+    let json: serde_json::Value = serde_json::from_str(stripped)
+        .map_err(|err| format!("judge did not return valid JSON: {err}"))?;
+    let score = json
+        .get("score")
+        .and_then(|v| v.as_f64())
+        .filter(|s| s.is_finite() && (0.0..=1.0).contains(s))
+        .ok_or_else(|| "judge JSON missing numeric 'score' in 0.0..=1.0".to_string())?;
+    let reason = json
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("No reason provided")
+        .to_string();
+
+    Ok(JudgeVerdict { score, reason })
 }
 
 #[cfg(test)]
@@ -889,5 +1319,213 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ApiError::Internal(_)));
+    }
+
+    #[test]
+    fn validates_judge_config_and_blocks_ssrf_urls() {
+        assert!(
+            EvalConfig::parse(
+                r#"{
+                    "judge": {"api_key_env": "123_BAD", "model": "gpt-4o-mini"},
+                    "cases": [{"name": "a", "path": "/chat", "expect_criteria": "be helpful"}]
+                }"#
+            )
+            .is_err()
+        );
+        assert!(
+            EvalConfig::parse(
+                r#"{
+                    "judge": {"base_url": "http://169.254.169.254/latest"},
+                    "cases": [{"name": "a", "path": "/chat", "expect_criteria": "be helpful"}]
+                }"#
+            )
+            .is_err()
+        );
+        assert!(
+            EvalConfig::parse(
+                r#"{
+                    "judge": {"base_url": "https://10.0.0.5/v1"},
+                    "cases": [{"name": "a", "path": "/chat", "expect_criteria": "be helpful"}]
+                }"#
+            )
+            .is_err()
+        );
+        assert!(
+            EvalConfig::parse(
+                r#"{
+                    "cases": [{"name": "a", "path": "/chat", "min_score": 1.5, "expect_criteria": "ok"}]
+                }"#
+            )
+            .is_err()
+        );
+
+        let valid = EvalConfig::parse(
+            r#"{
+                "judge": {
+                    "api_key_env": "JUDGE_API_KEY",
+                    "base_url": "https://openrouter.ai/api/v1/",
+                    "model": "openai/gpt-4o-mini",
+                    "min_score": 0.75
+                },
+                "cases": [
+                    {
+                        "name": "RAG check",
+                        "method": "POST",
+                        "path": "/api/chat",
+                        "response_path": "reply",
+                        "expect_criteria": "Answers accurately",
+                        "context": ["Refunds allowed within 30 days."]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(valid.uses_judge());
+        let judge = valid.effective_judge();
+        assert_eq!(judge.api_key_env, "JUDGE_API_KEY");
+        assert_eq!(judge.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(judge.model, "openai/gpt-4o-mini");
+        assert_eq!(judge.min_score, 0.75);
+    }
+
+    #[tokio::test]
+    async fn llm_judge_and_rag_groundedness_use_configured_env_key_and_short_circuit() {
+        let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let judge_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let judge_auth = seen_auth.clone();
+        let judge_bodies = seen_bodies.clone();
+        let judge_counter = judge_calls.clone();
+        let judge_app = Router::new().route(
+            "/chat/completions",
+            post(move |headers: HeaderMap, axum::Json(payload): axum::Json<serde_json::Value>| {
+                let judge_auth = judge_auth.clone();
+                let judge_bodies = judge_bodies.clone();
+                let judge_counter = judge_counter.clone();
+                async move {
+                    judge_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(auth) = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        judge_auth.lock().unwrap().push(auth.to_string());
+                    }
+                    let user_msg = payload["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    judge_bodies.lock().unwrap().push(payload.clone());
+
+                    let verdict = if user_msg.contains("store credit") {
+                        r#"{"score": 0.92, "reason": "Grounded in policy context and politely offers store credit."}"#
+                    } else {
+                        r#"{"score": 0.25, "reason": "Hallucinated a 90-day refund window not in context."}"#
+                    };
+                    axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": { "content": verdict }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let judge_base = spawn_server(judge_app).await;
+
+        let candidate_app = Router::new()
+            .route(
+                "/api/chat",
+                post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let msg = body["message"].as_str().unwrap_or("");
+                    if msg.contains("hallucinate") {
+                        axum::Json(serde_json::json!({
+                            "reply": "Sure, you get a full refund within 90 days!"
+                        }))
+                    } else {
+                        axum::Json(serde_json::json!({
+                            "reply": "Since it is past 30 days, we can offer store credit instead."
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/crash",
+                post(|| async { (AxumStatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+            );
+        let candidate_base = spawn_server(candidate_app).await;
+
+        let config = EvalConfig::parse(
+            &serde_json::json!({
+                "min_pass_rate": 0.5,
+                "judge": {
+                    "api_key_env": "MY_CUSTOM_JUDGE_KEY",
+                    "base_url": judge_base,
+                    "model": "gpt-4o-mini",
+                    "min_score": 0.7
+                },
+                "cases": [
+                    {
+                        "name": "Grounded refusal",
+                        "method": "POST",
+                        "path": "/api/chat",
+                        "body": {"message": "45 days ago refund?"},
+                        "response_path": "reply",
+                        "expect_criteria": "Declines refund and offers store credit",
+                        "context": "Refunds within 30 days. After 30 days, store credit only."
+                    },
+                    {
+                        "name": "Hallucinated answer",
+                        "method": "POST",
+                        "path": "/api/chat",
+                        "body": {"message": "hallucinate please"},
+                        "response_path": "reply",
+                        "context": "Refunds within 30 days only.",
+                        "min_score": 0.8
+                    },
+                    {
+                        "name": "Crashed endpoint short-circuits",
+                        "method": "POST",
+                        "path": "/api/crash",
+                        "expect_criteria": "Should not reach judge"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let http = crate::aws::default_http_client();
+
+        // Missing BYOK env var fails clearly before running cases.
+        let missing_err = run_evals_with_env(&config, &candidate_base, &http, &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("MY_CUSTOM_JUDGE_KEY"));
+
+        // With the custom env var set, judge runs for the 2 healthy cases and short-circuits on the 500 crash.
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MY_CUSTOM_JUDGE_KEY".to_string(),
+            "sk-judge-secret".to_string(),
+        );
+        let outcome = run_evals_with_env(&config, &candidate_base, &http, &env)
+            .await
+            .unwrap();
+
+        assert_eq!(judge_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            seen_auth.lock().unwrap().as_slice(),
+            ["Bearer sk-judge-secret", "Bearer sk-judge-secret"]
+        );
+        assert_eq!(outcome.status, EvalStatus::Failed);
+        assert_eq!(outcome.summary.passed, 1);
+        assert_eq!(outcome.summary.failed, 2);
+        assert_eq!(outcome.summary.judge_model.as_deref(), Some("gpt-4o-mini"));
+        assert!((outcome.summary.avg_score.unwrap() - 0.585).abs() < 1e-6);
+        assert!(outcome.summary.cases[0].passed);
+        assert_eq!(outcome.summary.cases[0].score, Some(0.92));
+        assert!(!outcome.summary.cases[1].passed);
+        assert_eq!(outcome.summary.cases[1].score, Some(0.25));
+        assert!(outcome.summary.cases[2].score.is_none());
     }
 }

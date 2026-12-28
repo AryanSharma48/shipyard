@@ -86,6 +86,8 @@ const PASSED_DEPLOYMENT: Deployment = {
     failed: 0,
     pass_rate: 1,
     min_pass_rate: 0.8,
+    avg_score: 0.91,
+    judge_model: 'gpt-4o-mini',
     cases: [
       {
         name: 'Health returns ok JSON',
@@ -93,6 +95,8 @@ const PASSED_DEPLOYMENT: Deployment = {
         status_code: 200,
         latency_ms: 12,
         reasons: [],
+        score: 0.92,
+        judge_reason: 'Grounded in policy context and politely offers store credit.',
       },
       {
         name: 'Search responds',
@@ -100,6 +104,8 @@ const PASSED_DEPLOYMENT: Deployment = {
         status_code: 200,
         latency_ms: 44,
         reasons: [],
+        score: 0.9,
+        judge_reason: 'Concise and accurate.',
       },
     ],
   },
@@ -150,39 +156,22 @@ describe('EvalsPage', () => {
     useAuthStore.getState().clearCredentials();
   });
 
-  it('renders docs, the shipyard.eval.json template, field reference, and deploy CTA', () => {
-    useAuthStore.getState().clearCredentials();
+  it('renders RAG & LLM-as-a-judge docs, syntax-highlighted template, field reference, and deploy CTAs', () => {
     render(<EvalsPage />);
 
     expect(
       screen.getByRole('heading', { name: 'Eval-gated rollouts', level: 1 }),
     ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'AI RAG & LLM-as-a-Judge' })).toBeInTheDocument();
     expect(screen.getByText('Run shipyard.eval.json')).toBeInTheDocument();
-    expect(screen.getByText(/"min_pass_rate": 0\.8/)).toBeInTheDocument();
+    expect(screen.getByText('"min_pass_rate"')).toBeInTheDocument();
+    expect(screen.getByText('0.8')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy JSON' })).toBeInTheDocument();
 
     const fieldTable = screen.getByRole('table');
-    expect(within(fieldTable).getByText('expect_json_path')).toBeInTheDocument();
-    expect(within(fieldTable).getByText('min_pass_rate')).toBeInTheDocument();
-    expect(within(fieldTable).getByText('expect_not_contains')).toBeInTheDocument();
-
-    const ctas = screen.getAllByRole('link', { name: 'Deploy with Evals' });
-    expect(ctas.length).toBeGreaterThan(0);
-    for (const cta of ctas) {
-      const href = decodeURIComponent(cta.getAttribute('href') ?? '');
-      expect(href).toContain('/projects/new?evals=1');
-      expect(href.startsWith('/login?redirect=')).toBe(true);
-    }
-  });
-
-  it('links authenticated deploy CTAs straight to /projects/new with evals enabled', () => {
-    useAuthStore.getState().setCredentials('token', {
-      github_id: 1,
-      username: 'aryan',
-      avatar_url: null,
-      email: null,
-    });
-    render(<EvalsPage />);
+    expect(within(fieldTable).getByText('judge.api_key_env')).toBeInTheDocument();
+    expect(within(fieldTable).getByText('cases[].expect_criteria')).toBeInTheDocument();
+    expect(within(fieldTable).getByText('cases[].context')).toBeInTheDocument();
 
     const ctas = screen.getAllByRole('link', { name: 'Deploy with Evals' });
     expect(ctas.length).toBeGreaterThan(0);
@@ -293,6 +282,12 @@ describe('ProjectDeploymentsPage evals telemetry', () => {
     expect(screen.getByText('Rollouts blocked').parentElement).toHaveTextContent('1');
 
     expect(screen.getByRole('heading', { name: 'Eval gate telemetry' })).toBeInTheDocument();
+    expect(screen.getByText(/avg score 0\.91/)).toBeInTheDocument();
+    expect(screen.getByText(/gpt-4o-mini/)).toBeInTheDocument();
+    expect(screen.getByText('0.92')).toBeInTheDocument();
+    expect(
+      screen.getByText('Grounded in policy context and politely offers store credit.'),
+    ).toBeInTheDocument();
     expect(screen.getByText('Health returns ok JSON')).toBeInTheDocument();
     expect(screen.getByText('Search responds')).toBeInTheDocument();
 

@@ -605,7 +605,27 @@ async fn evaluate_eval_gate(
         return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
     };
 
-    let outcome = eval_runner::run_evals(&config, &base_url, &http).await;
+    let project_env: std::collections::BTreeMap<String, String> = if config.uses_judge() {
+        match store.list_env_vars(deployment.project_id, env_name).await {
+            Ok(vars) => vars.into_iter().map(|v| (v.key, v.value)).collect(),
+            Err(err) => {
+                let message = format!("failed to load project env vars for eval judge: {err}");
+                persist_eval_error(store, deployment.id, &message).await;
+                return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+            }
+        }
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let outcome =
+        match eval_runner::run_evals_with_env(&config, &base_url, &http, &project_env).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                persist_eval_error(store, deployment.id, &err.to_string()).await;
+                return EvalGateDecision::Blocked(format!("Eval gate error: {err}"));
+            }
+        };
     let summary_json = serde_json::to_value(&outcome.summary).ok();
     if let Err(err) = store
         .set_deployment_eval_result(
