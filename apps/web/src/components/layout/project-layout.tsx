@@ -64,7 +64,7 @@ export function ProjectLayout() {
 
   const copyLiveUrl = () => {
     if (!project) return;
-    navigator.clipboard.writeText(api.appUrl(project.name));
+    navigator.clipboard.writeText(api.appUrl(project));
     toast.success('Live proxy URL copied.');
   };
 
@@ -169,7 +169,7 @@ export function ProjectLayout() {
               Copy URL
             </Button>
             <a
-              href={api.appUrl(project.name)}
+              href={api.appUrl(project)}
               target="_blank"
               rel="noreferrer"
               className={buttonVariants({ variant: 'secondary', size: 'sm' })}

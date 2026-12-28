@@ -262,13 +262,19 @@ const APP_DOMAIN = (import.meta.env.VITE_SHIPYARD_APP_DOMAIN ?? '')
   .replace(/\/+$/, '')
   .toLowerCase();
 
-export function formatAppUrl(projectRef: string, appDomain = APP_DOMAIN): string {
+export type AppUrlTarget = string | { name: string; subdomain?: string | null };
+
+export function formatAppUrl(projectRef: AppUrlTarget, appDomain = APP_DOMAIN): string {
+  const raw =
+    typeof projectRef === 'string'
+      ? projectRef
+      : projectRef.subdomain?.trim() || projectRef.name;
   const slug =
-    projectRef
+    raw
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || encodeURIComponent(projectRef);
+      .replace(/^-|-$/g, '') || encodeURIComponent(raw);
   const domain = appDomain
     .trim()
     .replace(/^https?:\/\//i, '')
@@ -421,5 +427,5 @@ export const api = {
     ).data,
   getUsage: async () => (await apiClient.get<UsageResponse>('/usage')).data,
 
-  appUrl: (projectRef: string) => formatAppUrl(projectRef),
+  appUrl: (projectRef: AppUrlTarget) => formatAppUrl(projectRef),
 };

@@ -73,12 +73,6 @@ export function DashboardPage() {
   const ariaSort = (key: SortKey) =>
     sort?.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined;
 
-  const newProjectLink = (
-    <Link to="/projects/new" className={buttonVariants({ variant: 'primary', size: 'md' })}>
-      New Project
-    </Link>
-  );
-
   return (
     <div className="space-y-6">
       <PageHeader
@@ -92,7 +86,6 @@ export function DashboardPage() {
             'Manage your deployed services.'
           )
         }
-        actions={newProjectLink}
       />
 
       {GITHUB_APP_INSTALL_URL &&
@@ -283,7 +276,7 @@ export function DashboardPage() {
               </thead>
               <tbody className="divide-y divide-border">
                 {visibleProjects.map((project) => {
-                  const liveUrl = api.appUrl(project.name);
+                  const liveUrl = api.appUrl(project);
                   return (
                     <tr
                       key={project.id}

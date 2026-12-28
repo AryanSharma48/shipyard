@@ -192,7 +192,7 @@ function FirstDeploymentProgress({ session }: { session: DeploySession }) {
         : 'pending';
   const liveState: StepState = isLive ? 'done' : 'pending';
 
-  const liveUrl = api.appUrl(project.name);
+  const liveUrl = api.appUrl(project);
   const elapsed = isBuildActive
     ? formatElapsed(build?.started_at ?? build?.created_at, now)
     : isDeployActive

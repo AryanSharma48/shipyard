@@ -73,6 +73,15 @@ describe('api.appUrl', () => {
     );
   });
 
+  it('prefers custom subdomain over project name when given a project object', () => {
+    expect(
+      formatAppUrl({ name: 'My Cool App', subdomain: 'custom-site' }, 'shipyardcloud.site'),
+    ).toBe('https://custom-site.shipyardcloud.site/');
+    expect(formatAppUrl({ name: 'My Cool App', subdomain: null }, 'shipyardcloud.site')).toBe(
+      'https://my-cool-app.shipyardcloud.site/',
+    );
+  });
+
   it('encodes the fallback when a project name has no alphanumeric characters', () => {
     expect(formatAppUrl('///..', '')).toMatch(/\/apps\/%2F%2F%2F\.\.\/$/);
   });

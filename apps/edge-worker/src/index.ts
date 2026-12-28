@@ -330,14 +330,97 @@ function cacheControlFor(relPath: string, cacheEnabled: boolean): string {
   return 'public, max-age=300';
 }
 
-function errorResponse(request: Request, status: number, message: string): Response {
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function defaultErrorTitle(status: number): string {
+  switch (status) {
+    case 404:
+      return 'Boo! App not found!';
+    case 502:
+      return 'Sparks in the hull!';
+    case 503:
+      return 'Docked for repairs!';
+    default:
+      return `Error ${status}`;
+  }
+}
+
+function errorResponse(
+  request: Request,
+  status: number,
+  message: string,
+  appDomain?: string,
+): Response {
   const accept = request.headers.get('accept') ?? '';
   if (accept.includes('text/html')) {
-    const escaped = message
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${status}</title></head><body><h1>${status}</h1><p>${escaped}</p></body></html>`;
+    const title = defaultErrorTitle(status);
+    const d1 = Math.floor(status / 100);
+    const d3 = status % 10;
+    const normalizedDomain = appDomain ? normalizeAppDomain(appDomain) : null;
+    const homeUrl = normalizedDomain ? `https://${normalizedDomain}` : '/';
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${status} - ${escapeHtml(title)}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: #f7f8fa;
+      color: #14161c;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 4rem 1.5rem;
+      text-align: center;
+    }
+    .hero { display: flex; align-items: center; justify-content: center; gap: 1.25rem; }
+    .digit { font-size: clamp(4rem, 10vw, 6rem); font-weight: 700; line-height: 1; color: rgba(20, 22, 28, 0.65); user-select: none; }
+    .ghost { height: 9rem; width: auto; }
+    h1 { margin-top: 2rem; font-size: clamp(1.75rem, 4vw, 2.25rem); font-weight: 700; letter-spacing: -0.03em; }
+    p { margin-top: 0.75rem; max-width: 28rem; font-size: 1rem; color: #7b7f8a; line-height: 1.5; }
+    a {
+      margin-top: 2.5rem;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 0.375rem;
+      background: #2b8bf2;
+      padding: 0.625rem 1.25rem;
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: #ffffff;
+      text-decoration: none;
+    }
+    a:hover { background: #1d74d8; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <span class="digit">${d1}</span>
+    <svg class="ghost" viewBox="0 0 140 180" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Shipyard ghost">
+      <path d="M70 14 C53 14 45 27 44 43 C43 52 40 57 34 55 C26 52 19 60 19 71 C19 82 20 93 17 104 C22 103 26 98 29 94 C31 99 31 107 34 111 C37 106 39 101 41 97 C42 108 42 121 43 132 C45 129 48 125 51 122 C52 134 52 146 56 156 C58 152 60 148 62 145 C64 155 64 166 67 171 C70 165 73 155 75 145 C78 148 80 152 82 155 C85 144 86 133 88 122 C91 125 93 129 95 132 C97 120 97 107 98 96 C101 100 103 105 106 109 C109 105 110 98 112 94 C116 97 120 100 123 99 C121 88 122 76 121 65 C120 53 114 45 106 47 C100 49 97 46 96 39 C94 24 85 14 70 14 Z" fill="#ffffff" stroke="#3f3f46" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+      <ellipse cx="62" cy="41" rx="2.7" ry="5.6" transform="rotate(-4 62 41)" fill="#27272a" />
+      <ellipse cx="77" cy="40" rx="2.8" ry="5.6" transform="rotate(3 77 40)" fill="#27272a" />
+      <ellipse cx="70" cy="52" rx="1.2" ry="1.8" fill="#3f3f46" />
+    </svg>
+    <span class="digit">${d3}</span>
+  </div>
+  <h1>${escapeHtml(title)}</h1>
+  <p>${escapeHtml(message)}</p>
+  <a href="${escapeHtml(homeUrl)}">Go to Shipyard</a>
+</body>
+</html>`;
     return new Response(html, {
       status,
       headers: { 'content-type': 'text/html; charset=utf-8' },
@@ -375,12 +458,12 @@ async function serveStatic(
 
   const activeDeploy = route.active_deploy?.replace(/^\/+|\/+$/g, '');
   if (!activeDeploy) {
-    return errorResponse(request, 503, 'Frontend deployment is not active yet.');
+    return errorResponse(request, 503, 'Frontend deployment is not active yet.', env.APP_DOMAIN);
   }
 
   const relPath = sanitizeStaticPath(pathname);
   if (relPath === null) {
-    return errorResponse(request, 400, 'Invalid request path.');
+    return errorResponse(request, 400, 'Invalid request path.', env.APP_DOMAIN);
   }
 
   const prefix = `${activeDeploy}/`;
@@ -400,7 +483,7 @@ async function serveStatic(
   }
 
   if (!obj) {
-    return errorResponse(request, 404, 'Asset not found.');
+    return errorResponse(request, 404, 'Asset not found.', env.APP_DOMAIN);
   }
 
   const headers = new Headers();
@@ -430,6 +513,7 @@ async function proxyToBackend(
   route: EdgeRouteRecord,
   url: URL,
   forwardPath: string,
+  appDomain: string,
   ctx?: Pick<ExecutionContext, 'waitUntil'>,
 ): Promise<{ response: Response; cacheHit: boolean }> {
   const cache = getDefaultCache();
@@ -459,7 +543,7 @@ async function proxyToBackend(
   const backendBase = route.backend_url?.trim().replace(/\/+$/, '');
   if (!backendBase) {
     return {
-      response: errorResponse(request, 503, 'Backend service is not active yet.'),
+      response: errorResponse(request, 503, 'Backend service is not active yet.', appDomain),
       cacheHit: false,
     };
   }
@@ -469,7 +553,7 @@ async function proxyToBackend(
     backendUrl = new URL(backendBase);
   } catch {
     return {
-      response: errorResponse(request, 503, 'Backend service URL is invalid.'),
+      response: errorResponse(request, 503, 'Backend service URL is invalid.', appDomain),
       cacheHit: false,
     };
   }
@@ -504,7 +588,7 @@ async function proxyToBackend(
     });
   } catch {
     return {
-      response: errorResponse(request, 502, 'Backend upstream failed to respond.'),
+      response: errorResponse(request, 502, 'Backend upstream failed to respond.', appDomain),
       cacheHit: false,
     };
   }
@@ -718,7 +802,7 @@ export default {
     const url = new URL(request.url);
     const subdomain = extractSubdomain(request.headers.get('host') || url.host, env.APP_DOMAIN);
     if (!subdomain) {
-      return errorResponse(request, 404, 'App not found.');
+      return errorResponse(request, 404, 'App not found.', env.APP_DOMAIN);
     }
 
     let route: EdgeRouteRecord | null;
@@ -726,21 +810,21 @@ export default {
       route = await env.ROUTES_KV.get<EdgeRouteRecord>(`route:${subdomain}`, 'json');
     } catch (err) {
       console.error(`Failed to read route for '${subdomain}':`, err);
-      return errorResponse(request, 503, 'Routing service temporarily unavailable.');
+      return errorResponse(request, 503, 'Routing service temporarily unavailable.', env.APP_DOMAIN);
     }
     if (!route || typeof route !== 'object') {
-      return errorResponse(request, 404, `No active app found for '${subdomain}'.`);
+      return errorResponse(request, 404, `No active app found for '${subdomain}'.`, env.APP_DOMAIN);
     }
 
     let response: Response;
     let cacheHit = false;
     if (route.mode === 'backend') {
-      const result = await proxyToBackend(request, route, url, url.pathname, ctx);
+      const result = await proxyToBackend(request, route, url, url.pathname, env.APP_DOMAIN, ctx);
       response = result.response;
       cacheHit = result.cacheHit;
     } else if (route.mode === 'fullstack' && isApiPath(url.pathname)) {
       const forwardPath = rewriteApiPath(url.pathname, route.strip_api_prefix);
-      const result = await proxyToBackend(request, route, url, forwardPath, ctx);
+      const result = await proxyToBackend(request, route, url, forwardPath, env.APP_DOMAIN, ctx);
       response = result.response;
       cacheHit = result.cacheHit;
     } else if (route.mode === 'static' || route.mode === 'fullstack') {
@@ -750,7 +834,7 @@ export default {
       }
     } else {
       console.error(`Unknown route mode '${String(route.mode)}' for '${subdomain}'`);
-      return errorResponse(request, 503, 'App route configuration is invalid.');
+      return errorResponse(request, 503, 'App route configuration is invalid.', env.APP_DOMAIN);
     }
 
     reportEdgeTelemetry(

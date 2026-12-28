@@ -170,7 +170,7 @@ export function ProjectSettingsPage() {
   }
 
   const trimmedName = name.trim();
-  const previewUrl = api.appUrl(trimmedName || project.name);
+  const previewUrl = api.appUrl(subdomain.trim() || trimmedName || project.name);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();

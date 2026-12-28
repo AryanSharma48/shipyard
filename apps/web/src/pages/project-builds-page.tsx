@@ -80,7 +80,7 @@ export function ProjectBuildsPage() {
     ? (deploymentsQuery.data ?? []).find((d) => d.build_id === selected.id)
     : undefined;
   const linkedDeployStatus = linkedDeployment?.status.toLowerCase() ?? '';
-  const liveUrl = projectQuery.data ? api.appUrl(projectQuery.data.name) : null;
+  const liveUrl = projectQuery.data ? api.appUrl(projectQuery.data) : null;
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {

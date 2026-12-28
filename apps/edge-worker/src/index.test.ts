@@ -171,6 +171,11 @@ describe('multi-tenant Worker fetch handler', () => {
     );
     expect(htmlRes.status).toBe(404);
     expect(htmlRes.headers.get('content-type')).toContain('text/html');
+    const htmlBody = await htmlRes.text();
+    expect(htmlBody).toContain('Boo! App not found!');
+    expect(htmlBody).toContain('Shipyard ghost');
+    expect(htmlBody).toContain('No active app found for &#39;missing&#39;.');
+    expect(htmlBody).toContain('href="https://shipyard.dev"');
   });
 
   it('serves static R2 assets, SPA fallback, 404 for missing files, HEAD, 405, and 304', async () => {
