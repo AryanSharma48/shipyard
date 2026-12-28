@@ -156,14 +156,25 @@ describe('EvalsPage', () => {
     useAuthStore.getState().clearCredentials();
   });
 
-  it('renders RAG & LLM-as-a-judge docs, syntax-highlighted template, field reference, and deploy CTAs', () => {
+  it('renders RAG & LLM-as-a-judge docs, interactive pipeline toggle, syntax-highlighted template, field reference, and deploy CTAs', async () => {
+    const user = userEvent.setup();
     render(<EvalsPage />);
 
     expect(
       screen.getByRole('heading', { name: 'Eval-gated rollouts', level: 1 }),
     ).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'AI RAG & LLM-as-a-Judge' })).toBeInTheDocument();
-    expect(screen.getByText('Run shipyard.eval.json')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'How a release moves' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Two layers of grading' })).toBeInTheDocument();
+    expect(screen.getByText('Run evals')).toBeInTheDocument();
+    expect(screen.getByText('Cloudflare KV flips traffic to the candidate.')).toBeInTheDocument();
+    expect(screen.getByText('Not triggered.')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Evals fail' }));
+    expect(screen.getByText('Skipped.')).toBeInTheDocument();
+    expect(
+      screen.getByText('Traffic stays on the previous healthy release.'),
+    ).toBeInTheDocument();
+
     expect(screen.getByText('"min_pass_rate"')).toBeInTheDocument();
     expect(screen.getByText('0.8')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy JSON' })).toBeInTheDocument();
@@ -173,15 +184,11 @@ describe('EvalsPage', () => {
     expect(within(fieldTable).getByText('cases[].expect_criteria')).toBeInTheDocument();
     expect(within(fieldTable).getByText('cases[].context')).toBeInTheDocument();
 
-    const ctas = screen.getAllByRole('link', { name: 'Deploy with Evals' });
-    expect(ctas.length).toBeGreaterThan(0);
+    const ctas = screen.getAllByRole('link', { name: 'Deploy with evals' });
+    expect(ctas).toHaveLength(2);
     for (const cta of ctas) {
       expect(cta).toHaveAttribute('href', '/projects/new?evals=true');
     }
-    expect(screen.getByRole('link', { name: 'Go to Deploy' })).toHaveAttribute(
-      'href',
-      '/projects/new?evals=true',
-    );
   });
 });
 

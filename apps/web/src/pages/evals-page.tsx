@@ -1,38 +1,14 @@
+import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { toast } from 'sonner';
-import { Alert } from '@/components/ui/alert';
 import { buttonVariants } from '@/components/ui/button';
 import { JsonCodeBlock } from '@/components/ui/json-code-block';
 import { PageHeader } from '@/components/ui/page-header';
 import { Panel } from '@/components/ui/panel';
 import { EVAL_CONFIG_FILENAME, MINIMAL_EVAL_CONFIG_TEMPLATE } from '@/lib/eval-template';
+import { cn } from '@/lib/utils';
 
-const PIPELINE_STEPS = [
-  {
-    step: '1',
-    title: 'Push & build',
-    description:
-      'Shipyard builds your AI backend and starts a candidate container beside the live release.',
-  },
-  {
-    step: '2',
-    title: 'Candidate /health',
-    description:
-      'The candidate must pass health verification before any eval prompts are sent to it.',
-  },
-  {
-    step: '3',
-    title: `Run ${EVAL_CONFIG_FILENAME}`,
-    description:
-      'Prompts hit the candidate container, then your BYOK judge LLM grades rubric adherence and RAG groundedness.',
-  },
-  {
-    step: '4',
-    title: 'Promote or roll back',
-    description:
-      'Passing evals flip Cloudflare KV traffic; failing scores skip the flip and restore the previous healthy release.',
-  },
-] as const;
+type EvalOutcome = 'pass' | 'fail';
 
 const FIELD_REFERENCE = [
   {
@@ -43,84 +19,78 @@ const FIELD_REFERENCE = [
   {
     field: 'timeout_ms',
     type: 'number',
-    description: 'Per-case request timeout in milliseconds. Defaults to 10000, capped at 30000.',
+    description: 'Per-case request timeout. Defaults to 10000, capped at 30000.',
   },
   {
     field: 'judge.api_key_env',
     type: 'string',
-    description:
-      'Name of the project env var holding your BYOK judge API key (e.g. OPENAI_API_KEY or a separate JUDGE_API_KEY). Defaults to OPENAI_API_KEY.',
+    description: 'Project env var holding your judge API key. Defaults to OPENAI_API_KEY.',
   },
   {
     field: 'judge.base_url',
     type: 'string',
-    description:
-      'OpenAI-compatible chat completions base URL (OpenAI, Gemini OpenAI endpoint, OpenRouter, Groq). Defaults to https://api.openai.com/v1.',
+    description: 'OpenAI-compatible base URL. Defaults to https://api.openai.com/v1.',
   },
   {
     field: 'judge.model',
     type: 'string',
-    description: 'Model ID used for LLM-as-a-judge grading. Defaults to gpt-4o-mini.',
+    description: 'Model used for grading. Defaults to gpt-4o-mini.',
   },
   {
     field: 'judge.min_score',
     type: 'number',
-    description: 'Default minimum judge score (0.0 to 1.0) required for a case to pass. Defaults to 0.7.',
+    description: 'Default minimum score (0.0 to 1.0) for a case to pass. Defaults to 0.7.',
   },
   {
     field: 'cases[].path / method / body',
     type: 'string / json',
     description:
-      'Relative path on your candidate container (e.g. POST /api/chat) and the prompt payload to send.',
+      'Relative path on the candidate (e.g. POST /api/chat) and the payload to send.',
   },
   {
     field: 'cases[].response_path',
     type: 'string',
-    description:
-      'Dot-path to extract the AI reply from a JSON response (e.g. reply or choices.0.message.content). Omit to grade raw text.',
+    description: 'Dot-path to the reply in a JSON response. Omit to grade raw text.',
   },
   {
     field: 'cases[].expect_criteria',
     type: 'string',
-    description:
-      'Plain-English rubric describing what a good AI answer must do. Graded 0.0 to 1.0 by the judge LLM.',
+    description: 'Plain-English rubric, graded 0.0 to 1.0 by the judge.',
   },
   {
     field: 'cases[].context',
     type: 'string | string[]',
-    description:
-      'Reference RAG chunks/facts. When set, the judge verifies groundedness and penalizes hallucinations.',
+    description: 'Reference facts. When set, the judge checks groundedness and penalizes hallucinations.',
   },
   {
     field: 'cases[].min_score',
     type: 'number',
-    description: 'Optional per-case override for judge.min_score (0.0 to 1.0).',
+    description: 'Per-case override for judge.min_score.',
   },
   {
     field: 'cases[].expect_status',
     type: 'number',
-    description: 'Expected HTTP status code from the candidate. Defaults to 200.',
+    description: 'Expected HTTP status. Defaults to 200.',
   },
   {
     field: 'cases[].max_latency_ms',
     type: 'number',
-    description: 'Optional latency ceiling in ms. If fast HTTP checks fail, the judge call is skipped.',
+    description: 'Latency ceiling. If fast HTTP checks fail, the judge call is skipped.',
   },
   {
     field: 'cases[].expect_contains / expect_not_contains',
     type: 'string | string[]',
-    description:
-      'Fast deterministic guardrails for required text or forbidden phrases before calling the judge.',
+    description: 'Required or forbidden text, checked before calling the judge.',
   },
   {
     field: 'cases[].expect_json_path',
     type: 'object',
-    description:
-      'Exact JSON assertions keyed by dot-separated paths (e.g. meta.ok). Runs before the judge call.',
+    description: 'Exact JSON assertions keyed by dot-path (e.g. meta.ok). Runs before the judge.',
   },
 ] as const;
 
 export function EvalsPage() {
+  const [outcome, setOutcome] = useState<EvalOutcome>('pass');
   const deployLinkProps = { to: '/projects/new' as const, search: { evals: true } };
 
   const handleCopyTemplate = async () => {
@@ -132,15 +102,21 @@ export function EvalsPage() {
     }
   };
 
+  const isPass = outcome === 'pass';
+
   return (
-    <div className="space-y-10">
-      <div className="space-y-3">
-        <p className="text-xs font-medium uppercase tracking-[0.08em] text-accent">
-          AI release gate · RAG &amp; LLM-as-a-Judge
-        </p>
+    <div className="space-y-12">
+      {/* Header */}
+      <div className="space-y-2.5">
         <PageHeader
           title="Eval-gated rollouts"
-          description={`Add ${EVAL_CONFIG_FILENAME} to your AI backend to gate every deployment with LLM-as-a-judge rubrics and RAG groundedness checks. Failing evals never flip traffic and automatically roll back.`}
+          description={
+            <>
+              Add <code className="font-mono text-foreground">{EVAL_CONFIG_FILENAME}</code> to your
+              AI backend. LLM-as-a-judge rubrics and RAG groundedness checks gate every deploy.
+              Failing evals never get traffic.
+            </>
+          }
           actions={
             <>
               <a
@@ -153,118 +129,240 @@ export function EvalsPage() {
                 {...deployLinkProps}
                 className={buttonVariants({ variant: 'primary', size: 'sm' })}
               >
-                Deploy with Evals
+                Deploy with evals
               </Link>
             </>
           }
         />
         <p className="text-xs text-muted">
-          Repositories without {EVAL_CONFIG_FILENAME} keep the exact existing deploy flow.
+          Repositories without the file keep the existing deploy flow.
         </p>
       </div>
 
-      <section className="space-y-4" aria-labelledby="eval-pipeline-heading">
-        <div className="space-y-1.5">
-          <h2
-            id="eval-pipeline-heading"
-            className="font-serif text-2xl font-medium tracking-tight text-foreground"
-          >
-            How it works
-          </h2>
-          <p className="text-sm text-muted">
-            Evals are read from the deployed commit and run only against the newly started candidate
-            container.
-          </p>
-        </div>
-        <ol className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {PIPELINE_STEPS.map((item) => (
-            <li key={item.step}>
-              <Panel className="h-full p-4">
-                <p className="font-mono text-xs text-accent">{item.step}</p>
-                <h3 className="mt-2 text-sm font-semibold text-foreground">{item.title}</h3>
-                <p className="mt-1.5 text-xs leading-relaxed text-muted">{item.description}</p>
-              </Panel>
-            </li>
-          ))}
-        </ol>
+      {/* Interactive pipeline diagram */}
+      <section aria-labelledby="eval-pipeline-heading">
+        <Panel className="overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+            <h2
+              id="eval-pipeline-heading"
+              className="text-sm font-semibold text-foreground"
+            >
+              How a release moves
+            </h2>
+            <div
+              className="inline-flex rounded-control border border-border bg-canvas p-0.5"
+              role="group"
+              aria-label="Simulate eval outcome"
+            >
+              <button
+                type="button"
+                aria-pressed={isPass}
+                onClick={() => setOutcome('pass')}
+                className={cn(
+                  'rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors duration-150',
+                  isPass
+                    ? 'bg-panel text-foreground shadow-card'
+                    : 'text-muted hover:text-foreground',
+                )}
+              >
+                Evals pass
+              </button>
+              <button
+                type="button"
+                aria-pressed={!isPass}
+                onClick={() => setOutcome('fail')}
+                className={cn(
+                  'rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors duration-150',
+                  !isPass
+                    ? 'bg-panel text-foreground shadow-card'
+                    : 'text-muted hover:text-foreground',
+                )}
+              >
+                Evals fail
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-canvas/55 bg-[radial-gradient(#d1d5db_1px,transparent_1px)] [background-size:18px_18px] p-5 sm:p-6">
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1.15fr)_auto_minmax(0,1.15fr)] lg:items-center lg:gap-0">
+              <div className="rounded-card border border-border bg-panel p-4 shadow-card">
+                <h3 className="text-xs font-semibold text-foreground">Push and build</h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-muted">
+                  A candidate container starts beside the live release.
+                </p>
+              </div>
+
+              <div className="hidden h-px w-5 bg-border-strong/45 lg:block" aria-hidden="true" />
+
+              <div className="rounded-card border border-border bg-panel p-4 shadow-card">
+                <h3 className="text-xs font-semibold text-foreground">Health check</h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-muted">
+                  <code className="font-mono text-foreground">/health</code> must pass before any
+                  prompt is sent.
+                </p>
+              </div>
+
+              <div className="hidden h-px w-5 bg-border-strong/45 lg:block" aria-hidden="true" />
+
+              <div className="rounded-card border border-accent/50 bg-panel p-4 shadow-[0_0_0_1px_rgba(29,116,216,0.12),0_4px_14px_rgba(29,116,216,0.08)]">
+                <h3 className="text-xs font-semibold text-foreground">Run evals</h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-muted">
+                  Prompts hit the candidate. Your judge model grades rubric and groundedness.
+                </p>
+              </div>
+
+              <svg
+                className="hidden h-28 w-7 shrink-0 lg:block"
+                viewBox="0 0 28 112"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M0 56 H12 C16 56 16 28 28 28"
+                  stroke={isPass ? '#16a34a' : '#d1d5db'}
+                  strokeWidth={isPass ? '1.75' : '1.25'}
+                />
+                <path
+                  d="M0 56 H12 C16 56 16 84 28 84"
+                  stroke={!isPass ? '#dc2626' : '#d1d5db'}
+                  strokeWidth={!isPass ? '1.75' : '1.25'}
+                />
+              </svg>
+
+              <div className="space-y-2.5">
+                <div
+                  data-state={isPass ? 'active' : 'inactive'}
+                  className={cn(
+                    'rounded-card border p-3.5 transition-all duration-150',
+                    isPass
+                      ? 'border-success-border bg-success-surface shadow-card'
+                      : 'border-border bg-panel/75 opacity-60',
+                  )}
+                >
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={cn(
+                        'h-2 w-2 shrink-0 rounded-full',
+                        isPass ? 'bg-status-healthy' : 'bg-status-queued',
+                      )}
+                    />
+                    <h3
+                      className={cn(
+                        'text-xs font-semibold',
+                        isPass ? 'text-success-ink' : 'text-foreground',
+                      )}
+                    >
+                      Promote
+                    </h3>
+                  </div>
+                  <p
+                    className={cn(
+                      'mt-1 text-xs leading-relaxed',
+                      isPass ? 'text-success-ink/85' : 'text-muted',
+                    )}
+                  >
+                    {isPass ? 'Cloudflare KV flips traffic to the candidate.' : 'Skipped.'}
+                  </p>
+                </div>
+
+                <div
+                  data-state={!isPass ? 'active' : 'inactive'}
+                  className={cn(
+                    'rounded-card border p-3.5 transition-all duration-150',
+                    !isPass
+                      ? 'border-danger-border bg-danger-surface shadow-card'
+                      : 'border-border bg-panel/75 opacity-60',
+                  )}
+                >
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={cn(
+                        'h-2 w-2 shrink-0 rounded-full',
+                        !isPass ? 'bg-status-failed' : 'bg-status-queued',
+                      )}
+                    />
+                    <h3
+                      className={cn(
+                        'text-xs font-semibold',
+                        !isPass ? 'text-danger-ink' : 'text-foreground',
+                      )}
+                    >
+                      Roll back
+                    </h3>
+                  </div>
+                  <p
+                    className={cn(
+                      'mt-1 text-xs leading-relaxed',
+                      !isPass ? 'text-danger-ink/85' : 'text-muted',
+                    )}
+                  >
+                    {!isPass
+                      ? 'Traffic stays on the previous healthy release.'
+                      : 'Not triggered.'}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </Panel>
       </section>
 
+      {/* Two layers of grading */}
       <section className="space-y-4" aria-labelledby="eval-ai-heading">
-        <div className="space-y-1.5">
+        <div className="space-y-1">
           <h2
             id="eval-ai-heading"
             className="font-serif text-2xl font-medium tracking-tight text-foreground"
           >
-            AI RAG &amp; LLM-as-a-Judge
+            Two layers of grading
           </h2>
           <p className="text-sm text-muted">
-            Combine fast deterministic checks with semantic grading so hallucinations and prompt
-            regressions are blocked before traffic ever reaches the new container.
+            Fast deterministic checks run first. If they fail, the judge call is skipped to save
+            tokens.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <Panel className="space-y-2.5 p-5">
-            <p className="font-mono text-xs uppercase tracking-wider text-accent">
-              LLM-as-a-Judge · BYOK
-            </p>
-            <h3 className="text-base font-semibold text-foreground">
-              Grade replies with your own judge model
+        <Panel className="grid grid-cols-1 divide-y divide-border md:grid-cols-2 md:divide-x md:divide-y-0">
+          <div className="space-y-2 p-5">
+            <h3 className="text-sm font-semibold text-foreground">
+              Grade with your own judge model
             </h3>
             <p className="text-xs leading-relaxed text-muted">
               Point <code className="font-mono text-foreground">judge.base_url</code> at any
               OpenAI-compatible endpoint (OpenAI, Gemini, OpenRouter, Groq) and set{' '}
-              <code className="font-mono text-foreground">judge.api_key_env</code> to an existing
-              project env var such as <code className="font-mono text-foreground">JUDGE_API_KEY</code>{' '}
-              or <code className="font-mono text-foreground">OPENAI_API_KEY</code>. Each case with{' '}
-              <code className="font-mono text-foreground">expect_criteria</code> is scored from{' '}
-              <code className="font-mono text-foreground">0.0</code> to{' '}
-              <code className="font-mono text-foreground">1.0</code> and compared against{' '}
+              <code className="font-mono text-foreground">judge.api_key_env</code> to a project env
+              var. Cases with <code className="font-mono text-foreground">expect_criteria</code>{' '}
+              score 0.0 to 1.0 against{' '}
               <code className="font-mono text-foreground">min_score</code>.
             </p>
-            <p className="text-xs leading-relaxed text-muted">
-              Fast HTTP checks (<code className="font-mono text-foreground">expect_status</code>,{' '}
-              <code className="font-mono text-foreground">max_latency_ms</code>,{' '}
-              <code className="font-mono text-foreground">expect_contains</code>) run first—if they
-              fail, the judge call is skipped to save tokens.
-            </p>
-          </Panel>
+          </div>
 
-          <Panel className="space-y-2.5 p-5">
-            <p className="font-mono text-xs uppercase tracking-wider text-accent">
-              RAG Groundedness
-            </p>
-            <h3 className="text-base font-semibold text-foreground">
-              Catch hallucinations against source chunks
+          <div className="space-y-2 p-5">
+            <h3 className="text-sm font-semibold text-foreground">
+              Catch hallucinations against sources
             </h3>
             <p className="text-xs leading-relaxed text-muted">
-              Add reference snippets or retrieved facts in{' '}
-              <code className="font-mono text-foreground">cases[].context</code> (string or array of
-              strings) and point{' '}
-              <code className="font-mono text-foreground">cases[].response_path</code> at your JSON
-              answer field (for example <code className="font-mono text-foreground">reply</code> or{' '}
-              <code className="font-mono text-foreground">choices.0.message.content</code>).
+              Put retrieved facts in{' '}
+              <code className="font-mono text-foreground">cases[].context</code> and point{' '}
+              <code className="font-mono text-foreground">response_path</code> at your answer field.
+              The judge penalizes unsupported claims and records per-case scores and reasoning in
+              deployment telemetry.
             </p>
-            <p className="text-xs leading-relaxed text-muted">
-              When <code className="font-mono text-foreground">context</code> is present, the judge
-              verifies both rubric adherence and factual groundedness, penalizing unsupported claims
-              and recording per-case scores and reasoning in deployment telemetry.
-            </p>
-          </Panel>
-        </div>
+          </div>
+        </Panel>
       </section>
 
-      <section className="space-y-4" id="eval-schema" aria-labelledby="eval-schema-heading">
-        <div className="space-y-1.5">
+      {/* Create shipyard.eval.json */}
+      <section className="space-y-4" aria-labelledby="eval-template-heading">
+        <div className="space-y-1">
           <h2
-            id="eval-schema-heading"
+            id="eval-template-heading"
             className="font-serif text-2xl font-medium tracking-tight text-foreground"
           >
-            How to create {EVAL_CONFIG_FILENAME}
+            Create {EVAL_CONFIG_FILENAME}
           </h2>
           <p className="text-sm text-muted">
-            Commit this file at the repository root or alongside your configured backend root
-            directory. Shipyard checks the backend root first, then falls back to the repo root.
+            Commit it at your backend root or the repo root. Shipyard checks the backend root first.
           </p>
         </div>
 
@@ -273,6 +371,16 @@ export function EvalsPage() {
           filename={EVAL_CONFIG_FILENAME}
           onCopy={handleCopyTemplate}
         />
+      </section>
+
+      {/* Field reference */}
+      <section className="space-y-4" id="eval-schema" aria-labelledby="eval-schema-heading">
+        <h2
+          id="eval-schema-heading"
+          className="font-serif text-2xl font-medium tracking-tight text-foreground"
+        >
+          Field reference
+        </h2>
 
         <div className="overflow-x-auto rounded-card border border-border bg-panel shadow-card">
           <table className="w-full text-left text-xs">
@@ -292,33 +400,32 @@ export function EvalsPage() {
             <tbody className="divide-y divide-border">
               {FIELD_REFERENCE.map((row) => (
                 <tr key={row.field}>
-                  <td className="whitespace-nowrap px-4 py-2.5 font-mono text-foreground">
+                  <td className="whitespace-nowrap px-4 py-3 font-mono text-foreground">
                     {row.field}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2.5 font-mono text-muted">
-                    {row.type}
-                  </td>
-                  <td className="px-4 py-2.5 leading-relaxed text-muted">{row.description}</td>
+                  <td className="whitespace-nowrap px-4 py-3 font-mono text-muted">{row.type}</td>
+                  <td className="px-4 py-3 leading-relaxed text-muted">{row.description}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
 
-        <Alert variant="info">
-          Passing evals record telemetry on the deployment and promote it to healthy. Invalid
-          configs and failed assertions fail closed: traffic stays on the previous healthy release
-          and the candidate is rolled back.
-        </Alert>
+        <p className="text-xs leading-relaxed text-muted">
+          Passing evals record telemetry and mark the deployment healthy. Invalid configs and failed
+          assertions fail closed: traffic stays on the previous healthy release and the candidate is
+          rolled back.
+        </p>
       </section>
 
-      <section className="rounded-card border border-border bg-panel p-6 shadow-card sm:flex sm:items-center sm:justify-between sm:gap-6">
-        <div className="space-y-1.5">
+      {/* Bottom CTA */}
+      <section className="rounded-card border border-accent/25 bg-accent/[0.04] p-6 shadow-card sm:flex sm:items-center sm:justify-between sm:gap-6">
+        <div className="space-y-1">
           <h2 className="font-serif text-xl font-medium tracking-tight text-foreground">
             Ready to gate your next release?
           </h2>
           <p className="text-sm text-muted">
-            Open the deploy form with the eval check highlighted and pre-selected.
+            The deploy form opens with the eval check selected.
           </p>
         </div>
         <div className="mt-4 shrink-0 sm:mt-0">
@@ -326,7 +433,7 @@ export function EvalsPage() {
             {...deployLinkProps}
             className={buttonVariants({ variant: 'primary', size: 'md' })}
           >
-            Go to Deploy
+            Deploy with evals
           </Link>
         </div>
       </section>
