@@ -1199,6 +1199,41 @@ fn test_shared_aws_sigv4_signer_headers_and_services() {
             assert!(headers.get("x-amz-security-token").is_none());
         }
     }
+
+    // S3/R2 requests must include and sign x-amz-content-sha256 (including empty-body GETs)
+    let r2_client = AwsSigV4Client::new(AwsCredentials::new(
+        "auto",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        None,
+    ));
+    let r2_headers = r2_client
+        .sign_headers(
+            &SigV4Request {
+                method: "GET",
+                url: "https://acct.r2.cloudflarestorage.com/bucket/_staging/p/b.tar",
+                service: "s3",
+                content_type: "application/octet-stream",
+                target: None,
+                body: b"",
+            },
+            fixed_now,
+        )
+        .unwrap();
+    let r2_auth = r2_headers
+        .get(header::AUTHORIZATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(r2_auth.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"));
+    assert_eq!(
+        r2_headers
+            .get("x-amz-content-sha256")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
 }
 
 #[test]

@@ -144,6 +144,10 @@ impl AwsSigV4Client {
         let mut signed_map: BTreeMap<&'static str, String> = BTreeMap::new();
         signed_map.insert("content-type", req.content_type.to_string());
         signed_map.insert("host", host);
+        if req.service == "s3" {
+            // S3/R2 SigV4 strictly requires x-amz-content-sha256 even for empty-body requests.
+            signed_map.insert("x-amz-content-sha256", payload_hash.clone());
+        }
         signed_map.insert("x-amz-date", amz_date.clone());
         if let Some(token) = &self.credentials.session_token {
             signed_map.insert("x-amz-security-token", token.clone());
@@ -196,6 +200,14 @@ impl AwsSigV4Client {
             HeaderValue::from_str(req.content_type)
                 .map_err(|e| ApiError::Internal(format!("Invalid content-type header: {e}")))?,
         );
+        if req.service == "s3" {
+            headers.insert(
+                HeaderName::from_static("x-amz-content-sha256"),
+                HeaderValue::from_str(&payload_hash).map_err(|e| {
+                    ApiError::Internal(format!("Invalid x-amz-content-sha256 header: {e}"))
+                })?,
+            );
+        }
         headers.insert(
             HeaderName::from_static("x-amz-date"),
             HeaderValue::from_str(&amz_date)
