@@ -5,8 +5,9 @@ import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NewProjectPage } from '@/pages/new-project-page';
 import { ProjectBuildsPage } from '@/pages/project-builds-page';
+import { ProjectDeploymentsPage } from '@/pages/project-deployments-page';
 import { ProjectSettingsPage } from '@/pages/project-settings-page';
-import { api, type Build, type Project } from '@/services/api';
+import { api, formatBackendProxyUrl, type Build, type Deployment, type Project } from '@/services/api';
 
 const navigateMock = vi.fn();
 
@@ -431,5 +432,205 @@ describe('Project modes web UI', () => {
     await waitFor(() => {
       expect(buildSpy).toHaveBeenCalledWith('proj-fs', { target: 'frontend' });
     });
+  });
+
+  it('auto-fills monorepo fullstack dirs, shows Strip /api prefix, and pairs builds with one delivery_id', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
+      configured: false,
+      installed: false,
+      installation_id: null,
+      repositories: [],
+    });
+    vi.spyOn(api, 'inspectRepo').mockResolvedValue({
+      repo_url: 'https://github.com/acme/online-buzzer',
+      branch: 'main',
+      root_has_dockerfile: false,
+      root_lockfiles: [],
+      root_deployable: false,
+      needs_root_dir_selection: true,
+      suggested_root_dir: null,
+      directories: [
+        {
+          path: 'frontend',
+          runtime: 'node',
+          has_dockerfile: false,
+          lockfiles: ['package-lock.json'],
+          manifests: ['package.json'],
+          deployable: true,
+          is_static: true,
+          build_output_dir: 'dist',
+        },
+        {
+          path: 'backend',
+          runtime: 'python',
+          has_dockerfile: false,
+          lockfiles: [],
+          manifests: ['requirements.txt'],
+          deployable: true,
+          is_static: false,
+        },
+      ],
+    });
+    const monoProject: Project = {
+      ...FULLSTACK_PROJECT,
+      id: 'proj-mono',
+      name: 'online-buzzer',
+      repo_url: 'https://github.com/acme/online-buzzer',
+      frontend_repo_url: null,
+      frontend_root_dir: 'frontend',
+      backend_root_dir: 'backend',
+      strip_api_prefix: true,
+    };
+    const createSpy = vi.spyOn(api, 'createProject').mockResolvedValue(monoProject);
+    const buildCalls: Array<{ target?: string; delivery_id?: string }> = [];
+    vi.spyOn(api, 'triggerProjectBuild').mockImplementation(async (_id, data) => {
+      buildCalls.push({ target: data?.target, delivery_id: data?.delivery_id });
+      return {
+        id: data?.target === 'frontend' ? 'b-fe' : 'b-be',
+        project_id: 'proj-mono',
+        commit_sha: 'a237a2b8fde8',
+        branch: 'main',
+        status: 'queued',
+        build_target: data?.target ?? 'backend',
+        image_digest: null,
+        artifact_prefix: null,
+        created_at: '2026-01-01T00:00:00Z',
+        started_at: null,
+        finished_at: null,
+        failure_reason: null,
+      };
+    });
+    vi.spyOn(api, 'getBuild').mockImplementation(async (id) => ({
+      id,
+      project_id: 'proj-mono',
+      commit_sha: 'a237a2b8fde8',
+      branch: 'main',
+      status: 'queued',
+      build_target: id === 'b-fe' ? 'frontend' : 'backend',
+      image_digest: null,
+      artifact_prefix: null,
+      created_at: '2026-01-01T00:00:00Z',
+      started_at: null,
+      finished_at: null,
+      failure_reason: null,
+    }));
+
+    wrap(<NewProjectPage />);
+    await user.type(
+      screen.getByLabelText(/GitHub Repository URL/i),
+      'https://github.com/acme/online-buzzer',
+    );
+    await screen.findByText('Detected Directories');
+
+    // Switch to Full-stack app -> single-root warning disappears and frontend/backend dirs auto-fill
+    await user.click(screen.getByRole('radio', { name: /Full-stack app/i }));
+    expect(screen.queryByText('Detected Directories')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Frontend root directory/i)).toHaveValue('frontend');
+    expect(screen.getByLabelText(/Backend root directory/i)).toHaveValue('backend');
+
+    // Strip /api prefix toggle is shown on Full-Stack New Project
+    const stripCheckbox = screen.getByLabelText(/Strip \/api prefix/i);
+    await user.click(stripCheckbox);
+    expect(stripCheckbox).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: /Start deployment/i }));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          project_mode: 'fullstack',
+          root_dir: null,
+          frontend_root_dir: 'frontend',
+          backend_root_dir: 'backend',
+          strip_api_prefix: true,
+        }),
+      );
+      expect(buildCalls).toHaveLength(2);
+      expect(buildCalls[0].delivery_id).toMatch(/^manual-/);
+      expect(buildCalls[0].delivery_id).toBe(buildCalls[1].delivery_id);
+    });
+  });
+
+  it('renders separate Frontend & Backend cards with direct curl URL on Deployments and links frontend builds to healthy releases', async () => {
+    const user = userEvent.setup();
+    const healthyDep: Deployment = {
+      id: 'dep-healthy',
+      project_id: 'proj-fs',
+      build_id: 'b-be',
+      environment: 'production',
+      target_type: 'aws_ecs_fargate',
+      commit_sha: 'a237a2b8fde8',
+      status: 'healthy',
+      target_url: 'https://shop-app.shipyardcloud.site/',
+      frontend_deploy_prefix: 'proj-fs/b-fe/',
+      created_at: '2026-01-01T00:02:00Z',
+      started_at: '2026-01-01T00:01:00Z',
+      finished_at: '2026-01-01T00:02:00Z',
+      failure_reason: null,
+    };
+    const feBuild: Build = {
+      id: 'b-fe',
+      project_id: 'proj-fs',
+      commit_sha: 'a237a2b8fde8',
+      branch: 'main',
+      status: 'succeeded',
+      build_target: 'frontend',
+      image_digest: null,
+      artifact_prefix: 'proj-fs/b-fe/',
+      created_at: '2026-01-01T00:00:10Z',
+      started_at: '2026-01-01T00:00:10Z',
+      finished_at: '2026-01-01T00:00:30Z',
+      failure_reason: null,
+    };
+    const beBuild: Build = {
+      id: 'b-be',
+      project_id: 'proj-fs',
+      commit_sha: 'a237a2b8fde8',
+      branch: 'main',
+      status: 'succeeded',
+      build_target: 'backend',
+      image_digest: 'sha256:beef',
+      artifact_prefix: null,
+      created_at: '2026-01-01T00:00:05Z',
+      started_at: '2026-01-01T00:00:05Z',
+      finished_at: '2026-01-01T00:01:00Z',
+      failure_reason: null,
+    };
+
+    vi.spyOn(api, 'getProject').mockResolvedValue(FULLSTACK_PROJECT);
+    vi.spyOn(api, 'listProjectDeployments').mockResolvedValue([healthyDep]);
+    vi.spyOn(api, 'listProjectBuilds').mockResolvedValue([feBuild, beBuild]);
+    vi.spyOn(api, 'getBuildLogs').mockResolvedValue({
+      build_id: 'b-fe',
+      content: 'Static bundle uploaded',
+      truncated: false,
+      updated_at: '2026-01-01T00:00:30Z',
+    });
+    const buildSpy = vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue(beBuild);
+
+    const { unmount } = wrap(<ProjectDeploymentsPage />);
+
+    expect(await screen.findByText('Frontend · Static UI')).toBeInTheDocument();
+    expect(screen.getByText('Backend · API Container')).toBeInTheDocument();
+    expect(
+      screen.getByText(formatBackendProxyUrl(FULLSTACK_PROJECT)),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^Build Backend$/i }));
+    await waitFor(() => {
+      expect(buildSpy).toHaveBeenCalledWith('proj-fs', { target: 'backend' });
+    });
+
+    unmount();
+
+    // Builds page links the succeeded frontend build via frontend_deploy_prefix -> Live & Healthy
+    wrap(<ProjectBuildsPage />);
+    expect(await screen.findByText(/Deployment Live & Healthy/i)).toBeInTheDocument();
+    expect(screen.queryByText('Deploying container')).not.toBeInTheDocument();
+
+    // Target filter tabs filter the build list
+    await user.click(screen.getByRole('tab', { name: /^backend$/i }));
+    expect(screen.getByText('ECR Image Digest')).toBeInTheDocument();
   });
 });

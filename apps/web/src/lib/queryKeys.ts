@@ -26,8 +26,10 @@ export const queryKeys = {
       ['shipyard', 'runtime-logs', projectId, environment] as const,
   },
   envVars: {
-    list: (projectId: string, environment: string) =>
-      ['shipyard', 'env', projectId, environment] as const,
+    list: (projectId: string, environment: string, target?: string) =>
+      target
+        ? (['shipyard', 'env', projectId, environment, target] as const)
+        : (['shipyard', 'env', projectId, environment] as const),
   },
   telemetry: {
     project: (projectId: string, hours = 24) =>

@@ -11,7 +11,10 @@ import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, safeHttpUrl, shortSha } from '@/lib/utils';
 import {
   api,
+  createManualBuildBatchId,
   isEvalSummary,
+  isMonorepoFullstack,
+  type BuildTarget,
   type Deployment,
   type EvalSummary,
   type EvalSummaryPayload,
@@ -137,10 +140,57 @@ export function ProjectDeploymentsPage() {
     },
   });
 
+  const projectQuery = useQuery({
+    queryKey: queryKeys.projects.detail(projectId),
+    queryFn: () => api.getProject(projectId),
+    enabled: Boolean(projectId),
+  });
+
   const triggerBuildMutation = useMutation({
-    mutationFn: () => api.triggerProjectBuild(projectId),
+    mutationFn: async () => {
+      const proj = projectQuery.data;
+      const mode = proj?.project_mode ?? 'backend';
+      if (mode === 'fullstack') {
+        const deliveryId = isMonorepoFullstack(proj) ? createManualBuildBatchId() : undefined;
+        const [feRes, beRes] = await Promise.allSettled([
+          api.triggerProjectBuild(projectId, {
+            target: 'frontend',
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          }),
+          api.triggerProjectBuild(projectId, {
+            target: 'backend',
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          }),
+        ]);
+        const created = [
+          feRes.status === 'fulfilled' ? feRes.value : null,
+          beRes.status === 'fulfilled' ? beRes.value : null,
+        ].filter((b) => b != null);
+        if (created.length === 0) {
+          throw new Error('Failed to queue frontend and backend builds.');
+        }
+        return created[0];
+      }
+      return api.triggerProjectBuild(projectId, {
+        target: mode === 'static' ? 'frontend' : 'backend',
+      });
+    },
     onSuccess: (created) => {
       toast.success(`Build queued for ${created.branch} @ ${shortSha(created.commit_sha)}`);
+      queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(projectId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.builds.list(projectId) });
+    },
+    onError: (err: Error) => {
+      toast.error(err.message || 'Failed to trigger build.');
+    },
+  });
+
+  const singleTargetBuildMutation = useMutation({
+    mutationFn: (target: BuildTarget) => api.triggerProjectBuild(projectId, { target }),
+    onSuccess: (created, target) => {
+      toast.success(
+        `${target === 'frontend' ? 'Frontend' : 'Backend'} build queued @ ${shortSha(created.commit_sha)}`,
+      );
       queryClient.invalidateQueries({ queryKey: queryKeys.deployments.list(projectId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.builds.list(projectId) });
     },
@@ -205,8 +255,120 @@ export function ProjectDeploymentsPage() {
     );
   }
 
+  const project = projectQuery.data;
+  const isFullstack = project?.project_mode === 'fullstack';
+  const healthyDeployment = deployments.find((d) => d.status.toLowerCase() === 'healthy');
+  const frontendLiveUrl = project ? api.appUrl(project) : null;
+  const backendDirectUrl = project ? api.backendProxyUrl(project) : null;
+  const edgeApiLiveUrl = project ? api.edgeApiUrl(project) : null;
+
   return (
     <div className="space-y-5">
+      {isFullstack && project && frontendLiveUrl && backendDirectUrl && edgeApiLiveUrl && (
+        <div
+          className="grid grid-cols-1 gap-4 md:grid-cols-2"
+          aria-label="Full-stack services overview"
+        >
+          <Panel className="space-y-3 p-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-foreground">Frontend · Static UI</p>
+                <p className="text-[11px] text-muted">
+                  Cloudflare R2 + Edge
+                  {project.frontend_root_dir ? ` · /${project.frontend_root_dir}` : ''}
+                </p>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={singleTargetBuildMutation.isPending}
+                onClick={() => singleTargetBuildMutation.mutate('frontend')}
+              >
+                Build Frontend
+              </Button>
+            </div>
+            <div className="space-y-1 text-xs">
+              <div className="flex items-center justify-between gap-2 rounded border border-border bg-canvas px-2.5 py-1.5">
+                <a
+                  href={frontendLiveUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="truncate font-mono text-foreground underline-offset-2 hover:underline"
+                >
+                  {frontendLiveUrl}
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(frontendLiveUrl);
+                    toast.success('Frontend URL copied.');
+                  }}
+                  className="shrink-0 font-medium text-accent hover:underline"
+                >
+                  Copy
+                </button>
+              </div>
+              <p className="truncate font-mono text-[11px] text-muted">
+                Active bundle: {healthyDeployment?.frontend_deploy_prefix ?? 'Pending frontend build'}
+              </p>
+            </div>
+          </Panel>
+
+          <Panel className="space-y-3 p-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-foreground">Backend · API Container</p>
+                <p className="text-[11px] text-muted">
+                  AWS ECS Fargate
+                  {project.backend_root_dir ? ` · /${project.backend_root_dir}` : ''} · Strip /api:{' '}
+                  {project.strip_api_prefix ? 'On' : 'Off'}
+                </p>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={singleTargetBuildMutation.isPending}
+                onClick={() => singleTargetBuildMutation.mutate('backend')}
+              >
+                Build Backend
+              </Button>
+            </div>
+            <div className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 rounded border border-border bg-canvas px-2.5 py-1.5">
+                <span className="truncate font-mono text-foreground" title={backendDirectUrl}>
+                  {backendDirectUrl}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(backendDirectUrl);
+                    toast.success('Direct backend curl URL copied.');
+                  }}
+                  className="shrink-0 font-medium text-accent hover:underline"
+                >
+                  Copy curl URL
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
+                <span className="truncate font-mono" title={edgeApiLiveUrl}>
+                  Edge route: {edgeApiLiveUrl}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(edgeApiLiveUrl);
+                    toast.success('Edge /api URL copied.');
+                  }}
+                  className="shrink-0 font-medium text-accent hover:underline"
+                >
+                  Copy /api
+                </button>
+              </div>
+            </div>
+          </Panel>
+        </div>
+      )}
+
       {evalDeployments.length > 0 ? (
         <Panel className="p-4">
           <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -389,8 +551,20 @@ export function ProjectDeploymentsPage() {
             </div>
             <div>
               <dt className="text-muted">Runtime Target</dt>
-              <dd className="mt-0.5 font-mono text-foreground">{selected.target_type}</dd>
+              <dd className="mt-0.5 font-mono text-foreground">
+                {!selected.build_id && selected.frontend_deploy_prefix
+                  ? 'cloudflare_r2_edge'
+                  : selected.target_type}
+              </dd>
             </div>
+            {selected.frontend_deploy_prefix && (
+              <div className="col-span-2">
+                <dt className="text-muted">Frontend Static Bundle</dt>
+                <dd className="mt-0.5 truncate font-mono text-foreground">
+                  {selected.frontend_deploy_prefix}
+                </dd>
+              </div>
+            )}
             {selected.target_url && (
               <div className="col-span-2">
                 <dt className="text-muted">Target URL</dt>

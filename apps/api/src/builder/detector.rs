@@ -229,7 +229,14 @@ impl PythonDetector {
             } else {
                 "app:app"
             };
-            format!("gunicorn {target} --bind 0.0.0.0:3000")
+            if deps.contains("flask-socketio")
+                || deps.contains("flask_socketio")
+                || deps.contains("eventlet")
+            {
+                format!("gunicorn -k eventlet -w 1 {target} --bind 0.0.0.0:3000")
+            } else {
+                format!("gunicorn {target} --bind 0.0.0.0:3000")
+            }
         } else if deps.contains("flask") {
             "flask run --host=0.0.0.0 --port=3000".to_string()
         } else if has_file("app.py") {

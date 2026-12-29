@@ -179,22 +179,24 @@ impl BuildRow {
 struct ProjectEnvVarRow {
     project_id: Uuid,
     environment: String,
+    target: String,
     key: String,
     value: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
-impl From<ProjectEnvVarRow> for ProjectEnvVar {
-    fn from(row: ProjectEnvVarRow) -> Self {
-        Self {
-            project_id: row.project_id,
-            environment: row.environment,
-            key: row.key,
-            value: row.value,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        }
+impl ProjectEnvVarRow {
+    fn into_domain(self) -> Result<ProjectEnvVar, ApiError> {
+        Ok(ProjectEnvVar {
+            project_id: self.project_id,
+            environment: self.environment,
+            target: BuildTarget::parse(&self.target)?,
+            key: self.key,
+            value: self.value,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
     }
 }
 
@@ -1617,13 +1619,15 @@ impl ProjectStore for PgProjectStore {
         })
     }
 
-    fn upsert_env_vars(
+    fn upsert_env_vars_for_target(
         &self,
         project_id: Uuid,
         environment: &str,
+        target: BuildTarget,
         vars: &BTreeMap<String, String>,
     ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
         let env_name = environment.to_string();
+        let target_str = target.as_str().to_string();
         let entries: Vec<(String, String)> =
             vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         Box::pin(async move {
@@ -1632,15 +1636,16 @@ impl ProjectStore for PgProjectStore {
             for (key, value) in entries {
                 sqlx::query(
                     r#"
-                    INSERT INTO project_env_vars (project_id, environment, key, value, created_at, updated_at)
-                    VALUES ($1, $2, $3, $4, NOW(), NOW())
-                    ON CONFLICT (project_id, environment, key) DO UPDATE
+                    INSERT INTO project_env_vars (project_id, environment, target, key, value, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+                    ON CONFLICT (project_id, environment, target, key) DO UPDATE
                     SET value = EXCLUDED.value,
                         updated_at = NOW()
                     "#,
                 )
                 .bind(project_id)
                 .bind(&env_name)
+                .bind(&target_str)
                 .bind(&key)
                 .bind(&value)
                 .execute(&mut *tx)
@@ -1650,66 +1655,77 @@ impl ProjectStore for PgProjectStore {
 
             let rows = sqlx::query_as::<_, ProjectEnvVarRow>(
                 r#"
-                SELECT project_id, environment, key, value, created_at, updated_at
+                SELECT project_id, environment, target, key, value, created_at, updated_at
                 FROM project_env_vars
-                WHERE project_id = $1 AND environment = $2
+                WHERE project_id = $1 AND environment = $2 AND target = $3
                 ORDER BY key ASC
                 "#,
             )
             .bind(project_id)
             .bind(&env_name)
+            .bind(&target_str)
             .fetch_all(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
             tx.commit().await.map_err(map_sqlx_error)?;
 
-            Ok(rows.into_iter().map(Into::into).collect())
+            rows.into_iter()
+                .map(ProjectEnvVarRow::into_domain)
+                .collect()
         })
     }
 
-    fn list_env_vars(
+    fn list_env_vars_for_target(
         &self,
         project_id: Uuid,
         environment: &str,
+        target: BuildTarget,
     ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
         let env_name = environment.to_string();
+        let target_str = target.as_str().to_string();
         Box::pin(async move {
             let rows = sqlx::query_as::<_, ProjectEnvVarRow>(
                 r#"
-                SELECT project_id, environment, key, value, created_at, updated_at
+                SELECT project_id, environment, target, key, value, created_at, updated_at
                 FROM project_env_vars
-                WHERE project_id = $1 AND environment = $2
+                WHERE project_id = $1 AND environment = $2 AND target = $3
                 ORDER BY key ASC
                 "#,
             )
             .bind(project_id)
             .bind(&env_name)
+            .bind(&target_str)
             .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx_error)?;
 
-            Ok(rows.into_iter().map(Into::into).collect())
+            rows.into_iter()
+                .map(ProjectEnvVarRow::into_domain)
+                .collect()
         })
     }
 
-    fn delete_env_var(
+    fn delete_env_var_for_target(
         &self,
         project_id: Uuid,
         environment: &str,
+        target: BuildTarget,
         key: &str,
     ) -> BoxFuture<'_, Result<bool, ApiError>> {
         let env_name = environment.to_string();
+        let target_str = target.as_str().to_string();
         let var_key = key.to_string();
         Box::pin(async move {
             let result = sqlx::query(
                 r#"
                 DELETE FROM project_env_vars
-                WHERE project_id = $1 AND environment = $2 AND key = $3
+                WHERE project_id = $1 AND environment = $2 AND target = $3 AND key = $4
                 "#,
             )
             .bind(project_id)
             .bind(&env_name)
+            .bind(&target_str)
             .bind(&var_key)
             .execute(&self.pool)
             .await

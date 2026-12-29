@@ -155,6 +155,7 @@ export interface Deployment {
   commit_sha: string;
   status: string;
   target_url: string | null;
+  frontend_deploy_prefix?: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -192,6 +193,33 @@ export interface TriggerBuildRequest {
   branch?: string;
   commit_sha?: string;
   target?: BuildTarget;
+  delivery_id?: string;
+}
+
+function normalizeRepoKey(url?: string | null): string {
+  return (url ?? '')
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase();
+}
+
+export function isMonorepoFullstack(
+  project?: Pick<Project, 'project_mode' | 'repo_url' | 'frontend_repo_url'> | null,
+): boolean {
+  if (!project || project.project_mode !== 'fullstack') return false;
+  const fe = normalizeRepoKey(project.frontend_repo_url);
+  return !fe || fe === normalizeRepoKey(project.repo_url);
+}
+
+export function createManualBuildBatchId(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `manual-${rand}`;
 }
 
 export interface RuntimeLogEvent {
@@ -220,11 +248,13 @@ export interface MaskedEnvVar {
 export interface ProjectEnvVarsResponse {
   project_id: string;
   environment: string;
+  target?: BuildTarget;
   variables: MaskedEnvVar[];
 }
 
 export interface UpsertEnvVarsRequest {
   environment?: string;
+  target?: BuildTarget;
   variables: Record<string, string>;
 }
 
@@ -264,17 +294,22 @@ const APP_DOMAIN = (import.meta.env.VITE_SHIPYARD_APP_DOMAIN ?? '')
 
 export type AppUrlTarget = string | { name: string; subdomain?: string | null };
 
-export function formatAppUrl(projectRef: AppUrlTarget, appDomain = APP_DOMAIN): string {
+function resolveProjectSlug(projectRef: AppUrlTarget): string {
   const raw =
     typeof projectRef === 'string'
       ? projectRef
       : projectRef.subdomain?.trim() || projectRef.name;
-  const slug =
+  return (
     raw
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || encodeURIComponent(raw);
+      .replace(/^-|-$/g, '') || encodeURIComponent(raw)
+  );
+}
+
+export function formatAppUrl(projectRef: AppUrlTarget, appDomain = APP_DOMAIN): string {
+  const slug = resolveProjectSlug(projectRef);
   const domain = appDomain
     .trim()
     .replace(/^https?:\/\//i, '')
@@ -285,6 +320,18 @@ export function formatAppUrl(projectRef: AppUrlTarget, appDomain = APP_DOMAIN): 
     return `https://${slug}.${domain}/`;
   }
   return `${PUBLIC_BASE_URL}/apps/${slug}/`;
+}
+
+export function formatBackendProxyUrl(
+  projectRef: AppUrlTarget,
+  publicBaseUrl = PUBLIC_BASE_URL,
+): string {
+  const slug = resolveProjectSlug(projectRef);
+  return `${publicBaseUrl.replace(/\/$/, '')}/apps/${slug}/`;
+}
+
+export function formatEdgeApiUrl(projectRef: AppUrlTarget, appDomain = APP_DOMAIN): string {
+  return `${formatAppUrl(projectRef, appDomain).replace(/\/$/, '')}/api/`;
 }
 
 export interface EdgeTelemetryRollup {
@@ -403,17 +450,22 @@ export const api = {
     ).data,
 
   // Environment Variables
-  listEnvVars: async (projectId: string, environment = 'production') =>
+  listEnvVars: async (projectId: string, environment = 'production', target?: BuildTarget) =>
     (
       await apiClient.get<ProjectEnvVarsResponse>(`/projects/${encodeURIComponent(projectId)}/env`, {
-        params: { environment },
+        params: target ? { environment, target } : { environment },
       })
     ).data,
   upsertEnvVars: async (projectId: string, data: UpsertEnvVarsRequest) =>
     (await apiClient.put<ProjectEnvVarsResponse>(`/projects/${encodeURIComponent(projectId)}/env`, data)).data,
-  deleteEnvVar: async (projectId: string, key: string, environment = 'production') => {
+  deleteEnvVar: async (
+    projectId: string,
+    key: string,
+    environment = 'production',
+    target?: BuildTarget,
+  ) => {
     await apiClient.delete(`/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(key)}`, {
-      params: { environment },
+      params: target ? { environment, target } : { environment },
     });
   },
 
@@ -428,4 +480,6 @@ export const api = {
   getUsage: async () => (await apiClient.get<UsageResponse>('/usage')).data,
 
   appUrl: (projectRef: AppUrlTarget) => formatAppUrl(projectRef),
+  backendProxyUrl: (projectRef: AppUrlTarget) => formatBackendProxyUrl(projectRef),
+  edgeApiUrl: (projectRef: AppUrlTarget) => formatEdgeApiUrl(projectRef),
 };

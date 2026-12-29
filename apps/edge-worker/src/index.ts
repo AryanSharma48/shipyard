@@ -51,16 +51,25 @@ const BOT_UA_RE =
   /(?:bot\b|\b(?:crawler|spider|slurp|curl|wget|python-requests|go-http-client|uptime|pingdom|healthcheck|kube-probe|statuscake|datadog|newrelic|headlesschrome|facebookexternalhit)\b)/i;
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-function stripHopByHopHeaders(headers: Headers): void {
+function stripHopByHopHeaders(headers: Headers, preserveWebSocketUpgrade = false): void {
   const connection = headers.get('connection');
   if (connection) {
     for (const token of connection.split(',')) {
       const name = token.trim().toLowerCase();
-      if (name) headers.delete(name);
+      if (!name) continue;
+      if (preserveWebSocketUpgrade && name === 'upgrade') continue;
+      headers.delete(name);
     }
   }
   for (const h of HOP_BY_HOP_HEADERS) {
+    if (preserveWebSocketUpgrade && (h === 'connection' || h === 'upgrade')) {
+      continue;
+    }
     headers.delete(h);
+  }
+  if (preserveWebSocketUpgrade) {
+    headers.set('connection', 'Upgrade');
+    headers.set('upgrade', 'websocket');
   }
 }
 
@@ -93,6 +102,14 @@ export function extractSubdomain(hostHeader: string | null, appDomainRaw: string
 
 export function isApiPath(pathname: string): boolean {
   return pathname === '/api' || pathname.startsWith('/api/');
+}
+
+export function isSocketIoPath(pathname: string): boolean {
+  return pathname === '/socket.io' || pathname.startsWith('/socket.io/');
+}
+
+export function isWebSocketUpgrade(request: Request): boolean {
+  return (request.headers.get('upgrade') ?? '').trim().toLowerCase() === 'websocket';
 }
 
 export function rewriteApiPath(pathname: string, stripApiPrefix: boolean): string {
@@ -516,8 +533,9 @@ async function proxyToBackend(
   appDomain: string,
   ctx?: Pick<ExecutionContext, 'waitUntil'>,
 ): Promise<{ response: Response; cacheHit: boolean }> {
-  const cache = getDefaultCache();
-  const cacheableReq = isCacheableRequest(request, route);
+  const wsUpgrade = isWebSocketUpgrade(request);
+  const cache = wsUpgrade ? null : getDefaultCache();
+  const cacheableReq = !wsUpgrade && isCacheableRequest(request, route);
   const cacheKey = cacheableReq ? new Request(url.toString(), { method: 'GET' }) : null;
 
   if (cache && cacheKey) {
@@ -562,9 +580,9 @@ async function proxyToBackend(
   const targetUrl = `${backendBase}${normalizedPath}${url.search}`;
 
   const outHeaders = new Headers(request.headers);
-  stripHopByHopHeaders(outHeaders);
+  stripHopByHopHeaders(outHeaders, wsUpgrade);
   outHeaders.delete('x-shipyard-no-wake');
-  if (isBotOrProbe(request, url.pathname)) {
+  if (!wsUpgrade && isBotOrProbe(request, url.pathname)) {
     outHeaders.set('x-shipyard-no-wake', '1');
   }
   const origHost = request.headers.get('host') || url.host;
@@ -589,6 +607,13 @@ async function proxyToBackend(
   } catch {
     return {
       response: errorResponse(request, 502, 'Backend upstream failed to respond.', appDomain),
+      cacheHit: false,
+    };
+  }
+
+  if (upstream.status === 101 || (upstream as unknown as { webSocket?: unknown }).webSocket) {
+    return {
+      response: upstream,
       cacheHit: false,
     };
   }
@@ -822,11 +847,23 @@ export default {
       const result = await proxyToBackend(request, route, url, url.pathname, env.APP_DOMAIN, ctx);
       response = result.response;
       cacheHit = result.cacheHit;
-    } else if (route.mode === 'fullstack' && isApiPath(url.pathname)) {
-      const forwardPath = rewriteApiPath(url.pathname, route.strip_api_prefix);
+    } else if (
+      route.mode === 'fullstack' &&
+      (isApiPath(url.pathname) || isSocketIoPath(url.pathname) || isWebSocketUpgrade(request))
+    ) {
+      const forwardPath = isApiPath(url.pathname)
+        ? rewriteApiPath(url.pathname, route.strip_api_prefix)
+        : url.pathname;
       const result = await proxyToBackend(request, route, url, forwardPath, env.APP_DOMAIN, ctx);
       response = result.response;
       cacheHit = result.cacheHit;
+    } else if (route.mode === 'static' && isWebSocketUpgrade(request)) {
+      response = errorResponse(
+        request,
+        426,
+        'Static projects do not support WebSocket connections.',
+        env.APP_DOMAIN,
+      );
     } else if (route.mode === 'static' || route.mode === 'fullstack') {
       response = await serveStatic(request, env, route, url.pathname);
       if (response.status === 200 && shouldPrewarmBackend(request, route, url.pathname)) {

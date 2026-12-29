@@ -4,9 +4,10 @@ use crate::adapter::ecs::slugify_project_name;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, ComputeUsageEvent,
-    Deployment, DeploymentStatus, EdgeTelemetryRollup, EvalStatus, MAX_BUILD_LOG_BYTES,
-    MonthlyComputeTotals, Project, ProjectEnvVar, ProjectUpdate, UserLimit, format_bounded_logs,
+    AccessRequest, AccessRequestStatus, Build, BuildLog, BuildStatus, BuildTarget,
+    ComputeUsageEvent, Deployment, DeploymentStatus, EdgeTelemetryRollup, EvalStatus,
+    MAX_BUILD_LOG_BYTES, MonthlyComputeTotals, Project, ProjectEnvVar, ProjectUpdate, UserLimit,
+    format_bounded_logs,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,7 +20,7 @@ use uuid::Uuid;
 pub use postgres::PgProjectStore;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-type EnvVarScopeMap = HashMap<(Uuid, String), BTreeMap<String, ProjectEnvVar>>;
+type EnvVarScopeMap = HashMap<(Uuid, String, BuildTarget), BTreeMap<String, ProjectEnvVar>>;
 type EdgeTelemetryMap = HashMap<(Uuid, DateTime<Utc>), EdgeTelemetryRollup>;
 
 /// Canonical `owner/repo` key: strips scheme/host, `git@`, `.git`, and trailing slashes.
@@ -167,23 +168,50 @@ pub trait ProjectStore: Send + Sync {
     fn claim_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<bool, ApiError>>;
     fn release_delivery(&self, delivery_id: &str) -> BoxFuture<'_, Result<(), ApiError>>;
 
+    fn upsert_env_vars_for_target(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        target: BuildTarget,
+        vars: &BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>>;
+    fn list_env_vars_for_target(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        target: BuildTarget,
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>>;
+    fn delete_env_var_for_target(
+        &self,
+        project_id: Uuid,
+        environment: &str,
+        target: BuildTarget,
+        key: &str,
+    ) -> BoxFuture<'_, Result<bool, ApiError>>;
+
     fn upsert_env_vars(
         &self,
         project_id: Uuid,
         environment: &str,
         vars: &BTreeMap<String, String>,
-    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>>;
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
+        self.upsert_env_vars_for_target(project_id, environment, BuildTarget::Backend, vars)
+    }
     fn list_env_vars(
         &self,
         project_id: Uuid,
         environment: &str,
-    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>>;
+    ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
+        self.list_env_vars_for_target(project_id, environment, BuildTarget::Backend)
+    }
     fn delete_env_var(
         &self,
         project_id: Uuid,
         environment: &str,
         key: &str,
-    ) -> BoxFuture<'_, Result<bool, ApiError>>;
+    ) -> BoxFuture<'_, Result<bool, ApiError>> {
+        self.delete_env_var_for_target(project_id, environment, BuildTarget::Backend, key)
+    }
 
     fn upsert_access_request(
         &self,
@@ -586,7 +614,10 @@ impl ProjectStore for MemoryProjectStore {
                         logs.remove(&bid);
                     }
                 }
-                self.env_vars.write().await.retain(|(pid, _), _| *pid != id);
+                self.env_vars
+                    .write()
+                    .await
+                    .retain(|(pid, _, _), _| *pid != id);
 
                 // Close any still-open compute usage sessions while preserving historical usage.
                 let now = Utc::now();
@@ -1003,10 +1034,11 @@ impl ProjectStore for MemoryProjectStore {
         })
     }
 
-    fn upsert_env_vars(
+    fn upsert_env_vars_for_target(
         &self,
         project_id: Uuid,
         environment: &str,
+        target: BuildTarget,
         vars: &BTreeMap<String, String>,
     ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
         let env_name = environment.to_string();
@@ -1014,7 +1046,9 @@ impl ProjectStore for MemoryProjectStore {
             vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         Box::pin(async move {
             let mut lock = self.env_vars.write().await;
-            let scope = lock.entry((project_id, env_name.clone())).or_default();
+            let scope = lock
+                .entry((project_id, env_name.clone(), target))
+                .or_default();
             let now = Utc::now();
 
             for (key, value) in entries {
@@ -1027,6 +1061,7 @@ impl ProjectStore for MemoryProjectStore {
                         ProjectEnvVar {
                             project_id,
                             environment: env_name.clone(),
+                            target,
                             key,
                             value,
                             created_at: now,
@@ -1040,12 +1075,13 @@ impl ProjectStore for MemoryProjectStore {
         })
     }
 
-    fn list_env_vars(
+    fn list_env_vars_for_target(
         &self,
         project_id: Uuid,
         environment: &str,
+        target: BuildTarget,
     ) -> BoxFuture<'_, Result<Vec<ProjectEnvVar>, ApiError>> {
-        let key = (project_id, environment.to_string());
+        let key = (project_id, environment.to_string(), target);
         Box::pin(async move {
             let lock = self.env_vars.read().await;
             Ok(lock
@@ -1055,13 +1091,14 @@ impl ProjectStore for MemoryProjectStore {
         })
     }
 
-    fn delete_env_var(
+    fn delete_env_var_for_target(
         &self,
         project_id: Uuid,
         environment: &str,
+        target: BuildTarget,
         key: &str,
     ) -> BoxFuture<'_, Result<bool, ApiError>> {
-        let scope_key = (project_id, environment.to_string());
+        let scope_key = (project_id, environment.to_string(), target);
         let var_key = key.to_string();
         Box::pin(async move {
             let mut lock = self.env_vars.write().await;

@@ -54,4 +54,14 @@ pub trait RuntimeAdapter: Send + Sync {
     fn promote_release(&self, _deployment: &Deployment) -> BoxFuture<'_, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Marks an upgraded streaming/WebSocket connection open so idle scale-to-zero does not sleep it.
+    fn on_connection_open(&self, _project_id: Uuid, _environment: &str) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Marks an upgraded streaming/WebSocket connection closed and refreshes its idle timer.
+    fn on_connection_close(&self, _project_id: Uuid, _environment: &str) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }

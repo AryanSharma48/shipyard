@@ -7,6 +7,8 @@ import worker, {
   flushEdgeTelemetry,
   isApiPath,
   isBotOrProbe,
+  isSocketIoPath,
+  isWebSocketUpgrade,
   resetTelemetryBuffer,
   rewriteApiPath,
   sanitizeStaticPath,
@@ -1064,5 +1066,95 @@ describe('multi-tenant Worker fetch handler', () => {
     expect(sentBatches[1]).toHaveLength(1);
     expect(sentBatches[1][0].request_count).toBe(4);
     expect(sentBatches[1][0].status_2xx).toBe(4);
+  });
+
+  it('routes WebSocket upgrades and /socket.io/* to backend on fullstack projects with Upgrade headers intact', async () => {
+    expect(isSocketIoPath('/socket.io')).toBe(true);
+    expect(isSocketIoPath('/socket.io/')).toBe(true);
+    expect(
+      isWebSocketUpgrade(
+        new Request('https://buzzer.shipyard.dev/socket.io/', {
+          headers: { upgrade: 'websocket', connection: 'Upgrade' },
+        }),
+      ),
+    ).toBe(true);
+
+    const upstreamCalls: Array<{ url: string; headers: Headers }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const headers = new Headers(init?.headers);
+      upstreamCalls.push({ url: String(input), headers });
+      if (headers.get('upgrade') === 'websocket') {
+        return {
+          status: 101,
+          headers: new Headers({ upgrade: 'websocket', connection: 'Upgrade' }),
+          webSocket: {},
+        } as unknown as Response;
+      }
+      return new Response('0{"sid":"abc"}', { status: 200 });
+    });
+
+    const env = makeEnv(
+      {
+        'route:buzzer': {
+          project_id: 'p-buzzer',
+          mode: 'fullstack',
+          active_deploy: 'p-buzzer/b1/',
+          backend_url: 'https://api.shipyard.dev/apps/p-buzzer',
+          strip_api_prefix: true,
+          cache_enabled: true,
+        },
+        'route:docs': {
+          project_id: 'p-docs',
+          mode: 'static',
+          active_deploy: 'p-docs/b1/',
+          backend_url: null,
+          strip_api_prefix: false,
+          cache_enabled: true,
+        },
+      },
+      {
+        'p-buzzer/b1/index.html': {
+          body: '<html>buzzer</html>',
+          contentType: 'text/html; charset=utf-8',
+        },
+      },
+    );
+
+    // 1. Socket.IO WebSocket upgrade at /socket.io/ goes to backend with Upgrade + Connection preserved and no x-shipyard-no-wake
+    const wsRes = await worker.fetch(
+      new Request('https://buzzer.shipyard.dev/socket.io/?EIO=4&transport=websocket', {
+        headers: {
+          upgrade: 'websocket',
+          connection: 'keep-alive, Upgrade',
+          'user-agent': 'curl/8.4.0',
+        },
+      }),
+      env,
+    );
+    expect(wsRes.status).toBe(101);
+    expect(upstreamCalls).toHaveLength(1);
+    expect(upstreamCalls[0].url).toBe(
+      'https://api.shipyard.dev/apps/p-buzzer/socket.io/?EIO=4&transport=websocket',
+    );
+    expect(upstreamCalls[0].headers.get('upgrade')).toBe('websocket');
+    expect(upstreamCalls[0].headers.get('connection')).toBe('Upgrade');
+    expect(upstreamCalls[0].headers.get('x-shipyard-no-wake')).toBeNull();
+
+    // 2. Socket.IO HTTP polling fallback at /socket.io/ also routes to backend (not R2 index.html)
+    const pollRes = await worker.fetch(
+      new Request('https://buzzer.shipyard.dev/socket.io/?EIO=4&transport=polling'),
+      env,
+    );
+    expect(pollRes.status).toBe(200);
+    expect(await pollRes.text()).toBe('0{"sid":"abc"}');
+
+    // 3. Static-only projects reject WebSocket upgrades cleanly with 426
+    const staticWs = await worker.fetch(
+      new Request('https://docs.shipyard.dev/ws', {
+        headers: { upgrade: 'websocket', connection: 'Upgrade' },
+      }),
+      env,
+    );
+    expect(staticWs.status).toBe(426);
   });
 });

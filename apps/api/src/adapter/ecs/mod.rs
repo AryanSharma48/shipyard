@@ -28,6 +28,7 @@ struct ActiveRoute {
     upstream_url: Option<String>,
     last_request_at: Instant,
     sleeping: bool,
+    active_connections: usize,
 }
 
 type WakeLockMap = HashMap<(Uuid, String), Arc<Mutex<()>>>;
@@ -259,6 +260,7 @@ impl EcsFargateRuntimeAdapter {
                 upstream_url: Some(upstream.clone()),
                 last_request_at: Instant::now(),
                 sleeping: false,
+                active_connections: 0,
             },
         );
 
@@ -543,14 +545,19 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             let upstream = format!("http://{public_ip}:{}", adapter.config.port);
 
             let env_name = key.1.clone();
-            adapter.routes.write().await.insert(
-                key,
-                ActiveRoute {
-                    upstream_url: Some(upstream.clone()),
-                    last_request_at: Instant::now(),
-                    sleeping: false,
-                },
-            );
+            {
+                let mut routes = adapter.routes.write().await;
+                let preserved_conns = routes.get(&key).map_or(0, |r| r.active_connections);
+                routes.insert(
+                    key,
+                    ActiveRoute {
+                        upstream_url: Some(upstream.clone()),
+                        last_request_at: Instant::now(),
+                        sleeping: false,
+                        active_connections: preserved_conns,
+                    },
+                );
+            }
 
             if desired == 0 {
                 adapter
@@ -572,6 +579,7 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                     .iter()
                     .filter(|(_, route)| {
                         !route.sleeping
+                            && route.active_connections == 0
                             && route.last_request_at.elapsed() >= adapter.config.idle_timeout
                     })
                     .map(|(k, _)| k.clone())
@@ -691,6 +699,7 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                                 upstream_url: None,
                                 last_request_at: Instant::now(),
                                 sleeping: false,
+                                active_connections: 0,
                             },
                         );
                         synced += 1;
@@ -699,6 +708,30 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             }
 
             Ok(synced)
+        })
+    }
+
+    fn on_connection_open(&self, project_id: Uuid, environment: &str) -> BoxFuture<'_, ()> {
+        let routes = self.routes.clone();
+        let key = (project_id, environment.to_string());
+        Box::pin(async move {
+            let mut lock = routes.write().await;
+            if let Some(route) = lock.get_mut(&key) {
+                route.active_connections = route.active_connections.saturating_add(1);
+                route.last_request_at = Instant::now();
+            }
+        })
+    }
+
+    fn on_connection_close(&self, project_id: Uuid, environment: &str) -> BoxFuture<'_, ()> {
+        let routes = self.routes.clone();
+        let key = (project_id, environment.to_string());
+        Box::pin(async move {
+            let mut lock = routes.write().await;
+            if let Some(route) = lock.get_mut(&key) {
+                route.active_connections = route.active_connections.saturating_sub(1);
+                route.last_request_at = Instant::now();
+            }
         })
     }
 }

@@ -226,6 +226,84 @@ describe('ProjectEnvPage (redaction-safe env editor)', () => {
     expect(screen.getAllByLabelText('Variable key')[1]).toHaveValue('JWT_SECRET');
     expect(screen.getAllByLabelText('Variable value')[1]).toHaveValue('s3cr3t=val');
   });
+
+  it('separates Frontend vs Backend tabs on Full-Stack projects, inserts ${SHIPYARD_APP_URL}, and rebuilds Frontend only', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(api, 'getProject').mockResolvedValue({
+      id: 'proj-1',
+      name: 'online-buzzer',
+      repo_url: 'https://github.com/acme/online-buzzer',
+      default_branch: 'main',
+      root_dir: null,
+      project_mode: 'fullstack',
+      frontend_root_dir: 'frontend',
+      backend_root_dir: 'backend',
+      owner_username: 'acme',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+    const listSpy = vi.spyOn(api, 'listEnvVars').mockResolvedValue({
+      project_id: 'proj-1',
+      environment: 'production',
+      target: 'frontend',
+      variables: [],
+    });
+    const upsertSpy = vi.spyOn(api, 'upsertEnvVars').mockResolvedValue({
+      project_id: 'proj-1',
+      environment: 'production',
+      target: 'frontend',
+      variables: [],
+    });
+    const buildSpy = vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue({
+      id: 'b-fe-2',
+      project_id: 'proj-1',
+      commit_sha: 'a237a2b',
+      branch: 'main',
+      status: 'queued',
+      build_target: 'frontend',
+      image_digest: null,
+      created_at: '2026-01-01T00:00:00Z',
+      started_at: null,
+      finished_at: null,
+      failure_reason: null,
+    });
+
+    renderEnvPage();
+
+    expect(await screen.findByRole('tab', { name: /Frontend \(Static Build\)/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(screen.getByRole('tab', { name: /Backend \(Container Runtime\)/i })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith('proj-1', 'production', 'frontend');
+    });
+
+    await user.click(screen.getByRole('button', { name: /\+ Add App URL \(WebSocket\)/i }));
+    const keyInput = screen.getByLabelText('Variable key');
+    const valInput = screen.getByLabelText('Variable value');
+    expect(valInput).toHaveValue('${SHIPYARD_APP_URL}');
+
+    await user.type(keyInput, 'VITE_BACKEND_URL');
+    await user.click(screen.getByRole('button', { name: /Save Changes \(1\)/i }));
+
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledWith('proj-1', {
+        environment: 'production',
+        target: 'frontend',
+        variables: { VITE_BACKEND_URL: '${SHIPYARD_APP_URL}' },
+      });
+    });
+
+    const rebuildBtn = await screen.findByRole('button', { name: /Rebuild Frontend/i });
+    await user.click(rebuildBtn);
+
+    await waitFor(() => {
+      expect(buildSpy).toHaveBeenCalledWith('proj-1', { target: 'frontend' });
+    });
+  });
 });
 
 describe('parseDotEnv', () => {

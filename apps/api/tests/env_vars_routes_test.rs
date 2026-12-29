@@ -397,3 +397,187 @@ async fn test_env_vars_protected_by_api_key_guard() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn test_fullstack_and_static_env_var_target_isolation_and_placeholders() {
+    use shipyard_api::builder::codebuild::{
+        expand_frontend_env_placeholders, is_safe_static_build_env_key,
+    };
+
+    let store = Arc::new(MemoryProjectStore::new());
+    let app = create_app(AppState::with_store(store.clone()));
+
+    let create_mode_project = |name: &str, mode: &str| {
+        let app = app.clone();
+        let name = name.to_string();
+        let mode = mode.to_string();
+        async move {
+            let payload = serde_json::json!({
+                "name": name,
+                "repo_url": format!("https://github.com/example/{name}"),
+                "project_mode": mode
+            });
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/projects")
+                        .method("POST")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+            let json = response_json(res.into_body()).await;
+            Uuid::parse_str(json["id"].as_str().unwrap()).unwrap()
+        }
+    };
+
+    let fs_id = create_mode_project("fs-isolated", "fullstack").await;
+    let static_id = create_mode_project("static-isolated", "static").await;
+    let backend_id = create_mode_project("backend-isolated", "backend").await;
+
+    // Static project defaults to frontend target and rejects backend target
+    let static_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{static_id}/env"))
+                .method("PUT")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"variables":{"CUSTOM_API":"${SHIPYARD_APP_URL}"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(static_put.status(), StatusCode::OK);
+    let static_json = response_json(static_put.into_body()).await;
+    assert_eq!(static_json["target"], "frontend");
+
+    let bad_static = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{static_id}/env?target=backend"))
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_static.status(), StatusCode::BAD_REQUEST);
+
+    // Backend project rejects frontend target
+    let bad_backend = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{backend_id}/env"))
+                .method("PUT")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"target":"frontend","variables":{"VITE_X":"1"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_backend.status(), StatusCode::BAD_REQUEST);
+
+    // Fullstack project isolates frontend vs backend env vars completely
+    let put_fe = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{fs_id}/env"))
+                .method("PUT")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"target":"frontend","variables":{"VITE_BACKEND_URL":"${SHIPYARD_APP_URL}","SHARED_NAME":"fe-val"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_fe.status(), StatusCode::OK);
+
+    let put_be = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{fs_id}/env"))
+                .method("PUT")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"target":"backend","variables":{"DATABASE_URL":"postgres://db","SHARED_NAME":"be-val"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_be.status(), StatusCode::OK);
+
+    // Default store.list_env_vars (used by ECS Fargate runtime) ONLY sees backend vars
+    let ecs_vars = store.list_env_vars(fs_id, "production").await.unwrap();
+    assert_eq!(ecs_vars.len(), 2);
+    assert!(ecs_vars.iter().all(|v| v.key != "VITE_BACKEND_URL"));
+    assert_eq!(
+        ecs_vars
+            .iter()
+            .find(|v| v.key == "SHARED_NAME")
+            .unwrap()
+            .value,
+        "be-val"
+    );
+
+    let fe_vars = store
+        .list_env_vars_for_target(
+            fs_id,
+            "production",
+            shipyard_api::models::BuildTarget::Frontend,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fe_vars.len(), 2);
+    assert!(fe_vars.iter().all(|v| v.key != "DATABASE_URL"));
+
+    // Deleting SHARED_NAME from frontend leaves backend SHARED_NAME intact
+    let del_fe = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/projects/{fs_id}/env/SHARED_NAME?target=frontend"))
+                .method("DELETE")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_fe.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        store
+            .list_env_vars(fs_id, "production")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Placeholder expansion & static build env key safety checks
+    assert_eq!(
+        expand_frontend_env_placeholders(
+            "${SHIPYARD_API_URL}|${SHIPYARD_APP_URL}|${SHIPYARD_BACKEND_URL}",
+            "https://buzzer.shipyardcloud.site",
+            "https://buzzer.shipyardcloud.site/api"
+        ),
+        "https://buzzer.shipyardcloud.site/api|https://buzzer.shipyardcloud.site|https://buzzer.shipyardcloud.site/api"
+    );
+    assert!(is_safe_static_build_env_key("VITE_BACKEND_URL"));
+    assert!(is_safe_static_build_env_key("NEXT_PUBLIC_API"));
+    assert!(!is_safe_static_build_env_key("R2_STAGING_PUT_URL"));
+    assert!(!is_safe_static_build_env_key("SHIPYARD_INSTALL_CMD"));
+    assert!(!is_safe_static_build_env_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!is_safe_static_build_env_key("LD_PRELOAD"));
+}

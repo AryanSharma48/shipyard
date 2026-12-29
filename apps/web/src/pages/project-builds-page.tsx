@@ -11,7 +11,14 @@ import { Panel } from '@/components/ui/panel';
 import { useBuildLogs } from '@/hooks/use-build-logs';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, shortSha } from '@/lib/utils';
-import { api, type Build, type BuildTarget } from '@/services/api';
+import {
+  api,
+  createManualBuildBatchId,
+  isMonorepoFullstack,
+  type Build,
+  type BuildTarget,
+  type Deployment,
+} from '@/services/api';
 
 const ACTIVE_BUILD_STATUSES = new Set(['queued', 'building']);
 const ACTIVE_DEPLOY_STATUSES = new Set([
@@ -36,10 +43,23 @@ export function formatDuration(
   return `${mins}m ${secs}s`;
 }
 
+function findLinkedDeployment(
+  build: Build | undefined,
+  deployments: Deployment[],
+): Deployment | undefined {
+  if (!build) return undefined;
+  if (build.build_target === 'frontend') {
+    if (!build.artifact_prefix) return undefined;
+    return deployments.find((d) => d.frontend_deploy_prefix === build.artifact_prefix);
+  }
+  return deployments.find((d) => d.build_id === build.id);
+}
+
 export function ProjectBuildsPage() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
   const queryClient = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [targetFilter, setTargetFilter] = useState<'all' | BuildTarget>('all');
 
   const projectQuery = useQuery({
     queryKey: queryKeys.projects.detail(projectId),
@@ -57,9 +77,16 @@ export function ProjectBuildsPage() {
   });
 
   const builds = buildsQuery.data ?? [];
+  const filteredBuilds =
+    targetFilter === 'all' ? builds : builds.filter((b) => b.build_target === targetFilter);
   const hasActiveBuild = builds.some((b) => ACTIVE_BUILD_STATUSES.has(b.status.toLowerCase()));
-  const selected: Build | undefined = builds.find((b) => b.id === selectedId) ?? builds[0];
+  const selected: Build | undefined =
+    filteredBuilds.find((b) => b.id === selectedId) ?? filteredBuilds[0];
   const isSelectedSucceeded = selected?.status.toLowerCase() === 'succeeded';
+  const latestForSelectedTarget = selected
+    ? builds.find((b) => b.build_target === selected.build_target)
+    : undefined;
+  const isLatestForTarget = Boolean(selected && latestForSelectedTarget?.id === selected.id);
 
   const deploymentsQuery = useQuery({
     queryKey: queryKeys.deployments.list(projectId),
@@ -68,17 +95,15 @@ export function ProjectBuildsPage() {
     refetchInterval: (query) => {
       const list = query.state.data ?? [];
       if (list.some((d) => ACTIVE_DEPLOY_STATUSES.has(d.status.toLowerCase()))) return 5000;
-      if (selected && selected.status.toLowerCase() === 'succeeded') {
-        const linked = list.find((d) => d.build_id === selected.id);
+      if (selected && isLatestForTarget && selected.status.toLowerCase() === 'succeeded') {
+        const linked = findLinkedDeployment(selected, list);
         if (!linked) return 5000;
       }
       return false;
     },
   });
 
-  const linkedDeployment = selected
-    ? (deploymentsQuery.data ?? []).find((d) => d.build_id === selected.id)
-    : undefined;
+  const linkedDeployment = findLinkedDeployment(selected, deploymentsQuery.data ?? []);
   const linkedDeployStatus = linkedDeployment?.status.toLowerCase() ?? '';
   const liveUrl = projectQuery.data ? api.appUrl(projectQuery.data) : null;
   const [now, setNow] = useState(() => Date.now());
@@ -105,9 +130,18 @@ export function ProjectBuildsPage() {
         return { created: [created], partialError: false };
       }
       if (projectMode === 'fullstack') {
+        const deliveryId = isMonorepoFullstack(projectQuery.data)
+          ? createManualBuildBatchId()
+          : undefined;
         const [feRes, beRes] = await Promise.allSettled([
-          api.triggerProjectBuild(projectId, { target: 'frontend' }),
-          api.triggerProjectBuild(projectId, { target: 'backend' }),
+          api.triggerProjectBuild(projectId, {
+            target: 'frontend',
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          }),
+          api.triggerProjectBuild(projectId, {
+            target: 'backend',
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          }),
         ]);
         const created = [
           feRes.status === 'fulfilled' ? feRes.value : null,
@@ -208,9 +242,38 @@ export function ProjectBuildsPage() {
   return (
     <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
       <div className="space-y-2 lg:col-span-5">
+        {projectMode === 'fullstack' && (
+          <div
+            className="inline-flex rounded-control border border-border bg-panel p-1"
+            role="tablist"
+            aria-label="Filter builds by target"
+          >
+            {(['all', 'frontend', 'backend'] as const).map((tab) => {
+              const active = targetFilter === tab;
+              return (
+                <button
+                  key={tab}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setTargetFilter(tab)}
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs font-medium capitalize transition-colors',
+                    active
+                      ? 'bg-foreground text-panel shadow-sm'
+                      : 'text-muted hover:text-foreground',
+                  )}
+                >
+                  {tab}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-1">
           <span className="text-xs font-medium text-muted">
-            {builds.length} {builds.length === 1 ? 'build' : 'builds'}
+            {filteredBuilds.length} {filteredBuilds.length === 1 ? 'build' : 'builds'}
           </span>
           <div className="flex items-center gap-1">
             {projectMode === 'fullstack' && (
@@ -248,7 +311,7 @@ export function ProjectBuildsPage() {
           </div>
         </div>
 
-        {builds.map((b) => {
+        {filteredBuilds.map((b) => {
           const isSelected = selected?.id === b.id;
           const isActive = ACTIVE_BUILD_STATUSES.has(b.status.toLowerCase());
           const timeLabel = isActive
@@ -403,18 +466,22 @@ export function ProjectBuildsPage() {
           )}
 
           {isSelectedSucceeded &&
+            isLatestForTarget &&
             (!linkedDeployment || ACTIVE_DEPLOY_STATUSES.has(linkedDeployStatus)) && (
               <Panel className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-foreground">
-                      Deploying container
+                      {selected.build_target === 'frontend'
+                        ? 'Publishing frontend release'
+                        : 'Deploying container'}
                     </span>
                     {linkedDeployment && <StatusBadge status={linkedDeployment.status} />}
                   </div>
                   <p className="text-xs text-muted">
-                    Image built — starting container and running health checks. Your live URL will
-                    appear here once healthy.
+                    {selected.build_target === 'frontend'
+                      ? 'Static bundle uploaded to R2 — waiting for edge route flip (or paired backend build on monorepo deploys).'
+                      : 'Image built — starting container and running health checks. Your live URL will appear here once healthy.'}
                   </p>
                 </div>
                 <Link

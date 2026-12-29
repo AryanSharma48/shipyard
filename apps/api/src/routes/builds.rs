@@ -92,6 +92,7 @@ pub struct TriggerBuildRequest {
     pub branch: Option<String>,
     pub commit_sha: Option<String>,
     pub target: Option<BuildTarget>,
+    pub delivery_id: Option<String>,
 }
 
 pub async fn get_build(
@@ -338,6 +339,35 @@ pub async fn trigger_project_build(
         }
     };
 
+    let delivery_id = match req
+        .delivery_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if raw.len() > 128 || !raw.chars().all(|c| c.is_ascii_graphic()) {
+                return Err(ApiError::BadRequest(
+                    "Invalid delivery_id: must be 1-128 printable ASCII characters without whitespace"
+                        .to_string(),
+                ));
+            }
+            if state
+                .store
+                .find_build_by_delivery_target(project.id, raw, target)
+                .await?
+                .is_some()
+            {
+                return Err(ApiError::Conflict(format!(
+                    "Build target '{}' already exists for delivery_id '{raw}'",
+                    target.as_str()
+                )));
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+
     let build = Build {
         id: Uuid::new_v4(),
         project_id: project.id,
@@ -347,7 +377,7 @@ pub async fn trigger_project_build(
         build_target: target,
         image_digest: None,
         artifact_prefix: None,
-        delivery_id: None,
+        delivery_id,
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,

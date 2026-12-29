@@ -1076,3 +1076,135 @@ async fn inspect_github_repo_handles_cap_malformed_json_and_hard_404() {
     assert!(find_dir("app-8")["is_static"].is_null());
     assert_eq!(find_dir("app-8")["runtime_ambiguous"], true);
 }
+
+#[tokio::test]
+async fn manual_fullstack_monorepo_builds_with_shared_delivery_id_produce_single_release() {
+    let store = Arc::new(MemoryProjectStore::new());
+    let queue = Arc::new(MemoryJobQueue::new());
+    let adapter = Arc::new(MockRuntimeAdapter::new());
+    let state = AppState::new(store.clone(), adapter.clone(), queue.clone(), "s".into());
+    let app = create_app(state);
+
+    let proj_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/projects")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "online-buzzer",
+                        "repo_url": "https://github.com/acme/online-buzzer",
+                        "project_mode": "fullstack",
+                        "frontend_root_dir": "frontend",
+                        "backend_root_dir": "backend",
+                        "strip_api_prefix": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proj_resp.status(), StatusCode::CREATED);
+    let proj: Project = serde_json::from_value(read_json(proj_resp).await).unwrap();
+    assert!(proj.strip_api_prefix);
+
+    let sha = "a237a2b8fde80000000000000000000000000000";
+    let batch_id = "manual-batch-123";
+
+    let fe_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/projects/{}/builds", proj.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "target": "frontend",
+                        "commit_sha": sha,
+                        "delivery_id": batch_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fe_resp.status(), StatusCode::ACCEPTED);
+
+    // Duplicate target under same delivery_id is rejected (409)
+    let dup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/projects/{}/builds", proj.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "target": "frontend",
+                        "commit_sha": sha,
+                        "delivery_id": batch_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+
+    let worker = BuildWorker::with_adapter(store.clone(), queue.clone(), adapter);
+
+    // Even if frontend finishes before backend is queued, expects_sibling prevents premature deploy
+    let (fe_build, fe_dep) = worker
+        .process_one_job_with_deployment()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fe_build.status, BuildStatus::Succeeded);
+    assert!(fe_dep.is_none());
+
+    let be_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/projects/{}/builds", proj.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "target": "backend",
+                        "commit_sha": sha,
+                        "delivery_id": batch_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(be_resp.status(), StatusCode::ACCEPTED);
+
+    let (be_build, be_dep) = worker
+        .process_one_job_with_deployment()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(be_build.status, BuildStatus::Succeeded);
+    let dep = be_dep.expect("combined release should deploy once both targets succeed");
+    assert_eq!(dep.build_id, Some(be_build.id));
+    assert_eq!(dep.frontend_deploy_prefix, fe_build.artifact_prefix);
+
+    let deployments = store
+        .list_deployments_by_project(proj.id, 10)
+        .await
+        .unwrap();
+    assert_eq!(deployments.len(), 1);
+    assert_eq!(
+        deployments[0].status,
+        shipyard_api::models::DeploymentStatus::Healthy
+    );
+}

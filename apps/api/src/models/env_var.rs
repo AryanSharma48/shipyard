@@ -1,4 +1,5 @@
 use crate::error::ApiError;
+use crate::models::BuildTarget;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,6 +65,7 @@ pub fn validate_env_key(key: &str) -> Result<(), ApiError> {
 pub struct ProjectEnvVar {
     pub project_id: Uuid,
     pub environment: String,
+    pub target: BuildTarget,
     pub key: String,
     pub value: String,
     pub created_at: DateTime<Utc>,
@@ -92,12 +94,15 @@ impl MaskedEnvVar {
 pub struct ProjectEnvVarsResponse {
     pub project_id: Uuid,
     pub environment: String,
+    pub target: BuildTarget,
     pub variables: Vec<MaskedEnvVar>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertEnvVarsRequest {
     pub environment: Option<String>,
+    #[serde(default)]
+    pub target: Option<BuildTarget>,
     pub variables: BTreeMap<String, String>,
 }
 
@@ -124,4 +129,6 @@ impl UpsertEnvVarsRequest {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct EnvScopeQuery {
     pub environment: Option<String>,
+    #[serde(default)]
+    pub target: Option<BuildTarget>,
 }

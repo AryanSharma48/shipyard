@@ -1,10 +1,11 @@
+use crate::adapter::ecs::{format_app_url, slugify_project_name};
 use crate::aws::{AwsCredentials, AwsSigV4Client, non_empty_env};
 use crate::builder::detector::{DetectedRuntime, detect_runtime_from_github};
 use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
 use crate::builder::docker_template::DockerfileGenerator;
 use crate::error::ApiError;
 use crate::github_app::GitHubAppClient;
-use crate::models::{BuildTarget, normalize_root_dir};
+use crate::models::{BuildTarget, Project, normalize_root_dir};
 use crate::queue::BuildJob;
 use crate::r2::{R2Client, R2Config};
 use crate::store::{BoxFuture, ProjectStore};
@@ -238,11 +239,20 @@ impl CodeBuildContainerRunner {
 
             let mut public_env_vars: Vec<(String, String)> = Vec::new();
             if let Some(store) = &self.store {
-                let vars = store.list_env_vars(job.project_id, "production").await?;
+                let project = store.get_project(job.project_id).await?;
+                let vars = store
+                    .list_env_vars_for_target(job.project_id, "production", BuildTarget::Frontend)
+                    .await?;
+                let (app_url, api_url) =
+                    resolve_frontend_platform_urls(project.as_ref(), job.project_id);
                 public_env_vars = vars
                     .into_iter()
-                    .filter(|v| is_public_frontend_env_key(&v.key))
-                    .map(|v| (v.key, v.value))
+                    .filter(|v| is_safe_static_build_env_key(&v.key))
+                    .map(|v| {
+                        let expanded =
+                            expand_frontend_env_placeholders(&v.value, &app_url, &api_url);
+                        (v.key, expanded)
+                    })
                     .collect();
                 public_env_vars.sort_by(|a, b| a.0.cmp(&b.0));
             }
@@ -652,6 +662,71 @@ fn is_public_frontend_env_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Allows any user-defined POSIX env key in `frontend`-scoped static builds except internal
+/// CodeBuild/Shipyard orchestration and shell-injection variables.
+pub fn is_safe_static_build_env_key(key: &str) -> bool {
+    const BLOCKED_EXACT: &[&str] = &[
+        "REPO_URL",
+        "COMMIT_SHA",
+        "BRANCH",
+        "ROOT_DIR",
+        "R2_STAGING_PUT_URL",
+        "GITHUB_INSTALLATION_TOKEN",
+        "PATH",
+        "HOME",
+        "PWD",
+        "SHLVL",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+    ];
+    const BLOCKED_PREFIXES: &[&str] = &["SHIPYARD_", "CODEBUILD_", "AWS_"];
+
+    if key.is_empty() || BLOCKED_EXACT.contains(&key) {
+        return false;
+    }
+    if BLOCKED_PREFIXES.iter().any(|p| key.starts_with(p)) {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+pub fn resolve_frontend_platform_urls(
+    project: Option<&Project>,
+    project_id: Uuid,
+) -> (String, String) {
+    let public_base = non_empty_env("SHIPYARD_PUBLIC_BASE_URL")
+        .unwrap_or_else(|| "http://127.0.0.1:3000".to_string());
+    let app_domain = non_empty_env("SHIPYARD_APP_DOMAIN");
+    let slug = project
+        .and_then(|p| {
+            p.effective_subdomain().or_else(|| {
+                let s = slugify_project_name(&p.name);
+                (!s.is_empty()).then_some(s)
+            })
+        })
+        .unwrap_or_else(|| project_id.to_string());
+
+    let app_url = format_app_url(&public_base, app_domain.as_deref(), &slug)
+        .trim_end_matches('/')
+        .to_string();
+    let api_url = format!("{app_url}/api");
+    (app_url, api_url)
+}
+
+pub fn expand_frontend_env_placeholders(value: &str, app_url: &str, api_url: &str) -> String {
+    value
+        .replace("${SHIPYARD_API_URL}", api_url)
+        .replace("${SHIPYARD_BACKEND_URL}", api_url)
+        .replace("${SHIPYARD_APP_URL}", app_url)
 }
 
 fn env_var_json(name: &str, value: &str) -> serde_json::Value {

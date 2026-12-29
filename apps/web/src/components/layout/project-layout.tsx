@@ -6,7 +6,7 @@ import { Alert } from '@/components/ui/alert';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, safeHttpUrl, shortSha } from '@/lib/utils';
-import { api } from '@/services/api';
+import { api, createManualBuildBatchId, isMonorepoFullstack } from '@/services/api';
 
 export function ProjectLayout() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
@@ -21,11 +21,19 @@ export function ProjectLayout() {
 
   const triggerBuildMutation = useMutation({
     mutationFn: async () => {
-      const mode = projectQuery.data?.project_mode ?? 'backend';
+      const proj = projectQuery.data;
+      const mode = proj?.project_mode ?? 'backend';
       if (mode === 'fullstack') {
+        const deliveryId = isMonorepoFullstack(proj) ? createManualBuildBatchId() : undefined;
         const [feRes, beRes] = await Promise.allSettled([
-          api.triggerProjectBuild(projectId, { target: 'frontend' }),
-          api.triggerProjectBuild(projectId, { target: 'backend' }),
+          api.triggerProjectBuild(projectId, {
+            target: 'frontend',
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          }),
+          api.triggerProjectBuild(projectId, {
+            target: 'backend',
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          }),
         ]);
         const created = [
           feRes.status === 'fulfilled' ? feRes.value : null,
@@ -65,7 +73,15 @@ export function ProjectLayout() {
   const copyLiveUrl = () => {
     if (!project) return;
     navigator.clipboard.writeText(api.appUrl(project));
-    toast.success('Live proxy URL copied.');
+    toast.success(
+      project.project_mode === 'fullstack' ? 'Frontend URL copied.' : 'Live proxy URL copied.',
+    );
+  };
+
+  const copyBackendUrl = () => {
+    if (!project) return;
+    navigator.clipboard.writeText(api.backendProxyUrl(project));
+    toast.success('Direct backend URL copied.');
   };
 
   if (projectQuery.isLoading) {
@@ -168,6 +184,11 @@ export function ProjectLayout() {
             <Button variant="secondary" size="sm" onClick={copyLiveUrl}>
               Copy URL
             </Button>
+            {project.project_mode === 'fullstack' && (
+              <Button variant="secondary" size="sm" onClick={copyBackendUrl}>
+                Copy Backend URL
+              </Button>
+            )}
             <a
               href={api.appUrl(project)}
               target="_blank"

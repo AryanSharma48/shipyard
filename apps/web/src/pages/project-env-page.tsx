@@ -9,8 +9,8 @@ import { Input, Select } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
 import { parseDotEnv, POSIX_ENV_KEY_RE, type ParsedEnvEntry } from '@/lib/env-parser';
 import { queryKeys } from '@/lib/queryKeys';
-import { formatRelativeTime } from '@/lib/utils';
-import { api } from '@/services/api';
+import { cn, formatRelativeTime } from '@/lib/utils';
+import { api, type BuildTarget } from '@/services/api';
 
 const ENV_SKELETONS = [1, 2, 3];
 const MAX_ENV_FILE_BYTES = 1_000_000;
@@ -31,6 +31,8 @@ export function ProjectEnvPage() {
   const queryClient = useQueryClient();
 
   const [environment, setEnvironment] = useState('production');
+  const [activeTarget, setActiveTarget] = useState<BuildTarget>('frontend');
+  const [lastSavedTarget, setLastSavedTarget] = useState<BuildTarget | null>(null);
   // Existing keys explicitly opened for value replacement: key -> { value, showValue }
   const [replacements, setReplacements] = useState<
     Record<string, { value: string; showValue: boolean }>
@@ -42,23 +44,43 @@ export function ProjectEnvPage() {
   const [showRedeployPrompt, setShowRedeployPrompt] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const projectQuery = useQuery({
+    queryKey: queryKeys.projects.detail(projectId),
+    queryFn: () => api.getProject(projectId),
+    enabled: Boolean(projectId),
+  });
+  const projectMode = projectQuery.data?.project_mode;
+  const isFullstack = projectMode === 'fullstack';
+  const scopedTarget: BuildTarget | undefined = isFullstack ? activeTarget : undefined;
+  const effectiveRedeployTarget: BuildTarget | undefined = isFullstack
+    ? (lastSavedTarget ?? activeTarget)
+    : projectMode === 'static'
+      ? 'frontend'
+      : undefined;
+
   const envQuery = useQuery({
-    queryKey: queryKeys.envVars.list(projectId, environment),
-    queryFn: () => api.listEnvVars(projectId, environment),
+    queryKey: queryKeys.envVars.list(projectId, environment, scopedTarget),
+    queryFn: () => api.listEnvVars(projectId, environment, scopedTarget),
   });
 
   const existingVars = envQuery.data?.variables ?? [];
 
   const upsertMutation = useMutation({
     mutationFn: (variables: Record<string, string>) =>
-      api.upsertEnvVars(projectId, { environment, variables }),
+      api.upsertEnvVars(projectId, {
+        environment,
+        ...(scopedTarget ? { target: scopedTarget } : {}),
+        variables,
+      }),
     onSuccess: () => {
-      toast.success(`Saved environment variables for ${environment}.`);
+      const scopeLabel = scopedTarget ? `${scopedTarget} (${environment})` : environment;
+      toast.success(`Saved environment variables for ${scopeLabel}.`);
       setReplacements({});
       setDrafts([]);
+      if (scopedTarget) setLastSavedTarget(scopedTarget);
       setShowRedeployPrompt(true);
       queryClient.invalidateQueries({
-        queryKey: queryKeys.envVars.list(projectId, environment),
+        queryKey: queryKeys.envVars.list(projectId, environment, scopedTarget),
       });
     },
     onError: (err: Error) => {
@@ -67,10 +89,11 @@ export function ProjectEnvPage() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (key: string) => api.deleteEnvVar(projectId, key, environment),
+    mutationFn: (key: string) => api.deleteEnvVar(projectId, key, environment, scopedTarget),
     onSuccess: (_data, key) => {
       toast.success(`Deleted ${key} from ${environment}.`);
       setConfirmDeleteKey(null);
+      if (scopedTarget) setLastSavedTarget(scopedTarget);
       setShowRedeployPrompt(true);
       setReplacements((prev) => {
         const next = { ...prev };
@@ -78,7 +101,7 @@ export function ProjectEnvPage() {
         return next;
       });
       queryClient.invalidateQueries({
-        queryKey: queryKeys.envVars.list(projectId, environment),
+        queryKey: queryKeys.envVars.list(projectId, environment, scopedTarget),
       });
     },
     onError: (err: Error) => {
@@ -87,9 +110,16 @@ export function ProjectEnvPage() {
   });
 
   const redeployMutation = useMutation({
-    mutationFn: () => api.triggerProjectBuild(projectId, {}),
+    mutationFn: () =>
+      api.triggerProjectBuild(
+        projectId,
+        effectiveRedeployTarget ? { target: effectiveRedeployTarget } : {},
+      ),
     onSuccess: () => {
-      toast.success('Redeploy triggered with updated environment variables.');
+      const label = isFullstack
+        ? `${effectiveRedeployTarget === 'frontend' ? 'Frontend' : 'Backend'} build`
+        : 'Redeploy';
+      toast.success(`${label} triggered with updated environment variables.`);
       setShowRedeployPrompt(false);
       queryClient.invalidateQueries({
         queryKey: queryKeys.builds.list(projectId),
@@ -99,6 +129,18 @@ export function ProjectEnvPage() {
       toast.error(err.message || 'Failed to trigger redeploy.');
     },
   });
+
+  const handleTargetChange = (nextTarget: BuildTarget) => {
+    if (nextTarget === activeTarget) return;
+    setActiveTarget(nextTarget);
+    setReplacements({});
+    setDrafts([]);
+    setConfirmDeleteKey(null);
+  };
+
+  const insertBackendUrlPlaceholder = (placeholder: string) => {
+    setDrafts((prev) => [...prev, createDraftRow('', placeholder)]);
+  };
 
   const handleEnvironmentChange = (nextEnv: string) => {
     setEnvironment(nextEnv);
@@ -266,6 +308,35 @@ export function ProjectEnvPage() {
 
   return (
     <form onSubmit={handleSave} className="space-y-4">
+      {isFullstack && (
+        <div
+          className="inline-flex rounded-control border border-border bg-panel p-1"
+          role="tablist"
+          aria-label="Environment variable target"
+        >
+          {(['frontend', 'backend'] as const).map((target) => {
+            const selected = activeTarget === target;
+            return (
+              <button
+                key={target}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => handleTargetChange(target)}
+                className={cn(
+                  'rounded px-3 py-1.5 text-xs font-medium transition-colors duration-150',
+                  selected
+                    ? 'bg-foreground text-panel shadow-sm'
+                    : 'text-muted hover:text-foreground',
+                )}
+              >
+                {target === 'frontend' ? 'Frontend (Static Build)' : 'Backend (Container Runtime)'}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <Panel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="flex items-center gap-3">
           <div className="text-xs font-medium text-foreground">Environment</div>
@@ -288,6 +359,26 @@ export function ProjectEnvPage() {
             aria-label="Import .env file"
             className="hidden"
           />
+          {((isFullstack && activeTarget === 'frontend') || projectMode === 'static') && (
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => insertBackendUrlPlaceholder('${SHIPYARD_API_URL}')}
+              >
+                + Add API URL (/api)
+              </Button>
+              {isFullstack && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => insertBackendUrlPlaceholder('${SHIPYARD_APP_URL}')}
+                >
+                  + Add App URL (WebSocket)
+                </Button>
+              )}
+            </>
+          )}
           <Button
             variant="secondary"
             size="sm"
@@ -322,9 +413,13 @@ export function ProjectEnvPage() {
           className="flex flex-wrap items-center justify-between gap-3 text-foreground"
         >
           <span>
-            Environment variables updated for{' '}
-            <span className="font-mono font-medium">{environment}</span>. Redeploy to apply the new
-            values.
+            {isFullstack
+              ? `${effectiveRedeployTarget === 'frontend' ? 'Frontend' : 'Backend'} environment variables updated for `
+              : 'Environment variables updated for '}
+            <span className="font-mono font-medium">{environment}</span>.{' '}
+            {isFullstack && effectiveRedeployTarget === 'frontend'
+              ? 'Rebuild the frontend to bake the updated values into your static bundle.'
+              : 'Redeploy to apply the new values.'}
           </span>
           <span className="flex items-center gap-2">
             <Button
@@ -334,7 +429,11 @@ export function ProjectEnvPage() {
               disabled={redeployMutation.isPending}
               aria-busy={redeployMutation.isPending}
             >
-              {redeployMutation.isPending ? 'Triggering...' : 'Redeploy'}
+              {redeployMutation.isPending
+                ? 'Triggering...'
+                : isFullstack
+                  ? `Rebuild ${effectiveRedeployTarget === 'frontend' ? 'Frontend' : 'Backend'}`
+                  : 'Redeploy'}
             </Button>
             <Button
               variant="ghost"
