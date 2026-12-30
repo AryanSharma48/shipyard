@@ -94,19 +94,27 @@ impl AwsSigV4Client {
         }
     }
 
-    pub fn with_client(client: reqwest::Client, credentials: AwsCredentials) -> Self {
-        Self {
-            client,
-            credentials,
-        }
-    }
-
-    pub fn credentials(&self) -> &AwsCredentials {
-        &self.credentials
-    }
-
     pub fn region(&self) -> &str {
         &self.credentials.region
+    }
+
+    fn derive_sigv4_signature(
+        &self,
+        date_stamp: &str,
+        service: &str,
+        string_to_sign: &str,
+    ) -> Result<String, ApiError> {
+        let k_date = hmac_sha256(
+            format!("AWS4{}", self.credentials.secret_access_key).as_bytes(),
+            date_stamp.as_bytes(),
+        )?;
+        let k_region = hmac_sha256(&k_date, self.credentials.region.as_bytes())?;
+        let k_service = hmac_sha256(&k_region, service.as_bytes())?;
+        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+        Ok(hex::encode(hmac_sha256(
+            &k_signing,
+            string_to_sign.as_bytes(),
+        )?))
     }
 
     pub fn sign_headers(
@@ -121,20 +129,7 @@ impl AwsSigV4Client {
             )));
         }
 
-        let parsed = reqwest::Url::parse(req.url)
-            .map_err(|err| ApiError::Internal(format!("Invalid AWS URL '{}': {err}", req.url)))?;
-        let host_base = parsed
-            .host_str()
-            .ok_or_else(|| ApiError::Internal(format!("AWS URL '{}' is missing host", req.url)))?;
-        let host = match parsed.port() {
-            Some(port) => format!("{host_base}:{port}"),
-            None => host_base.to_string(),
-        };
-        let canonical_uri = if parsed.path().is_empty() {
-            "/"
-        } else {
-            parsed.path()
-        };
+        let (parsed, host, canonical_uri) = parse_sigv4_url(req.url)?;
         let canonical_query = parsed.query().unwrap_or("");
 
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -179,15 +174,7 @@ impl AwsSigV4Client {
             "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
             hex::encode(Sha256::digest(canonical_request.as_bytes()))
         );
-
-        let k_date = hmac_sha256(
-            format!("AWS4{}", self.credentials.secret_access_key).as_bytes(),
-            date_stamp.as_bytes(),
-        )?;
-        let k_region = hmac_sha256(&k_date, self.credentials.region.as_bytes())?;
-        let k_service = hmac_sha256(&k_region, req.service.as_bytes())?;
-        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+        let signature = self.derive_sigv4_signature(&date_stamp, req.service, &string_to_sign)?;
 
         let authorization = format!(
             "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers_str}, Signature={signature}",
@@ -252,20 +239,7 @@ impl AwsSigV4Client {
                 "Credentials are not configured for {service} presigning"
             )));
         }
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|err| ApiError::Internal(format!("Invalid URL '{url}': {err}")))?;
-        let host_base = parsed
-            .host_str()
-            .ok_or_else(|| ApiError::Internal(format!("URL '{url}' is missing host")))?;
-        let host = match parsed.port() {
-            Some(port) => format!("{host_base}:{port}"),
-            None => host_base.to_string(),
-        };
-        let canonical_uri = if parsed.path().is_empty() {
-            "/"
-        } else {
-            parsed.path()
-        };
+        let (parsed, host, canonical_uri) = parse_sigv4_url(url)?;
 
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
@@ -302,15 +276,7 @@ impl AwsSigV4Client {
             "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
             hex::encode(Sha256::digest(canonical_request.as_bytes()))
         );
-
-        let k_date = hmac_sha256(
-            format!("AWS4{}", self.credentials.secret_access_key).as_bytes(),
-            date_stamp.as_bytes(),
-        )?;
-        let k_region = hmac_sha256(&k_date, self.credentials.region.as_bytes())?;
-        let k_service = hmac_sha256(&k_region, service.as_bytes())?;
-        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+        let signature = self.derive_sigv4_signature(&date_stamp, service, &string_to_sign)?;
 
         Ok(format!(
             "{}://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}",
@@ -388,42 +354,13 @@ impl AwsSigV4Client {
 
         // shortcut: capped at 10 pages (~10MB) per fetch; switch to FilterLogEvents/streaming if needed
         for _ in 0..10 {
-            let mut payload = serde_json::json!({
-                "logGroupName": group,
-                "logStreamName": stream,
-                "startFromHead": true,
-            });
-            if let Some(token) = &next_token {
-                payload["nextToken"] = serde_json::Value::String(token.clone());
-            }
-
-            let response = self
-                .post_json_rpc(
-                    logs_endpoint,
-                    "logs",
-                    "application/x-amz-json-1.1",
-                    "Logs_20140328.GetLogEvents",
-                    &payload,
-                )
+            let (chunk, new_token) = self
+                .fetch_cloudwatch_log_chunk(logs_endpoint, group, stream, next_token.as_deref())
                 .await?;
-
-            let Some(events) = response.get("events").and_then(|v| v.as_array()) else {
-                break;
-            };
-            if events.is_empty() {
+            if chunk.is_empty() {
                 break;
             }
-
-            for ev in events {
-                if let Some(msg) = ev.get("message").and_then(|v| v.as_str()) {
-                    lines.push(msg.trim_end_matches(['\r', '\n']).to_string());
-                }
-            }
-
-            let new_token = response
-                .get("nextForwardToken")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            lines.extend(chunk);
             if new_token.is_none() || new_token == next_token {
                 break;
             }
@@ -485,6 +422,24 @@ impl AwsSigV4Client {
 
         Ok((lines, next_forward_token))
     }
+}
+
+fn parse_sigv4_url(url: &str) -> Result<(reqwest::Url, String, String), ApiError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| ApiError::Internal(format!("Invalid AWS URL '{url}': {err}")))?;
+    let host_base = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::Internal(format!("AWS URL '{url}' is missing host")))?;
+    let host = match parsed.port() {
+        Some(port) => format!("{host_base}:{port}"),
+        None => host_base.to_string(),
+    };
+    let canonical_uri = if parsed.path().is_empty() {
+        "/".to_string()
+    } else {
+        parsed.path().to_string()
+    };
+    Ok((parsed, host, canonical_uri))
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, ApiError> {

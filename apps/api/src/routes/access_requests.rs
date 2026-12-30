@@ -172,19 +172,28 @@ pub async fn list_access_requests(
     Ok(Json(items))
 }
 
+async fn set_access_request_status(
+    state: AppState,
+    caller: Option<Extension<AuthUser>>,
+    github_id: i64,
+    status: AccessRequestStatus,
+) -> Result<Json<AccessRequest>, ApiError> {
+    require_admin(&state, caller.as_deref())?;
+    let updated = state
+        .store
+        .update_access_request_status(github_id, status)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Access request {github_id} not found")))?;
+    Ok(Json(updated))
+}
+
 /// POST /admin/access-requests/{github_id}/approve — Approve a user's access request (admin only).
 pub async fn approve_access_request(
     State(state): State<AppState>,
     caller: Option<Extension<AuthUser>>,
     Path(github_id): Path<i64>,
 ) -> Result<Json<AccessRequest>, ApiError> {
-    require_admin(&state, caller.as_deref())?;
-    let updated = state
-        .store
-        .update_access_request_status(github_id, AccessRequestStatus::Approved)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Access request {github_id} not found")))?;
-    Ok(Json(updated))
+    set_access_request_status(state, caller, github_id, AccessRequestStatus::Approved).await
 }
 
 /// POST /admin/access-requests/{github_id}/reject — Reject a user's access request (admin only).
@@ -193,11 +202,5 @@ pub async fn reject_access_request(
     caller: Option<Extension<AuthUser>>,
     Path(github_id): Path<i64>,
 ) -> Result<Json<AccessRequest>, ApiError> {
-    require_admin(&state, caller.as_deref())?;
-    let updated = state
-        .store
-        .update_access_request_status(github_id, AccessRequestStatus::Rejected)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Access request {github_id} not found")))?;
-    Ok(Json(updated))
+    set_access_request_status(state, caller, github_id, AccessRequestStatus::Rejected).await
 }

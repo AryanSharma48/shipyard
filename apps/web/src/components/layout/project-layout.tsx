@@ -6,7 +6,7 @@ import { Alert } from '@/components/ui/alert';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, safeHttpUrl, shortSha } from '@/lib/utils';
-import { api, createManualBuildBatchId, isMonorepoFullstack } from '@/services/api';
+import { api, triggerProjectDeploy } from '@/services/api';
 
 export function ProjectLayout() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
@@ -21,34 +21,11 @@ export function ProjectLayout() {
 
   const triggerBuildMutation = useMutation({
     mutationFn: async () => {
-      const proj = projectQuery.data;
-      const mode = proj?.project_mode ?? 'backend';
-      if (mode === 'fullstack') {
-        const deliveryId = isMonorepoFullstack(proj) ? createManualBuildBatchId() : undefined;
-        const [feRes, beRes] = await Promise.allSettled([
-          api.triggerProjectBuild(projectId, {
-            target: 'frontend',
-            ...(deliveryId ? { delivery_id: deliveryId } : {}),
-          }),
-          api.triggerProjectBuild(projectId, {
-            target: 'backend',
-            ...(deliveryId ? { delivery_id: deliveryId } : {}),
-          }),
-        ]);
-        const created = [
-          feRes.status === 'fulfilled' ? feRes.value : null,
-          beRes.status === 'fulfilled' ? beRes.value : null,
-        ].filter((b): b is NonNullable<typeof b> => b != null);
-        if (created.length === 0) {
-          throw new Error('Failed to queue frontend and backend builds.');
-        }
-        const partialError = feRes.status === 'rejected' || beRes.status === 'rejected';
-        return { created, partialError };
+      const outcome = await triggerProjectDeploy(projectId, projectQuery.data);
+      if (outcome.created.length === 0) {
+        throw new Error('Failed to queue frontend and backend builds.');
       }
-      const created = await api.triggerProjectBuild(projectId, {
-        target: mode === 'static' ? 'frontend' : 'backend',
-      });
-      return { created: [created], partialError: false };
+      return outcome;
     },
     onSuccess: ({ created, partialError }) => {
       if (created.length === 2) {

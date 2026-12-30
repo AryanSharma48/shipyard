@@ -167,7 +167,7 @@ const SHOWCASE: readonly {
   },
 ];
 
-const BUILDER_FEATURES: readonly { title: string; body: string; icon: LucideIcon; badge?: string }[] = [
+const BUILDER_FEATURES: readonly { title: string; body: string; icon: LucideIcon }[] = [
   { title: 'Three project modes', body: 'Static, backend or full-stack. Pick one per project and Shipyard wires the right pipeline.', icon: Layers },
   { title: 'Monorepo aware', body: 'Inspect a repo, auto-suggest frontend and backend directories, or point at two separate repos.', icon: Boxes },
   { title: 'Zero-config builds', body: 'Node and Python detected automatically, or bring your own Dockerfile. Built in AWS CodeBuild.', icon: Container },
@@ -523,10 +523,7 @@ export function HomePage() {
               return (
                 <div key={f.title} className="rd-feat rd-rv" style={{ transitionDelay: `${(i % 4) * 80}ms` }}>
                   <Icon size={16} className="rd-feat-icon" />
-                  <h3>
-                    {f.title}
-                    {f.badge ? <em>{f.badge}</em> : null}
-                  </h3>
+                  <h3>{f.title}</h3>
                   <p>{f.body}</p>
                 </div>
               );

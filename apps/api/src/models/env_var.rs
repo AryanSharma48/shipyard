@@ -61,7 +61,7 @@ pub fn validate_env_key(key: &str) -> Result<(), ApiError> {
 }
 
 /// Internal persisted project/environment runtime variable (contains plaintext value).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ProjectEnvVar {
     pub project_id: Uuid,
     pub environment: String,

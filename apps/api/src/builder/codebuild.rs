@@ -1,4 +1,4 @@
-use crate::adapter::ecs::{format_app_url, slugify_project_name};
+use crate::adapter::ecs::{format_app_url, parse_region_from_ecr_url, slugify_project_name};
 use crate::aws::{AwsCredentials, AwsSigV4Client, non_empty_env};
 use crate::builder::detector::{DetectedRuntime, detect_runtime_from_github};
 use crate::builder::docker::{BuildFailure, BuildResult, ContainerRunner};
@@ -278,34 +278,8 @@ impl CodeBuildContainerRunner {
                 "[shipyard] Started AWS CodeBuild static build '{codebuild_id}' (isolated presigned staging upload)"
             ));
 
-            let (status, log_group, log_stream) =
-                self.wait_for_build(job.build_id, &codebuild_id).await?;
-            match self
-                .aws
-                .fetch_cloudwatch_logs(
-                    &self.config.logs_endpoint,
-                    log_group.as_deref(),
-                    log_stream.as_deref(),
-                )
-                .await
-            {
-                Ok(cw_lines) if cw_lines.is_empty() && status != "SUCCEEDED" => {
-                    logs.push(
-                        "[shipyard] Warning: CodeBuild returned no CloudWatch log lines for this build"
-                            .to_string(),
-                    );
-                }
-                Ok(cw_lines) => logs.extend(cw_lines),
-                Err(err) => logs.push(format!(
-                    "[shipyard] Warning: failed to fetch CloudWatch build logs: {err}"
-                )),
-            }
-
-            if status != "SUCCEEDED" {
-                return Err(ApiError::Internal(format!(
-                    "CodeBuild static build '{codebuild_id}' ended with status '{status}'"
-                )));
-            }
+            self.finish_codebuild_execution(job.build_id, &codebuild_id, "static build", logs)
+                .await?;
 
             let file_count = r2_client
                 .publish_staging_tar(&staging_key, &artifact_prefix)
@@ -364,8 +338,30 @@ impl CodeBuildContainerRunner {
             "[shipyard] Started AWS CodeBuild execution '{codebuild_id}'"
         ));
 
-        let (status, log_group, log_stream) =
-            self.wait_for_build(job.build_id, &codebuild_id).await?;
+        self.finish_codebuild_execution(job.build_id, &codebuild_id, "build", logs)
+            .await?;
+
+        let image_digest = self.fetch_ecr_image_digest(&image_tag_name).await?;
+        logs.push(format!(
+            "[shipyard] Published ECR image {full_image_tag} ({image_digest})"
+        ));
+
+        Ok(BuildResult {
+            image_tag: full_image_tag,
+            image_digest,
+            artifact_prefix: None,
+            logs: logs.clone(),
+        })
+    }
+
+    async fn finish_codebuild_execution(
+        &self,
+        build_id: Uuid,
+        codebuild_id: &str,
+        label: &str,
+        logs: &mut Vec<String>,
+    ) -> Result<(), ApiError> {
+        let (status, log_group, log_stream) = self.wait_for_build(build_id, codebuild_id).await?;
         match self
             .aws
             .fetch_cloudwatch_logs(
@@ -386,24 +382,41 @@ impl CodeBuildContainerRunner {
                 "[shipyard] Warning: failed to fetch CloudWatch build logs: {err}"
             )),
         }
-
         if status != "SUCCEEDED" {
             return Err(ApiError::Internal(format!(
-                "CodeBuild build '{codebuild_id}' ended with status '{status}'"
+                "CodeBuild {label} '{codebuild_id}' ended with status '{status}'"
             )));
         }
+        Ok(())
+    }
 
-        let image_digest = self.fetch_ecr_image_digest(&image_tag_name).await?;
-        logs.push(format!(
-            "[shipyard] Published ECR image {full_image_tag} ({image_digest})"
-        ));
+    async fn start_codebuild_job(
+        &self,
+        buildspec: &str,
+        env_vars: Vec<serde_json::Value>,
+    ) -> Result<String, ApiError> {
+        let payload = serde_json::json!({
+            "projectName": self.config.project_name,
+            "buildspecOverride": buildspec,
+            "environmentVariablesOverride": env_vars,
+        });
+        let resp = self
+            .aws
+            .post_json_rpc(
+                &self.config.codebuild_endpoint,
+                "codebuild",
+                "application/x-amz-json-1.1",
+                "CodeBuild_20161006.StartBuild",
+                &payload,
+            )
+            .await?;
 
-        Ok(BuildResult {
-            image_tag: full_image_tag,
-            image_digest,
-            artifact_prefix: None,
-            logs: logs.clone(),
-        })
+        resp.pointer("/build/id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ApiError::Internal("CodeBuild StartBuild response missing build.id".to_string())
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -439,29 +452,8 @@ impl CodeBuildContainerRunner {
         for (key, value) in public_env_vars {
             env_vars.push(env_var_json(key, value));
         }
-
-        let payload = serde_json::json!({
-            "projectName": self.config.project_name,
-            "buildspecOverride": render_static_buildspec(),
-            "environmentVariablesOverride": env_vars,
-        });
-        let resp = self
-            .aws
-            .post_json_rpc(
-                &self.config.codebuild_endpoint,
-                "codebuild",
-                "application/x-amz-json-1.1",
-                "CodeBuild_20161006.StartBuild",
-                &payload,
-            )
-            .await?;
-
-        resp.pointer("/build/id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                ApiError::Internal("CodeBuild StartBuild response missing build.id".to_string())
-            })
+        self.start_codebuild_job(render_static_buildspec(), env_vars)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -503,29 +495,7 @@ impl CodeBuildContainerRunner {
                 env_vars.push(env_var_json(key, value));
             }
         }
-
-        let payload = serde_json::json!({
-            "projectName": self.config.project_name,
-            "buildspecOverride": render_buildspec(),
-            "environmentVariablesOverride": env_vars,
-        });
-        let resp = self
-            .aws
-            .post_json_rpc(
-                &self.config.codebuild_endpoint,
-                "codebuild",
-                "application/x-amz-json-1.1",
-                "CodeBuild_20161006.StartBuild",
-                &payload,
-            )
-            .await?;
-
-        resp.pointer("/build/id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                ApiError::Internal("CodeBuild StartBuild response missing build.id".to_string())
-            })
+        self.start_codebuild_job(render_buildspec(), env_vars).await
     }
 
     async fn wait_for_build(
@@ -733,8 +703,9 @@ fn env_var_json(name: &str, value: &str) -> serde_json::Value {
     serde_json::json!({ "name": name, "value": value, "type": "PLAINTEXT" })
 }
 
-pub fn render_buildspec() -> &'static str {
-    r#"version: 0.2
+macro_rules! buildspec_pre_build {
+    () => {
+        r#"version: 0.2
 phases:
   pre_build:
     commands:
@@ -761,7 +732,14 @@ phases:
           git fetch --depth 1 origin -- "$COMMIT_SHA" || git fetch --depth 50 origin -- "$BRANCH"
         fi
       - git checkout --detach "$COMMIT_SHA"
-  build:
+"#
+    };
+}
+
+pub fn render_buildspec() -> &'static str {
+    concat!(
+        buildspec_pre_build!(),
+        r#"  build:
     commands:
       - |
         set -eu
@@ -805,37 +783,13 @@ phases:
         docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
         docker logout "$ECR_REGISTRY" || true
 "#
+    )
 }
 
 pub fn render_static_buildspec() -> &'static str {
-    r#"version: 0.2
-phases:
-  pre_build:
-    commands:
-      - SRC_ROOT="${CODEBUILD_SRC_DIR:-$(pwd)}/src"
-      - mkdir -p "$SRC_ROOT" && cd "$SRC_ROOT"
-      - git init
-      - git remote add origin "$REPO_URL"
-      - |
-        if [ -n "${GITHUB_INSTALLATION_TOKEN:-}" ]; then
-          GIT_ASKPASS_SCRIPT=$(mktemp)
-          cat > "$GIT_ASKPASS_SCRIPT" <<'ASKPASS_EOF'
-        #!/bin/sh
-        case "$1" in
-          *Username*) echo "x-access-token" ;;
-          *) echo "$GITHUB_INSTALLATION_TOKEN" ;;
-        esac
-        ASKPASS_EOF
-          chmod +x "$GIT_ASKPASS_SCRIPT"
-          export GIT_TERMINAL_PROMPT=0
-          GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 1 origin -- "$COMMIT_SHA" || GIT_ASKPASS="$GIT_ASKPASS_SCRIPT" git -c credential.helper= fetch --depth 50 origin -- "$BRANCH"
-          rm -f "$GIT_ASKPASS_SCRIPT"
-          unset GITHUB_INSTALLATION_TOKEN
-        else
-          git fetch --depth 1 origin -- "$COMMIT_SHA" || git fetch --depth 50 origin -- "$BRANCH"
-        fi
-      - git checkout --detach "$COMMIT_SHA"
-  build:
+    concat!(
+        buildspec_pre_build!(),
+        r#"  build:
     commands:
       - |
         set -eu
@@ -883,6 +837,7 @@ phases:
         curl -fsSL -X PUT -T "$STAGING_TAR" "$R2_STAGING_PUT_URL"
         rm -f "$STAGING_TAR"
 "#
+    )
 }
 
 fn parse_ecr_repository_url(url: &str) -> Result<(String, String), ApiError> {
@@ -897,10 +852,4 @@ fn parse_ecr_repository_url(url: &str) -> Result<(String, String), ApiError> {
         )));
     }
     Ok((registry.trim().to_string(), repo_name.trim().to_string()))
-}
-
-fn parse_region_from_ecr_url(url: &str) -> Option<String> {
-    let parts: Vec<&str> = url.trim().split('/').next()?.split('.').collect();
-    // <account>.dkr.ecr.<region>.amazonaws.com
-    (parts.len() >= 5 && parts[1] == "dkr" && parts[2] == "ecr").then(|| parts[3].to_string())
 }

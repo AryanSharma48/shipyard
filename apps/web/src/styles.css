@@ -37,12 +37,8 @@
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.05);
 
   --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-in-out-quart: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  --duration-press: 120ms;
-  --duration-hover: 150ms;
-  --duration-panel: 200ms;
   --duration-drawer: 240ms;
 }
 

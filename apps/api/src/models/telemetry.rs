@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_MONTHLY_FARGATE_SECONDS_LIMIT: i64 = 180_000; // 50 hours / month
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ComputeUsageEvent {
     pub id: Uuid,
     pub user_github_id: Option<i64>,
@@ -18,14 +18,14 @@ pub struct ComputeUsageEvent {
     pub stop_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct UserLimit {
     pub user_github_id: i64,
     pub monthly_fargate_seconds_limit: Option<i64>,
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct MonthlyComputeTotals {
     pub fargate_seconds_used: i64,
     pub wake_count: i64,
@@ -45,7 +45,7 @@ pub struct UsageResponse {
     pub edge_24h: ProjectTelemetrySummary,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct EdgeTelemetryRollup {
     pub project_id: Uuid,
     pub bucket_hour: DateTime<Utc>,

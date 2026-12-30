@@ -27,7 +27,7 @@ impl AccessRequestStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct AccessRequest {
     pub github_id: i64,
     pub username: String,

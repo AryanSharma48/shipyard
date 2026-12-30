@@ -24,16 +24,7 @@ pub struct BuildWorker {
 
 impl BuildWorker {
     pub fn new(store: Arc<dyn ProjectStore>, queue: Arc<dyn JobQueue>) -> Self {
-        Self {
-            store,
-            queue,
-            adapter: None,
-            runner: Arc::new(MockContainerRunner::new()),
-            r2: R2Config::from_env().map(R2Client::new),
-            cf_kv: CloudflareKvConfig::from_env().map(CloudflareKvClient::new),
-            github_api_base: None,
-            github_app: None,
-        }
+        Self::with_runner(store, queue, None, Arc::new(MockContainerRunner::new()))
     }
 
     pub fn with_adapter(
@@ -41,16 +32,12 @@ impl BuildWorker {
         queue: Arc<dyn JobQueue>,
         adapter: Arc<dyn RuntimeAdapter>,
     ) -> Self {
-        Self {
+        Self::with_runner(
             store,
             queue,
-            adapter: Some(adapter),
-            runner: Arc::new(MockContainerRunner::new()),
-            r2: R2Config::from_env().map(R2Client::new),
-            cf_kv: CloudflareKvConfig::from_env().map(CloudflareKvClient::new),
-            github_api_base: None,
-            github_app: None,
-        }
+            Some(adapter),
+            Arc::new(MockContainerRunner::new()),
+        )
     }
 
     pub fn with_runner(
@@ -213,19 +200,24 @@ impl BuildWorker {
                     None
                 };
 
+                let require_prefix = |b: &Build, label: &str| match b.artifact_prefix.clone() {
+                    Some(prefix) => Some(prefix),
+                    None => {
+                        eprintln!(
+                            "Automated deployment skipped: {label} '{}' has no artifact_prefix",
+                            b.id
+                        );
+                        None
+                    }
+                };
+
                 match (target, sibling) {
                     // Coordinated monorepo push: wait until both builds succeed before touching live traffic.
                     (BuildTarget::Frontend, Some(backend)) => {
                         if backend.status != BuildStatus::Succeeded {
                             return None;
                         }
-                        let Some(prefix) = build.artifact_prefix.clone() else {
-                            eprintln!(
-                                "Automated deployment skipped: frontend build '{}' has no artifact_prefix",
-                                build.id
-                            );
-                            return None;
-                        };
+                        let prefix = require_prefix(build, "frontend build")?;
                         DeployOptions {
                             build_id: Some(backend.id),
                             frontend_deploy_prefix: Some(prefix),
@@ -238,13 +230,7 @@ impl BuildWorker {
                         if frontend.status != BuildStatus::Succeeded {
                             return None;
                         }
-                        let Some(prefix) = frontend.artifact_prefix.clone() else {
-                            eprintln!(
-                                "Automated deployment skipped: sibling frontend build '{}' has no artifact_prefix",
-                                frontend.id
-                            );
-                            return None;
-                        };
+                        let prefix = require_prefix(&frontend, "sibling frontend build")?;
                         DeployOptions {
                             build_id: Some(build.id),
                             frontend_deploy_prefix: Some(prefix),
@@ -257,13 +243,7 @@ impl BuildWorker {
                     (_, None) if expects_sibling => return None,
                     // Separate-repo frontend-only push (or manual frontend build): reuse live backend without restarting Fargate.
                     (BuildTarget::Frontend, None) => {
-                        let Some(prefix) = build.artifact_prefix.clone() else {
-                            eprintln!(
-                                "Automated deployment skipped: frontend build '{}' has no artifact_prefix",
-                                build.id
-                            );
-                            return None;
-                        };
+                        let prefix = require_prefix(build, "frontend build")?;
                         DeployOptions {
                             frontend_deploy_prefix: Some(prefix),
                             skip_backend_deploy: true,

@@ -11,9 +11,8 @@ import { queryKeys } from '@/lib/queryKeys';
 import { cn, formatRelativeTime, safeHttpUrl, shortSha } from '@/lib/utils';
 import {
   api,
-  createManualBuildBatchId,
   isEvalSummary,
-  isMonorepoFullstack,
+  triggerProjectDeploy,
   type BuildTarget,
   type Deployment,
   type EvalSummary,
@@ -148,32 +147,11 @@ export function ProjectDeploymentsPage() {
 
   const triggerBuildMutation = useMutation({
     mutationFn: async () => {
-      const proj = projectQuery.data;
-      const mode = proj?.project_mode ?? 'backend';
-      if (mode === 'fullstack') {
-        const deliveryId = isMonorepoFullstack(proj) ? createManualBuildBatchId() : undefined;
-        const [feRes, beRes] = await Promise.allSettled([
-          api.triggerProjectBuild(projectId, {
-            target: 'frontend',
-            ...(deliveryId ? { delivery_id: deliveryId } : {}),
-          }),
-          api.triggerProjectBuild(projectId, {
-            target: 'backend',
-            ...(deliveryId ? { delivery_id: deliveryId } : {}),
-          }),
-        ]);
-        const created = [
-          feRes.status === 'fulfilled' ? feRes.value : null,
-          beRes.status === 'fulfilled' ? beRes.value : null,
-        ].filter((b) => b != null);
-        if (created.length === 0) {
-          throw new Error('Failed to queue frontend and backend builds.');
-        }
-        return created[0];
+      const outcome = await triggerProjectDeploy(projectId, projectQuery.data);
+      if (outcome.created.length === 0) {
+        throw new Error('Failed to queue frontend and backend builds.');
       }
-      return api.triggerProjectBuild(projectId, {
-        target: mode === 'static' ? 'frontend' : 'backend',
-      });
+      return outcome.created[0];
     },
     onSuccess: (created) => {
       toast.success(`Build queued for ${created.branch} @ ${shortSha(created.commit_sha)}`);

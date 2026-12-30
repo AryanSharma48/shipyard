@@ -1,6 +1,4 @@
 export const queryKeys = {
-  all: ['shipyard'] as const,
-  health: () => ['shipyard', 'health'] as const,
   auth: {
     me: () => ['shipyard', 'auth', 'me'] as const,
   },
@@ -8,13 +6,11 @@ export const queryKeys = {
     installation: () => ['shipyard', 'github', 'installation'] as const,
   },
   projects: {
-    all: ['shipyard', 'projects'] as const,
     list: () => ['shipyard', 'projects', 'list'] as const,
     detail: (id: string) => ['shipyard', 'projects', id] as const,
   },
   deployments: {
     list: (projectId: string) => ['shipyard', 'deployments', projectId, 'list'] as const,
-    detail: (id: string) => ['shipyard', 'deployments', id] as const,
   },
   builds: {
     list: (projectId: string) => ['shipyard', 'builds', projectId, 'list'] as const,

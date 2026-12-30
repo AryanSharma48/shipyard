@@ -9,22 +9,30 @@ import {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { toast } from 'sonner';
+import {
+  createDraftRow,
+  EnvDraftRows,
+  mergeDraftRows,
+  readDotEnvFile,
+  validateDraftEnvRows,
+  type DraftEnvRow,
+} from '@/components/common/env-draft-list';
 import { StatusBadge } from '@/components/common/status-badge';
 import { Alert } from '@/components/ui/alert';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/components/ui/page-header';
 import { Panel } from '@/components/ui/panel';
-import { parseDotEnv, POSIX_ENV_KEY_RE, type ParsedEnvEntry } from '@/lib/env-parser';
+import { parseDotEnv, type ParsedEnvEntry } from '@/lib/env-parser';
 import { EVAL_CONFIG_FILENAME, MINIMAL_EVAL_CONFIG_TEMPLATE } from '@/lib/eval-template';
 import { notifyAndCloseIfGitHubPopup, openGitHubAppPopup } from '@/lib/github-popup';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn, parseRepoInput, shortSha } from '@/lib/utils';
+import { formatDuration } from '@/pages/project-builds-page';
 import {
   api,
-  createManualBuildBatchId,
   GITHUB_APP_INSTALL_URL,
-  isMonorepoFullstack,
+  triggerProjectDeploy,
   type Build,
   type GitHubInstallationRepo,
   type Project,
@@ -42,14 +50,38 @@ const ACTIVE_DEPLOY_STATUSES = new Set([
   'rollingback',
 ]);
 const FAILED_DEPLOY_STATUSES = new Set(['failed', 'rolled_back', 'rolledback']);
-const MAX_ENV_FILE_BYTES = 1_000_000;
 const AUTO_INSPECT_DEBOUNCE_MS = 450;
 
-interface DraftEnvRow {
-  id: string;
-  key: string;
-  value: string;
-  showValue: boolean;
+function normalizeDirPath(dir: string): string {
+  return dir
+    .trim()
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+|\/+$/g, '');
+}
+
+function resolveInspectedDir(inspection: RepoInspection | null, rootDir: string) {
+  const normalized = normalizeDirPath(rootDir);
+  const isRoot = normalized === '' || normalized === '.';
+  const dir = !inspection || isRoot ? undefined : inspection.directories.find((d) => d.path === normalized);
+  return {
+    deployable: !inspection ? true : isRoot ? inspection.root_deployable : Boolean(dir?.deployable),
+    runtime: !inspection
+      ? null
+      : isRoot
+        ? (inspection.root_runtime ?? (inspection.root_has_dockerfile ? 'dockerfile' : null))
+        : (dir?.runtime ?? null),
+    isStatic: !inspection ? null : isRoot ? (inspection.root_is_static ?? null) : (dir?.is_static ?? null),
+    buildOutput: !inspection
+      ? null
+      : isRoot
+        ? (inspection.root_build_output_dir ?? null)
+        : (dir?.build_output_dir ?? null),
+    ambiguous: !inspection
+      ? false
+      : isRoot
+        ? Boolean(inspection.root_runtime_ambiguous)
+        : Boolean(dir?.runtime_ambiguous),
+  };
 }
 
 interface DeploySession {
@@ -91,10 +123,6 @@ function suggestFullstackDirs(inspection: RepoInspection | null): {
 
 type StepState = 'pending' | 'active' | 'done' | 'failed';
 
-function createDraftRow(key = '', value = ''): DraftEnvRow {
-  return { id: `env-${Date.now()}-${Math.random()}`, key, value, showValue: true };
-}
-
 function suggestNameFromRepoUrl(url: string): string {
   const cleaned = url.trim().replace(/\/+$/, '').replace(/\.git$/, '');
   const parts = cleaned.split('/');
@@ -111,15 +139,6 @@ function normalizeInspectKey(repoUrl: string, branch: string): string | null {
   const parsed = parseRepoInput(repoUrl);
   if (!parsed) return null;
   return `${parsed.owner.toLowerCase()}/${parsed.repo.toLowerCase()}@${branch.trim()}`;
-}
-
-function formatElapsed(startIso?: string | null, nowMs?: number): string | null {
-  if (!startIso || nowMs == null) return null;
-  const diffSec = Math.max(0, Math.floor((nowMs - new Date(startIso).getTime()) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const mins = Math.floor(diffSec / 60);
-  const secs = diffSec % 60;
-  return `${mins}m ${secs}s`;
 }
 
 function evalPassRateLabel(rate?: number | null): string | null {
@@ -256,9 +275,9 @@ function FirstDeploymentProgress({ session }: { session: DeploySession }) {
 
   const liveUrl = api.appUrl(project);
   const elapsed = isBuildActive
-    ? formatElapsed(build?.started_at ?? build?.created_at, now)
+    ? formatDuration(build?.started_at ?? build?.created_at, now)
     : isDeployActive
-      ? formatElapsed(
+      ? formatDuration(
           linkedDeployment?.started_at ?? linkedDeployment?.created_at ?? build?.finished_at,
           now,
         )
@@ -706,40 +725,12 @@ export function NewProjectPage() {
       let build: Build | null = null;
       let frontendBuild: Build | null = null;
       let buildError: string | null = null;
-      const mode = project.project_mode ?? 'backend';
       try {
-        if (mode === 'fullstack') {
-          const deliveryId = isMonorepoFullstack(project)
-            ? createManualBuildBatchId()
-            : undefined;
-          const [feRes, beRes] = await Promise.allSettled([
-            api.triggerProjectBuild(project.id, {
-              target: 'frontend',
-              ...(deliveryId ? { delivery_id: deliveryId } : {}),
-            }),
-            api.triggerProjectBuild(project.id, {
-              target: 'backend',
-              ...(deliveryId ? { delivery_id: deliveryId } : {}),
-            }),
-          ]);
-          const feBuild = feRes.status === 'fulfilled' ? feRes.value : null;
-          const beBuild = beRes.status === 'fulfilled' ? beRes.value : null;
-          frontendBuild = feBuild;
-          build = beBuild ?? feBuild;
-          const errors: string[] = [];
-          if (feRes.status === 'rejected') {
-            errors.push(`frontend: ${(feRes.reason as { message?: string })?.message ?? 'failed'}`);
-          }
-          if (beRes.status === 'rejected') {
-            errors.push(`backend: ${(beRes.reason as { message?: string })?.message ?? 'failed'}`);
-          }
-          if (errors.length > 0) {
-            buildError = `Could not queue ${errors.join('; ')}.`;
-          }
-        } else {
-          build = await api.triggerProjectBuild(project.id, {
-            target: mode === 'static' ? 'frontend' : 'backend',
-          });
+        const outcome = await triggerProjectDeploy(project.id, project);
+        frontendBuild = project.project_mode === 'fullstack' ? outcome.frontendBuild : null;
+        build = outcome.backendBuild ?? outcome.frontendBuild;
+        if (outcome.errors.length > 0) {
+          buildError = `Could not queue ${outcome.errors.join('; ')}.`;
         }
       } catch (err) {
         const apiErr = err as { response?: { data?: { error?: string } }; message?: string };
@@ -791,51 +782,19 @@ export function NewProjectPage() {
   ) => {
     const currentRows = scope === 'frontend' ? frontendEnvDrafts : envDrafts;
     const setRows = scope === 'frontend' ? setFrontendEnvDrafts : setEnvDrafts;
-    const draftUpdates = new Map<string, string>();
-    const existingKeys = new Set(currentRows.map((row) => row.key.trim()).filter(Boolean));
-    const newEntries: ParsedEnvEntry[] = [];
-
-    for (const entry of entries) {
-      if (existingKeys.has(entry.key)) {
-        draftUpdates.set(entry.key, entry.value);
-      } else {
-        newEntries.push(entry);
-      }
-    }
-
-    const newRows = newEntries.map((entry) => createDraftRow(entry.key, entry.value));
-    const nextDrafts = currentRows.map((row) => {
-      const updated = draftUpdates.get(row.key.trim());
-      return updated !== undefined ? { ...row, value: updated } : row;
-    });
-
-    if (targetDraftId) {
-      const targetIdx = nextDrafts.findIndex((row) => row.id === targetDraftId);
-      const targetRow = targetIdx >= 0 ? nextDrafts[targetIdx] : undefined;
-      if (targetRow && !targetRow.key.trim() && !targetRow.value) {
-        nextDrafts.splice(targetIdx, 1, ...newRows);
-      } else if (newRows.length > 0) {
-        nextDrafts.push(...newRows);
-      }
-    } else if (
-      nextDrafts.length === 1 &&
-      !nextDrafts[0].key.trim() &&
-      !nextDrafts[0].value &&
-      newRows.length > 0
-    ) {
-      nextDrafts.splice(0, 1, ...newRows);
-    } else if (newRows.length > 0) {
-      nextDrafts.push(...newRows);
-    }
-
+    const { nextDrafts, addedCount, updatedCount } = mergeDraftRows(
+      currentRows,
+      entries,
+      targetDraftId,
+    );
     setRows(nextDrafts);
 
     const parts: string[] = [];
-    if (newRows.length > 0) {
-      parts.push(`added ${newRows.length} ${newRows.length === 1 ? 'variable' : 'variables'}`);
+    if (addedCount > 0) {
+      parts.push(`added ${addedCount} ${addedCount === 1 ? 'variable' : 'variables'}`);
     }
-    if (draftUpdates.size > 0) {
-      parts.push(`updated ${draftUpdates.size} ${draftUpdates.size === 1 ? 'variable' : 'variables'}`);
+    if (updatedCount > 0) {
+      parts.push(`updated ${updatedCount} ${updatedCount === 1 ? 'variable' : 'variables'}`);
     }
     const summary = parts.join(', ');
     const skippedNote =
@@ -871,64 +830,18 @@ export function NewProjectPage() {
     e: ChangeEvent<HTMLInputElement>,
     scope: 'default' | 'frontend' = 'default',
   ) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (file.size > MAX_ENV_FILE_BYTES) {
-      toast.error('File is too large. Maximum supported size is 1 MB.');
-      return;
-    }
-    try {
-      const text = await file.text();
-      const { entries, skipped } = parseDotEnv(text);
-      if (entries.length === 0) {
-        toast.error('No valid environment variables found in file.');
-        return;
-      }
-      applyParsedEnvEntries(entries, skipped, undefined, scope);
-    } catch {
-      toast.error('Failed to read file.');
-    }
+    const parsed = await readDotEnvFile(e);
+    if (parsed) applyParsedEnvEntries(parsed.entries, parsed.skipped, undefined, scope);
   };
 
-  const normalizedRootDir = rootDir
-    .trim()
-    .replace(/^\.\/+/, '')
-    .replace(/^\/+|\/+$/g, '');
-  const isRootSelected = normalizedRootDir === '' || normalizedRootDir === '.';
-  const selectedInspectedDir =
-    !inspection || isRootSelected
-      ? undefined
-      : inspection.directories.find((d) => d.path === normalizedRootDir);
-  const selectedRootDeployable = !inspection
-    ? true
-    : isRootSelected
-      ? inspection.root_deployable
-      : Boolean(selectedInspectedDir?.deployable);
+  const inspectedDir = resolveInspectedDir(inspection, rootDir);
   const selectedRootUndeployable =
-    appLayout === 'single' && Boolean(inspection) && !selectedRootDeployable;
+    appLayout === 'single' && Boolean(inspection) && !inspectedDir.deployable;
   const hasDeployableSubdirs = Boolean(inspection?.directories.some((d) => d.deployable));
-
-  const inspectedRuntime = !inspection
-    ? null
-    : isRootSelected
-      ? (inspection.root_runtime ?? (inspection.root_has_dockerfile ? 'dockerfile' : null))
-      : (selectedInspectedDir?.runtime ?? null);
-  const inspectedIsStatic = !inspection
-    ? null
-    : isRootSelected
-      ? (inspection.root_is_static ?? null)
-      : (selectedInspectedDir?.is_static ?? null);
-  const inspectedBuildOutput = !inspection
-    ? null
-    : isRootSelected
-      ? (inspection.root_build_output_dir ?? null)
-      : (selectedInspectedDir?.build_output_dir ?? null);
-  const inspectedAmbiguous = !inspection
-    ? false
-    : isRootSelected
-      ? Boolean(inspection.root_runtime_ambiguous)
-      : Boolean(selectedInspectedDir?.runtime_ambiguous);
+  const inspectedRuntime = inspectedDir.runtime;
+  const inspectedIsStatic = inspectedDir.isStatic;
+  const inspectedBuildOutput = inspectedDir.buildOutput;
+  const inspectedAmbiguous = inspectedDir.ambiguous;
 
   const isHardInspectError =
     Boolean(inspectError) &&
@@ -953,17 +866,13 @@ export function NewProjectPage() {
           ? 'static'
           : 'backend';
 
-  const normalizedFrontendDir = frontendRootDir
-    .trim()
-    .replace(/^\.\/+/, '')
-    .replace(/^\/+|\/+$/g, '');
+  const normalizedFrontendDir = normalizeDirPath(frontendRootDir);
+  const normalizedBackendDir = normalizeDirPath(backendRootDir);
   const fullstackFrontendIsNonStatic =
     appLayout === 'fullstack' &&
     !frontendRepoUrl.trim() &&
     Boolean(inspection) &&
-    (normalizedFrontendDir === '' || normalizedFrontendDir === '.'
-      ? inspection?.root_is_static === false
-      : inspection?.directories.find((d) => d.path === normalizedFrontendDir)?.is_static === false);
+    resolveInspectedDir(inspection, frontendRootDir).isStatic === false;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -979,41 +888,12 @@ export function NewProjectPage() {
       return;
     }
 
-    const frontendEnvVariables: Record<string, string> = {};
-    if (projectMode === 'fullstack') {
-      for (const row of frontendEnvDrafts) {
-        const trimmedKey = row.key.trim();
-        if (!trimmedKey && !row.value) continue;
-        if (!trimmedKey) {
-          toast.error('Every frontend environment variable must have a key.');
-          return;
-        }
-        if (!POSIX_ENV_KEY_RE.test(trimmedKey)) {
-          toast.error(
-            `Invalid frontend key "${trimmedKey}". Keys must match POSIX format: [A-Za-z_][A-Za-z0-9_]*.`,
-          );
-          return;
-        }
-        frontendEnvVariables[trimmedKey] = row.value;
-      }
-    }
+    const frontendEnvVariables =
+      projectMode === 'fullstack' ? validateDraftEnvRows(frontendEnvDrafts, 'frontend') : {};
+    if (!frontendEnvVariables) return;
 
-    const envVariables: Record<string, string> = {};
-    for (const row of envDrafts) {
-      const trimmedKey = row.key.trim();
-      if (!trimmedKey && !row.value) continue;
-      if (!trimmedKey) {
-        toast.error('Every environment variable must have a key.');
-        return;
-      }
-      if (!POSIX_ENV_KEY_RE.test(trimmedKey)) {
-        toast.error(
-          `Invalid key "${trimmedKey}". Keys must match POSIX format: [A-Za-z_][A-Za-z0-9_]*.`,
-        );
-        return;
-      }
-      envVariables[trimmedKey] = row.value;
-    }
+    const envVariables = validateDraftEnvRows(envDrafts);
+    if (!envVariables) return;
 
     let resolvedMode: ProjectMode = projectMode;
     if (appLayout === 'single' && !inspection && !needsFallbackRuntime) {
@@ -1026,24 +906,16 @@ export function NewProjectPage() {
         if (fresh.has_eval_config) {
           setEvalsEnabled(true);
         }
-        const rootSel = normalizedRootDir === '' || normalizedRootDir === '.';
-        const dirMatch = rootSel
-          ? undefined
-          : fresh.directories.find((d) => d.path === normalizedRootDir);
-        const deployable = rootSel ? fresh.root_deployable : Boolean(dirMatch?.deployable);
-        if (!deployable) {
+        const resolved = resolveInspectedDir(fresh, rootDir);
+        if (!resolved.deployable) {
           toast.error('The selected root directory is not directly deployable.');
           return;
         }
-        const ambig = rootSel
-          ? Boolean(fresh.root_runtime_ambiguous)
-          : Boolean(dirMatch?.runtime_ambiguous);
-        if (ambig) {
+        if (resolved.ambiguous) {
           toast.error('Could not auto-detect hosting type. Select Static site or Server app below.');
           return;
         }
-        const isStatic = rootSel ? fresh.root_is_static === true : dirMatch?.is_static === true;
-        resolvedMode = isStatic ? 'static' : 'backend';
+        resolvedMode = resolved.isStatic === true ? 'static' : 'backend';
       } catch (err) {
         const apiErr = err as {
           response?: { status?: number; data?: { error?: string } };
@@ -1573,7 +1445,7 @@ export function NewProjectPage() {
               </div>
             </div>
 
-            {projectMode === 'backend' && (
+            {projectMode !== 'fullstack' && (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div className="space-y-1.5">
                   <label htmlFor="root-dir" className="block text-xs font-medium text-foreground">
@@ -1582,7 +1454,7 @@ export function NewProjectPage() {
                   <Input
                     id="root-dir"
                     type="text"
-                    placeholder="apps/api"
+                    placeholder={projectMode === 'static' ? 'apps/web' : 'apps/api'}
                     value={rootDir}
                     onChange={(e) => {
                       setRootDir(e.target.value);
@@ -1591,43 +1463,25 @@ export function NewProjectPage() {
                     className="font-mono"
                   />
                 </div>
-              </div>
-            )}
-
-            {projectMode === 'static' && (
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="space-y-1.5">
-                  <label htmlFor="root-dir" className="block text-xs font-medium text-foreground">
-                    Root directory <span className="font-normal text-muted">(optional)</span>
-                  </label>
-                  <Input
-                    id="root-dir"
-                    type="text"
-                    placeholder="apps/web"
-                    value={rootDir}
-                    onChange={(e) => {
-                      setRootDir(e.target.value);
-                      setFallbackRuntime(null);
-                    }}
-                    className="font-mono"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="frontend-build-output"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    Build output directory <span className="font-normal text-muted">(optional)</span>
-                  </label>
-                  <Input
-                    id="frontend-build-output"
-                    type="text"
-                    placeholder={inspectedBuildOutput ?? 'dist'}
-                    value={frontendBuildOutput}
-                    onChange={(e) => setFrontendBuildOutput(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
+                {projectMode === 'static' && (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="frontend-build-output"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Build output directory{' '}
+                      <span className="font-normal text-muted">(optional)</span>
+                    </label>
+                    <Input
+                      id="frontend-build-output"
+                      type="text"
+                      placeholder={inspectedBuildOutput ?? 'dist'}
+                      value={frontendBuildOutput}
+                      onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -1710,27 +1564,21 @@ export function NewProjectPage() {
                       <div className="flex flex-wrap gap-1 pt-0.5">
                         {inspection!.directories
                           .filter((d) => d.deployable)
-                          .map((dir) => {
-                            const normalizedBackendDir = backendRootDir
-                              .trim()
-                              .replace(/^\.\/+/, '')
-                              .replace(/^\/+|\/+$/g, '');
-                            return (
-                              <button
-                                key={`be-${dir.path}`}
-                                type="button"
-                                onClick={() => setBackendRootDir(dir.path)}
-                                className={cn(
-                                  'rounded border px-2 py-0.5 font-mono text-[11px] transition-colors',
-                                  normalizedBackendDir === dir.path
-                                    ? 'border-accent bg-accent/[0.08] font-medium text-foreground'
-                                    : 'border-border bg-canvas text-muted hover:text-foreground',
-                                )}
-                              >
-                                /{dir.path}
-                              </button>
-                            );
-                          })}
+                          .map((dir) => (
+                            <button
+                              key={`be-${dir.path}`}
+                              type="button"
+                              onClick={() => setBackendRootDir(dir.path)}
+                              className={cn(
+                                'rounded border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                                normalizedBackendDir === dir.path
+                                  ? 'border-accent bg-accent/[0.08] font-medium text-foreground'
+                                  : 'border-border bg-canvas text-muted hover:text-foreground',
+                              )}
+                            >
+                              /{dir.path}
+                            </button>
+                          ))}
                       </div>
                     )}
                   </div>
@@ -2021,85 +1869,15 @@ export function NewProjectPage() {
                   </p>
                 ) : (
                   <div className="space-y-2">
-                    {frontendEnvDrafts.map((row) => {
-                      const keyTrimmed = row.key.trim();
-                      const keyInvalid = keyTrimmed.length > 0 && !POSIX_ENV_KEY_RE.test(keyTrimmed);
-                      return (
-                        <div
-                          key={row.id}
-                          className="flex flex-col gap-2 sm:flex-row sm:items-start"
-                        >
-                          <div className="shrink-0 space-y-1 sm:w-48">
-                            <Input
-                              type="text"
-                              value={row.key}
-                              onChange={(e) =>
-                                setFrontendEnvDrafts((prev) =>
-                                  prev.map((r) =>
-                                    r.id === row.id
-                                      ? { ...r, key: e.target.value.toUpperCase() }
-                                      : r,
-                                  ),
-                                )
-                              }
-                              onPaste={(e) => handleEnvKeyPaste(row.id, e, 'frontend')}
-                              placeholder="VITE_API_URL"
-                              aria-label="Frontend variable key"
-                              autoFocus={!row.key && Boolean(row.value)}
-                              className="px-2.5 py-1.5 font-mono text-xs"
-                            />
-                            {keyInvalid && (
-                              <p className="text-[11px] text-status-failed">
-                                Must match [A-Za-z_][A-Za-z0-9_]*
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="relative min-w-0 flex-1">
-                            <Input
-                              type={row.showValue ? 'text' : 'password'}
-                              value={row.value}
-                              onChange={(e) =>
-                                setFrontendEnvDrafts((prev) =>
-                                  prev.map((r) =>
-                                    r.id === row.id ? { ...r, value: e.target.value } : r,
-                                  ),
-                                )
-                              }
-                              placeholder="Value"
-                              aria-label="Frontend variable value"
-                              className="px-2.5 py-1.5 pr-14 font-mono text-xs"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setFrontendEnvDrafts((prev) =>
-                                  prev.map((r) =>
-                                    r.id === row.id ? { ...r, showValue: !r.showValue } : r,
-                                  ),
-                                )
-                              }
-                              aria-label={row.showValue ? 'Hide value' : 'Show value'}
-                              className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted hover:text-foreground"
-                            >
-                              {row.showValue ? 'Hide' : 'Show'}
-                            </button>
-                          </div>
-
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            aria-label="Remove frontend variable"
-                            className="shrink-0 self-start"
-                            onClick={() =>
-                              setFrontendEnvDrafts((prev) => prev.filter((r) => r.id !== row.id))
-                            }
-                          >
-                            Remove
-                          </Button>
-                        </div>
-                      );
-                    })}
+                    <EnvDraftRows
+                      rows={frontendEnvDrafts}
+                      onChange={setFrontendEnvDrafts}
+                      onPasteKey={(rowId, e) => handleEnvKeyPaste(rowId, e, 'frontend')}
+                      keyPlaceholder="VITE_API_URL"
+                      keyAriaLabel="Frontend variable key"
+                      valueAriaLabel="Frontend variable value"
+                      removeAriaLabel="Remove frontend variable"
+                    />
                   </div>
                 )}
               </div>
@@ -2156,80 +1934,14 @@ export function NewProjectPage() {
                   build starts.
                 </p>
               ) : (
-              <div className="space-y-2">
-                {envDrafts.map((row) => {
-                  const keyTrimmed = row.key.trim();
-                  const keyInvalid = keyTrimmed.length > 0 && !POSIX_ENV_KEY_RE.test(keyTrimmed);
-                  return (
-                    <div key={row.id} className="flex flex-col gap-2 sm:flex-row sm:items-start">
-                      <div className="shrink-0 space-y-1 sm:w-48">
-                        <Input
-                          type="text"
-                          value={row.key}
-                          onChange={(e) =>
-                            setEnvDrafts((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id ? { ...r, key: e.target.value.toUpperCase() } : r,
-                              ),
-                            )
-                          }
-                          onPaste={(e) => handleEnvKeyPaste(row.id, e)}
-                          placeholder="KEY"
-                          aria-label="Variable key"
-                          className="px-2.5 py-1.5 font-mono text-xs"
-                        />
-                        {keyInvalid && (
-                          <p className="text-[11px] text-status-failed">
-                            Must match [A-Za-z_][A-Za-z0-9_]*
-                          </p>
-                        )}
-                      </div>
-
-                      <div className="relative min-w-0 flex-1">
-                        <Input
-                          type={row.showValue ? 'text' : 'password'}
-                          value={row.value}
-                          onChange={(e) =>
-                            setEnvDrafts((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id ? { ...r, value: e.target.value } : r,
-                              ),
-                            )
-                          }
-                          placeholder="Value"
-                          aria-label="Variable value"
-                          className="px-2.5 py-1.5 pr-14 font-mono text-xs"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEnvDrafts((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id ? { ...r, showValue: !r.showValue } : r,
-                              ),
-                            )
-                          }
-                          aria-label={row.showValue ? 'Hide value' : 'Show value'}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted hover:text-foreground"
-                        >
-                          {row.showValue ? 'Hide' : 'Show'}
-                        </button>
-                      </div>
-
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        aria-label="Remove variable"
-                        className="shrink-0 self-start"
-                        onClick={() => setEnvDrafts((prev) => prev.filter((r) => r.id !== row.id))}
-                      >
-                        Remove
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                <div className="space-y-2">
+                  <EnvDraftRows
+                    rows={envDrafts}
+                    onChange={setEnvDrafts}
+                    onPasteKey={(rowId, e) => handleEnvKeyPaste(rowId, e)}
+                  />
+                </div>
+              )}
             </div>
           </section>
         </Panel>

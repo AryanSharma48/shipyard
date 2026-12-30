@@ -2,6 +2,7 @@ import { useDeferredValue, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { Skeleton } from '@/components/common/skeleton';
+import { ComputeUsageBar, EdgeMetricsGrid } from '@/components/common/usage-telemetry';
 import { Alert } from '@/components/ui/alert';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -131,74 +132,8 @@ export function DashboardPage() {
             </span>
           </div>
 
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-end justify-between gap-2">
-              <div>
-                <p className="text-[11px] uppercase tracking-wider text-muted">
-                  Monthly Compute Hours
-                </p>
-                <p className="mt-0.5 font-mono text-2xl font-semibold tabular-nums text-foreground">
-                  {(usageQuery.data.fargate_seconds_used / 3600).toFixed(2)}h
-                  {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
-                    <span className="text-sm font-normal text-muted">
-                      {' '}
-                      / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
-                    </span>
-                  ) : (
-                    <span className="text-sm font-normal text-muted"> / Uncapped</span>
-                  )}
-                </p>
-              </div>
-              {usageQuery.data.usage_percent !== null && (
-                <span className="font-mono text-xs tabular-nums text-muted">
-                  {usageQuery.data.usage_percent.toFixed(0)}%
-                </span>
-              )}
-            </div>
-            {usageQuery.data.usage_percent !== null && (
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
-                <div
-                  className={
-                    usageQuery.data.usage_percent >= 100
-                      ? 'h-full rounded-full bg-status-failed transition-all'
-                      : usageQuery.data.usage_percent >= 80
-                        ? 'h-full rounded-full bg-status-queued transition-all'
-                        : 'h-full rounded-full bg-foreground transition-all'
-                  }
-                  style={{
-                    width: `${Math.min(100, Math.max(0, usageQuery.data.usage_percent))}%`,
-                  }}
-                />
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div className="rounded-control border border-border bg-canvas p-3">
-              <p className="text-[11px] uppercase tracking-wider text-muted">Requests (24h)</p>
-              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
-                {usageQuery.data.edge_24h.request_count.toLocaleString()}
-              </p>
-            </div>
-            <div className="rounded-control border border-border bg-canvas p-3">
-              <p className="text-[11px] uppercase tracking-wider text-muted">Cache Hit Rate</p>
-              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
-                {usageQuery.data.edge_24h.cache_hit_rate.toFixed(1)}%
-              </p>
-            </div>
-            <div className="rounded-control border border-border bg-canvas p-3">
-              <p className="text-[11px] uppercase tracking-wider text-muted">Error Rate</p>
-              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
-                {usageQuery.data.edge_24h.error_rate.toFixed(1)}%
-              </p>
-            </div>
-            <div className="rounded-control border border-border bg-canvas p-3">
-              <p className="text-[11px] uppercase tracking-wider text-muted">Avg Latency</p>
-              <p className="mt-1 font-mono text-base font-semibold tabular-nums text-foreground">
-                {Math.round(usageQuery.data.edge_24h.avg_latency_ms)} ms
-              </p>
-            </div>
-          </div>
+          <ComputeUsageBar usage={usageQuery.data} />
+          <EdgeMetricsGrid summary={usageQuery.data.edge_24h} />
         </Panel>
       )}
 

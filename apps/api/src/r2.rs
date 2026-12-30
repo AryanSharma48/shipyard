@@ -71,10 +71,6 @@ impl R2Client {
         }
     }
 
-    pub fn config(&self) -> &R2Config {
-        &self.config
-    }
-
     fn object_url(&self, key: &str) -> String {
         let encoded_key = encode_s3_key_path(key.trim_start_matches('/'));
         format!(
@@ -154,24 +150,52 @@ impl R2Client {
         Ok(deleted)
     }
 
-    async fn get_object_bytes(&self, key: &str) -> Result<Vec<u8>, ApiError> {
-        let url = self.object_url(key);
+    async fn signed_s3_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        op: &str,
+    ) -> Result<reqwest::Response, ApiError> {
         let req = SigV4Request {
-            method: "GET",
-            url: &url,
+            method: method.as_str(),
+            url,
             service: "s3",
-            content_type: "application/octet-stream",
+            content_type,
             target: None,
-            body: b"",
+            body,
         };
-        let headers = self.aws.sign_headers(&req, Utc::now())?;
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
+        let mut headers = self.aws.sign_headers(&req, Utc::now())?;
+        if !body.is_empty() {
+            headers.insert(
+                CONTENT_TYPE,
+                content_type
+                    .parse()
+                    .map_err(|e| ApiError::Internal(format!("Invalid content-type header: {e}")))?,
+            );
+        }
+        let mut builder = self.http.request(method, url).headers(headers);
+        if !body.is_empty() {
+            builder = builder.body(body.to_vec());
+        }
+        builder
             .send()
             .await
-            .map_err(|err| ApiError::Internal(format!("R2 get_object failed: {err}")))?;
+            .map_err(|err| ApiError::Internal(format!("R2 {op} failed: {err}")))
+    }
+
+    async fn get_object_bytes(&self, key: &str) -> Result<Vec<u8>, ApiError> {
+        let url = self.object_url(key);
+        let resp = self
+            .signed_s3_request(
+                reqwest::Method::GET,
+                &url,
+                "application/octet-stream",
+                b"",
+                "get_object",
+            )
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -179,38 +203,17 @@ impl R2Client {
                 "R2 get_object '{key}' returned HTTP {status}: {body}"
             )));
         }
-        let bytes = resp
-            .bytes()
+        resp.bytes()
             .await
-            .map_err(|err| ApiError::Internal(format!("R2 get_object read failed: {err}")))?;
-        Ok(bytes.to_vec())
+            .map(|b| b.to_vec())
+            .map_err(|err| ApiError::Internal(format!("R2 get_object read failed: {err}")))
     }
 
     async fn put_object(&self, key: &str, body: &[u8], content_type: &str) -> Result<(), ApiError> {
         let url = self.object_url(key);
-        let req = SigV4Request {
-            method: "PUT",
-            url: &url,
-            service: "s3",
-            content_type,
-            target: None,
-            body,
-        };
-        let mut headers = self.aws.sign_headers(&req, Utc::now())?;
-        headers.insert(
-            CONTENT_TYPE,
-            content_type
-                .parse()
-                .map_err(|e| ApiError::Internal(format!("Invalid content-type header: {e}")))?,
-        );
         let resp = self
-            .http
-            .put(&url)
-            .headers(headers)
-            .body(body.to_vec())
-            .send()
-            .await
-            .map_err(|err| ApiError::Internal(format!("R2 put_object failed: {err}")))?;
+            .signed_s3_request(reqwest::Method::PUT, &url, content_type, body, "put_object")
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -241,22 +244,15 @@ impl R2Client {
                 .join("&");
             let url = format!("{}/{}?{query}", self.config.endpoint, bucket);
 
-            let req = SigV4Request {
-                method: "GET",
-                url: &url,
-                service: "s3",
-                content_type: "application/xml",
-                target: None,
-                body: b"",
-            };
-            let headers = self.aws.sign_headers(&req, Utc::now())?;
             let resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .send()
-                .await
-                .map_err(|err| ApiError::Internal(format!("R2 list_objects failed: {err}")))?;
+                .signed_s3_request(
+                    reqwest::Method::GET,
+                    &url,
+                    "application/xml",
+                    b"",
+                    "list_objects",
+                )
+                .await?;
             let status = resp.status();
             let body = resp
                 .text()
@@ -289,22 +285,15 @@ impl R2Client {
 
     async fn delete_object(&self, key: &str) -> Result<(), ApiError> {
         let url = self.object_url(key);
-        let req = SigV4Request {
-            method: "DELETE",
-            url: &url,
-            service: "s3",
-            content_type: "application/octet-stream",
-            target: None,
-            body: b"",
-        };
-        let headers = self.aws.sign_headers(&req, Utc::now())?;
         let resp = self
-            .http
-            .delete(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|err| ApiError::Internal(format!("R2 delete_object failed: {err}")))?;
+            .signed_s3_request(
+                reqwest::Method::DELETE,
+                &url,
+                "application/octet-stream",
+                b"",
+                "delete_object",
+            )
+            .await?;
         if !resp.status().is_success() && resp.status().as_u16() != 404 {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();

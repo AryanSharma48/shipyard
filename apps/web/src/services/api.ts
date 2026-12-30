@@ -1,14 +1,11 @@
 import { API_BASE_URL, apiClient } from '@/lib/axios';
 import type { GithubUser } from '@/lib/store/auth.store';
+import { parseRepoInput } from '@/lib/utils';
 
 const GITHUB_APP_SLUG = (import.meta.env.VITE_GITHUB_APP_SLUG ?? '').trim();
 export const GITHUB_APP_INSTALL_URL = GITHUB_APP_SLUG
   ? `https://github.com/apps/${encodeURIComponent(GITHUB_APP_SLUG)}/installations/new`
   : null;
-
-export interface HealthResponse {
-  status: string;
-}
 
 export interface GitHubInstallationRepo {
   full_name: string;
@@ -197,13 +194,8 @@ export interface TriggerBuildRequest {
 }
 
 function normalizeRepoKey(url?: string | null): string {
-  return (url ?? '')
-    .trim()
-    .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/^git@github\.com:/i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '')
-    .toLowerCase();
+  const parsed = parseRepoInput(url ?? '');
+  return parsed ? `${parsed.owner}/${parsed.repo}`.toLowerCase() : (url ?? '').trim().toLowerCase();
 }
 
 export function isMonorepoFullstack(
@@ -220,6 +212,71 @@ export function createManualBuildBatchId(): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   return `manual-${rand}`;
+}
+
+export interface TriggerDeployOutcome {
+  created: Build[];
+  frontendBuild: Build | null;
+  backendBuild: Build | null;
+  partialError: boolean;
+  errors: string[];
+}
+
+export async function triggerProjectDeploy(
+  projectId: string,
+  project?: Pick<Project, 'project_mode' | 'repo_url' | 'frontend_repo_url'> | null,
+  explicitTarget?: BuildTarget,
+): Promise<TriggerDeployOutcome> {
+  if (explicitTarget) {
+    const created = await api.triggerProjectBuild(projectId, { target: explicitTarget });
+    return {
+      created: [created],
+      frontendBuild: explicitTarget === 'frontend' ? created : null,
+      backendBuild: explicitTarget === 'backend' ? created : null,
+      partialError: false,
+      errors: [],
+    };
+  }
+  const mode = project?.project_mode ?? 'backend';
+  if (mode === 'fullstack') {
+    const deliveryId = isMonorepoFullstack(project) ? createManualBuildBatchId() : undefined;
+    const [feRes, beRes] = await Promise.allSettled([
+      api.triggerProjectBuild(projectId, {
+        target: 'frontend',
+        ...(deliveryId ? { delivery_id: deliveryId } : {}),
+      }),
+      api.triggerProjectBuild(projectId, {
+        target: 'backend',
+        ...(deliveryId ? { delivery_id: deliveryId } : {}),
+      }),
+    ]);
+    const frontendBuild = feRes.status === 'fulfilled' ? feRes.value : null;
+    const backendBuild = beRes.status === 'fulfilled' ? beRes.value : null;
+    const created = [frontendBuild, backendBuild].filter((b): b is Build => b != null);
+    const errors: string[] = [];
+    if (feRes.status === 'rejected') {
+      errors.push(`frontend: ${(feRes.reason as { message?: string })?.message ?? 'failed'}`);
+    }
+    if (beRes.status === 'rejected') {
+      errors.push(`backend: ${(beRes.reason as { message?: string })?.message ?? 'failed'}`);
+    }
+    return {
+      created,
+      frontendBuild,
+      backendBuild,
+      partialError: errors.length > 0,
+      errors,
+    };
+  }
+  const target: BuildTarget = mode === 'static' ? 'frontend' : 'backend';
+  const created = await api.triggerProjectBuild(projectId, { target });
+  return {
+    created: [created],
+    frontendBuild: target === 'frontend' ? created : null,
+    backendBuild: target === 'backend' ? created : null,
+    partialError: false,
+    errors: [],
+  };
 }
 
 export interface RuntimeLogEvent {
@@ -285,12 +342,16 @@ const PUBLIC_BASE_URL = (
   import.meta.env.VITE_SHIPYARD_PUBLIC_BASE_URL ?? API_BASE_URL
 ).replace(/\/$/, '');
 
-const APP_DOMAIN = (import.meta.env.VITE_SHIPYARD_APP_DOMAIN ?? '')
-  .trim()
-  .replace(/^https?:\/\//i, '')
-  .replace(/^\.+/, '')
-  .replace(/\/+$/, '')
-  .toLowerCase();
+function normalizeDomain(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^\.+/, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+const APP_DOMAIN = normalizeDomain(import.meta.env.VITE_SHIPYARD_APP_DOMAIN ?? '');
 
 export type AppUrlTarget = string | { name: string; subdomain?: string | null };
 
@@ -310,12 +371,7 @@ function resolveProjectSlug(projectRef: AppUrlTarget): string {
 
 export function formatAppUrl(projectRef: AppUrlTarget, appDomain = APP_DOMAIN): string {
   const slug = resolveProjectSlug(projectRef);
-  const domain = appDomain
-    .trim()
-    .replace(/^https?:\/\//i, '')
-    .replace(/^\.+/, '')
-    .replace(/\/+$/, '')
-    .toLowerCase();
+  const domain = normalizeDomain(appDomain);
   if (domain) {
     return `https://${slug}.${domain}/`;
   }
@@ -381,7 +437,6 @@ export const api = {
   oauthGithubUrl: () => `${API_BASE_URL}/oauth/github`,
   exchangeOAuthCode: async (code: string) =>
     (await apiClient.post<{ token: string; user: GithubUser }>('/auth/exchange', { code })).data,
-  health: async () => (await apiClient.get<HealthResponse>('/health')).data,
   me: async () => (await apiClient.get<GithubUser>('/auth/me')).data,
   logout: async () => {
     await apiClient.post('/auth/logout');
@@ -419,8 +474,6 @@ export const api = {
   // Deployments
   listProjectDeployments: async (projectId: string) =>
     (await apiClient.get<Deployment[]>(`/projects/${encodeURIComponent(projectId)}/deployments`)).data,
-  getDeployment: async (id: string) =>
-    (await apiClient.get<Deployment>(`/deployments/${encodeURIComponent(id)}`)).data,
   rollbackDeployment: async (id: string) =>
     (await apiClient.post<Deployment>(`/deployments/${encodeURIComponent(id)}/rollback`, {})).data,
 

@@ -126,10 +126,6 @@ impl CloudflareKvClient {
         }
     }
 
-    pub fn config(&self) -> &CloudflareKvConfig {
-        &self.config
-    }
-
     fn value_url(&self, key: &str) -> String {
         format!(
             "{}/accounts/{}/storage/kv/namespaces/{}/values/{}",

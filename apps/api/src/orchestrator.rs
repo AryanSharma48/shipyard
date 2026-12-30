@@ -232,20 +232,8 @@ pub async fn execute_deployment_with_options(
             })
             .await?;
 
-        let _deploying = match store
-            .update_deployment_status(saved.id, DeploymentStatus::Deploying, None)
-            .await
-        {
-            Ok(dep) => dep,
-            Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
-        };
-        let verifying = match store
-            .update_deployment_status(saved.id, DeploymentStatus::Verifying, None)
-            .await
-        {
-            Ok(dep) => dep,
-            Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
-        };
+        let _deploying = transition_or_fail(store, saved.id, DeploymentStatus::Deploying).await?;
+        let verifying = transition_or_fail(store, saved.id, DeploymentStatus::Verifying).await?;
 
         if env_name == "production"
             && let (Some(kv), Some(proj)) = (opts.cf_kv, project.as_ref())
@@ -271,14 +259,7 @@ pub async fn execute_deployment_with_options(
             }
         }
 
-        let healthy = match store
-            .update_deployment_status(saved.id, DeploymentStatus::Healthy, None)
-            .await
-        {
-            Ok(dep) => dep,
-            Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
-        };
-        return Ok(healthy);
+        return transition_or_fail(store, saved.id, DeploymentStatus::Healthy).await;
     }
 
     // 2. Initialize Queued deployment record
@@ -305,13 +286,7 @@ pub async fn execute_deployment_with_options(
     let saved = store.create_deployment(deployment).await?;
 
     // 3. Transition: Queued -> Deploying
-    let deploying = match store
-        .update_deployment_status(saved.id, DeploymentStatus::Deploying, None)
-        .await
-    {
-        Ok(dep) => dep,
-        Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
-    };
+    let deploying = transition_or_fail(store, saved.id, DeploymentStatus::Deploying).await?;
 
     // 4. Trigger runtime adapter deploy and persist live target_url if returned
     let target_url = match adapter.deploy(&deploying).await {
@@ -337,13 +312,7 @@ pub async fn execute_deployment_with_options(
     }
 
     // 5. Transition: Deploying -> Verifying and run health gate
-    let verifying = match store
-        .update_deployment_status(saved.id, DeploymentStatus::Verifying, None)
-        .await
-    {
-        Ok(dep) => dep,
-        Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
-    };
+    let verifying = transition_or_fail(store, saved.id, DeploymentStatus::Verifying).await?;
 
     match adapter.check_health(&verifying).await {
         Ok(true) => {
@@ -391,13 +360,7 @@ pub async fn execute_deployment_with_options(
                 }
             }
 
-            let healthy = match store
-                .update_deployment_status(saved.id, DeploymentStatus::Healthy, None)
-                .await
-            {
-                Ok(dep) => dep,
-                Err(err) => return Err(fail_on_db_error(store, saved.id, err).await),
-            };
+            let healthy = transition_or_fail(store, saved.id, DeploymentStatus::Healthy).await?;
             if let Err(err) = adapter.promote_release(&healthy).await {
                 eprintln!(
                     "Warning: failed to promote/prune ECR image for healthy deployment '{}': {err}",
@@ -441,14 +404,6 @@ pub async fn execute_deployment_with_options(
 /// Rolls back a deployment:
 /// - `Superseded`: redeploys that release's existing build/commit + frontend prefix together.
 /// - `Failed`: transitions `RollingBack -> RolledBack`, restoring the prior healthy release.
-pub async fn execute_rollback(
-    store: &Arc<dyn ProjectStore>,
-    adapter: &Arc<dyn RuntimeAdapter>,
-    deployment: Deployment,
-) -> Result<Deployment, ApiError> {
-    execute_rollback_with_kv(store, adapter, deployment, None, None, None).await
-}
-
 pub async fn execute_rollback_with_kv(
     store: &Arc<dyn ProjectStore>,
     adapter: &Arc<dyn RuntimeAdapter>,
@@ -558,12 +513,15 @@ async fn evaluate_eval_gate(
                 Ok(Some((_, token))) => Some(token),
                 Ok(None) => None,
                 Err(err) => {
-                    let message = format!(
-                        "GitHub App token mint failed while fetching {} for {owner}/{repo}: {err}",
-                        eval_runner::EVAL_CONFIG_FILENAME
-                    );
-                    persist_eval_error(store, deployment.id, &message).await;
-                    return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+                    return block_eval(
+                        store,
+                        deployment.id,
+                        format!(
+                            "GitHub App token mint failed while fetching {} for {owner}/{repo}: {err}",
+                            eval_runner::EVAL_CONFIG_FILENAME
+                        ),
+                    )
+                    .await;
                 }
             }
         } else {
@@ -587,27 +545,22 @@ async fn evaluate_eval_gate(
                     match eval_runner::github_repo_readable(&http, api_base, &owner, &repo).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            let message = format!(
-                                "GitHub repository {owner}/{repo} is not readable while checking for {}",
-                                eval_runner::EVAL_CONFIG_FILENAME
-                            );
-                            persist_eval_error(store, deployment.id, &message).await;
-                            return EvalGateDecision::Blocked(format!(
-                                "Eval gate error: {message}"
-                            ));
+                            return block_eval(
+                                store,
+                                deployment.id,
+                                format!(
+                                    "GitHub repository {owner}/{repo} is not readable while checking for {}",
+                                    eval_runner::EVAL_CONFIG_FILENAME
+                                ),
+                            )
+                            .await;
                         }
-                        Err(err) => {
-                            persist_eval_error(store, deployment.id, &err.to_string()).await;
-                            return EvalGateDecision::Blocked(format!("Eval gate error: {err}"));
-                        }
+                        Err(err) => return block_eval(store, deployment.id, err.to_string()).await,
                     }
                 }
                 return EvalGateDecision::Continue;
             }
-            Err(err) => {
-                persist_eval_error(store, deployment.id, &err.to_string()).await;
-                return EvalGateDecision::Blocked(format!("Eval gate error: {err}"));
-            }
+            Err(err) => return block_eval(store, deployment.id, err.to_string()).await,
         }
     };
 
@@ -617,16 +570,20 @@ async fn evaluate_eval_gate(
     {
         Ok(Some(url)) => url,
         Ok(None) => {
-            let message =
-                "could not resolve a candidate upstream URL for the eval gate".to_string();
-            persist_eval_error(store, deployment.id, &message).await;
-            return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+            return block_eval(
+                store,
+                deployment.id,
+                "could not resolve a candidate upstream URL for the eval gate".to_string(),
+            )
+            .await;
         }
         Err(err) => {
-            let message =
-                format!("failed to resolve candidate upstream URL for the eval gate: {err}");
-            persist_eval_error(store, deployment.id, &message).await;
-            return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+            return block_eval(
+                store,
+                deployment.id,
+                format!("failed to resolve candidate upstream URL for the eval gate: {err}"),
+            )
+            .await;
         }
     };
 
@@ -634,9 +591,12 @@ async fn evaluate_eval_gate(
         match store.list_env_vars(deployment.project_id, env_name).await {
             Ok(vars) => vars.into_iter().map(|v| (v.key, v.value)).collect(),
             Err(err) => {
-                let message = format!("failed to load project env vars for eval judge: {err}");
-                persist_eval_error(store, deployment.id, &message).await;
-                return EvalGateDecision::Blocked(format!("Eval gate error: {message}"));
+                return block_eval(
+                    store,
+                    deployment.id,
+                    format!("failed to load project env vars for eval judge: {err}"),
+                )
+                .await;
             }
         }
     } else {
@@ -646,10 +606,7 @@ async fn evaluate_eval_gate(
     let outcome =
         match eval_runner::run_evals_with_env(&config, &base_url, &http, &project_env).await {
             Ok(outcome) => outcome,
-            Err(err) => {
-                persist_eval_error(store, deployment.id, &err.to_string()).await;
-                return EvalGateDecision::Blocked(format!("Eval gate error: {err}"));
-            }
+            Err(err) => return block_eval(store, deployment.id, err.to_string()).await,
         };
     let summary_json = serde_json::to_value(&outcome.summary).ok();
     if let Err(err) = store
@@ -673,19 +630,38 @@ async fn evaluate_eval_gate(
     }
 }
 
-async fn persist_eval_error(store: &Arc<dyn ProjectStore>, deployment_id: Uuid, message: &str) {
+async fn block_eval(
+    store: &Arc<dyn ProjectStore>,
+    deployment_id: Uuid,
+    message: String,
+) -> EvalGateDecision {
     if let Err(err) = store
         .set_deployment_eval_result(
             deployment_id,
             EvalStatus::Error,
             None,
-            Some(serde_json::json!({ "error": message })),
+            Some(serde_json::json!({ "error": &message })),
         )
         .await
     {
         eprintln!(
             "Warning: failed to persist eval gate error for deployment '{deployment_id}': {err}"
         );
+    }
+    EvalGateDecision::Blocked(format!("Eval gate error: {message}"))
+}
+
+async fn transition_or_fail(
+    store: &Arc<dyn ProjectStore>,
+    deployment_id: Uuid,
+    status: DeploymentStatus,
+) -> Result<Deployment, ApiError> {
+    match store
+        .update_deployment_status(deployment_id, status, None)
+        .await
+    {
+        Ok(dep) => Ok(dep),
+        Err(err) => Err(fail_on_db_error(store, deployment_id, err).await),
     }
 }
 

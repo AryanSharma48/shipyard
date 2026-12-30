@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
 import { StatusBadge } from '@/components/common/status-badge';
+import { ComputeUsageBar, EdgeMetricsGrid } from '@/components/common/usage-telemetry';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { PageHeader } from '@/components/ui/page-header';
@@ -166,77 +167,13 @@ export function AdminPage() {
                     <div className="space-y-3 sm:pl-12">
                       {req.telemetry && (
                         <div className="space-y-2.5 rounded-control border border-border bg-canvas p-3">
-                          <div className="flex flex-wrap items-end justify-between gap-2">
-                            <div>
-                              <p className="text-[11px] uppercase tracking-wider text-muted">
-                                Compute Hours
-                              </p>
-                              <p className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-foreground">
-                                {(req.telemetry.fargate_seconds_used / 3600).toFixed(2)}h
-                                {req.telemetry.monthly_fargate_seconds_limit !== null ? (
-                                  <span className="text-sm font-normal text-muted">
-                                    {' '}
-                                    / {(req.telemetry.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
-                                    {req.telemetry.usage_percent !== null
-                                      ? ` (${req.telemetry.usage_percent.toFixed(0)}%)`
-                                      : ''}
-                                  </span>
-                                ) : (
-                                  <span className="text-sm font-normal text-muted">
-                                    {' '}
-                                    / Uncapped
-                                  </span>
-                                )}
-                              </p>
-                            </div>
-                            <span className="font-mono text-xs tabular-nums text-muted">
-                              {req.telemetry.wake_count} wake
-                              {req.telemetry.wake_count === 1 ? '' : 's'} ·{' '}
-                              {req.telemetry.active_tasks} active
-                            </span>
-                          </div>
-                          {req.telemetry.usage_percent !== null && (
-                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
-                              <div
-                                className={
-                                  req.telemetry.usage_percent >= 100
-                                    ? 'h-full rounded-full bg-status-failed transition-all'
-                                    : req.telemetry.usage_percent >= 80
-                                      ? 'h-full rounded-full bg-status-queued transition-all'
-                                      : 'h-full rounded-full bg-foreground transition-all'
-                                }
-                                style={{
-                                  width: `${Math.min(100, Math.max(0, req.telemetry.usage_percent))}%`,
-                                }}
-                              />
-                            </div>
-                          )}
-                          <div className="grid grid-cols-2 gap-2 pt-0.5 text-xs sm:grid-cols-4">
-                            <div>
-                              <span className="text-muted">Requests (24h): </span>
-                              <span className="font-mono font-medium tabular-nums text-foreground">
-                                {req.telemetry.edge_24h.request_count.toLocaleString()}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-muted">Cache hit: </span>
-                              <span className="font-mono font-medium tabular-nums text-foreground">
-                                {req.telemetry.edge_24h.cache_hit_rate.toFixed(1)}%
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-muted">Errors: </span>
-                              <span className="font-mono font-medium tabular-nums text-foreground">
-                                {req.telemetry.edge_24h.error_rate.toFixed(1)}%
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-muted">Avg latency: </span>
-                              <span className="font-mono font-medium tabular-nums text-foreground">
-                                {Math.round(req.telemetry.edge_24h.avg_latency_ms)} ms
-                              </span>
-                            </div>
-                          </div>
+                          <ComputeUsageBar
+                            usage={req.telemetry}
+                            label="Compute Hours"
+                            compact
+                            showWakesInline
+                          />
+                          <EdgeMetricsGrid summary={req.telemetry.edge_24h} compact />
                         </div>
                       )}
 

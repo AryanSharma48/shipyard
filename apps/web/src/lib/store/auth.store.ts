@@ -27,7 +27,6 @@ interface AuthState {
   accessToken: string | null;
   user: GithubUser | null;
   isAuthenticated: boolean;
-  setToken: (token: string) => void;
   setCredentials: (token: string, user: GithubUser) => void;
   setUser: (user: GithubUser) => void;
   clearCredentials: () => void;
@@ -39,7 +38,6 @@ export const useAuthStore = create<AuthState>()(
       accessToken: null,
       user: null,
       isAuthenticated: false,
-      setToken: (token) => set({ accessToken: token, isAuthenticated: true }),
       setCredentials: (token, user) =>
         set({ accessToken: token, user, isAuthenticated: true }),
       setUser: (user) => set({ user, isAuthenticated: true }),

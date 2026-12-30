@@ -274,17 +274,7 @@ async fn forward_to_app(
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
 
-    let mut resp_headers = HeaderMap::new();
-    for (name, value) in upstream_resp.headers() {
-        if !is_hop_by_hop_header(name.as_str())
-            && let (Ok(h_name), Ok(h_val)) = (
-                HeaderName::from_bytes(name.as_str().as_bytes()),
-                HeaderValue::from_bytes(value.as_bytes()),
-            )
-        {
-            resp_headers.append(h_name, h_val);
-        }
-    }
+    let resp_headers = copy_response_headers(upstream_resp.headers(), is_hop_by_hop_header);
 
     let mut resp_bytes = Vec::new();
     while let Some(chunk) = match upstream_resp.chunk().await {
@@ -352,17 +342,7 @@ async fn forward_websocket_upgrade(
     if upstream_resp.status().as_u16() != StatusCode::SWITCHING_PROTOCOLS.as_u16() {
         let status = StatusCode::from_u16(upstream_resp.status().as_u16())
             .unwrap_or(StatusCode::BAD_GATEWAY);
-        let mut resp_headers = HeaderMap::new();
-        for (name, value) in upstream_resp.headers() {
-            if !is_hop_by_hop_header(name.as_str())
-                && let (Ok(h_name), Ok(h_val)) = (
-                    HeaderName::from_bytes(name.as_str().as_bytes()),
-                    HeaderValue::from_bytes(value.as_bytes()),
-                )
-            {
-                resp_headers.append(h_name, h_val);
-            }
-        }
+        let resp_headers = copy_response_headers(upstream_resp.headers(), is_hop_by_hop_header);
         let mut resp_bytes = Vec::new();
         while let Ok(Some(chunk)) = upstream_resp.chunk().await {
             if resp_bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
@@ -442,6 +422,24 @@ fn is_hop_by_hop_header(name: &str) -> bool {
             | "host"
             | "content-length"
     )
+}
+
+fn copy_response_headers(
+    upstream_headers: &reqwest::header::HeaderMap,
+    skip: fn(&str) -> bool,
+) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (name, value) in upstream_headers {
+        if !skip(name.as_str())
+            && let (Ok(h_name), Ok(h_val)) = (
+                HeaderName::from_bytes(name.as_str().as_bytes()),
+                HeaderValue::from_bytes(value.as_bytes()),
+            )
+        {
+            out.append(h_name, h_val);
+        }
+    }
+    out
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {

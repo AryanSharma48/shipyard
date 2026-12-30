@@ -1,5 +1,6 @@
 use shipyard_api::adapter::{EcsFargateRuntimeAdapter, RuntimeAdapter};
 use shipyard_api::auth::OAuthConfig;
+use shipyard_api::aws::non_empty_env;
 use shipyard_api::builder::{BuildWorker, CodeBuildContainerRunner};
 use shipyard_api::cloudflare::{CloudflareKvClient, CloudflareKvConfig};
 use shipyard_api::github_app::GitHubAppClient;
@@ -33,10 +34,8 @@ async fn main() {
         }
     };
 
-    let github_api_base = std::env::var("GITHUB_API_BASE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "https://api.github.com".to_string());
+    let github_api_base =
+        non_empty_env("GITHUB_API_BASE").unwrap_or_else(|| "https://api.github.com".to_string());
     let github_app = GitHubAppClient::from_env(&github_api_base)
         .expect("Failed to configure GitHubAppClient")
         .map(Arc::new);
@@ -184,10 +183,8 @@ async fn main() {
         println!("ECS runtime env vars not fully set; using MockRuntimeAdapter");
     }
 
-    let worker = if let Ok(ecr_url) = std::env::var("ECR_REPOSITORY_URL")
-        && !ecr_url.trim().is_empty()
-    {
-        let runner = CodeBuildContainerRunner::from_env(ecr_url.trim())
+    let worker = if let Some(ecr_url) = non_empty_env("ECR_REPOSITORY_URL") {
+        let runner = CodeBuildContainerRunner::from_env(ecr_url)
             .expect("Failed to configure CodeBuildContainerRunner")
             .with_store(state.store.clone())
             .with_github_app(state.github_app.clone());
@@ -198,9 +195,6 @@ async fn main() {
             Some(state.adapter.clone()),
             Arc::new(runner),
         )
-        .with_cf_kv(cf_kv.clone())
-        .with_github_config(state.github_api_base.clone())
-        .with_github_app(state.github_app.clone())
     } else {
         println!("ECR_REPOSITORY_URL not set; using MockContainerRunner");
         BuildWorker::with_adapter(
@@ -208,10 +202,10 @@ async fn main() {
             state.queue.clone(),
             state.adapter.clone(),
         )
-        .with_cf_kv(cf_kv.clone())
-        .with_github_config(state.github_api_base.clone())
-        .with_github_app(state.github_app.clone())
-    };
+    }
+    .with_cf_kv(cf_kv.clone())
+    .with_github_config(state.github_api_base.clone())
+    .with_github_app(state.github_app.clone());
     tokio::spawn(async move {
         loop {
             match worker.process_one_job_with_deployment().await {

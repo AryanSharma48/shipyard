@@ -45,16 +45,6 @@ pub trait ProjectStore: Send + Sync {
         &self,
         owner_github_id: i64,
     ) -> BoxFuture<'_, Result<Vec<Project>, ApiError>>;
-    fn slug_exists(
-        &self,
-        slug: &str,
-        exclude_id: Option<Uuid>,
-    ) -> BoxFuture<'_, Result<bool, ApiError>>;
-    fn subdomain_exists(
-        &self,
-        subdomain: &str,
-        exclude_id: Option<Uuid>,
-    ) -> BoxFuture<'_, Result<bool, ApiError>>;
     /// Returns true if `identifier` matches any project's slug OR custom subdomain.
     fn public_name_exists(
         &self,
@@ -292,19 +282,29 @@ pub struct MemoryProjectStore {
 
 impl MemoryProjectStore {
     pub fn new() -> Self {
-        Self {
-            projects: Arc::new(RwLock::new(HashMap::new())),
-            deployments: Arc::new(RwLock::new(HashMap::new())),
-            builds: Arc::new(RwLock::new(HashMap::new())),
-            build_logs: Arc::new(RwLock::new(HashMap::new())),
-            build_log_streams: Arc::new(RwLock::new(HashMap::new())),
-            processed_deliveries: Arc::new(RwLock::new(HashSet::new())),
-            env_vars: Arc::new(RwLock::new(HashMap::new())),
-            access_requests: Arc::new(RwLock::new(HashMap::new())),
-            compute_usage_events: Arc::new(RwLock::new(Vec::new())),
-            edge_telemetry: Arc::new(RwLock::new(HashMap::new())),
-            user_limits: Arc::new(RwLock::new(HashMap::new())),
+        Self::default()
+    }
+
+    fn close_open_compute_events(
+        events: &mut [ComputeUsageEvent],
+        project_id: Uuid,
+        environment: Option<&str>,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> u64 {
+        let mut closed = 0u64;
+        for ev in events.iter_mut() {
+            if ev.project_id == project_id
+                && ev.stopped_at.is_none()
+                && environment.is_none_or(|env| ev.environment == env)
+            {
+                ev.stopped_at = Some(now);
+                ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
+                ev.stop_reason = Some(reason.to_string());
+                closed += 1;
+            }
         }
+        closed
     }
 }
 
@@ -405,37 +405,6 @@ impl ProjectStore for MemoryProjectStore {
                 .collect();
             list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
             Ok(list)
-        })
-    }
-
-    fn slug_exists(
-        &self,
-        slug: &str,
-        exclude_id: Option<Uuid>,
-    ) -> BoxFuture<'_, Result<bool, ApiError>> {
-        let slug = slug.to_string();
-        Box::pin(async move {
-            let lock = self.projects.read().await;
-            Ok(lock
-                .values()
-                .any(|p| Some(p.id) != exclude_id && slugify_project_name(&p.name) == slug))
-        })
-    }
-
-    fn subdomain_exists(
-        &self,
-        subdomain: &str,
-        exclude_id: Option<Uuid>,
-    ) -> BoxFuture<'_, Result<bool, ApiError>> {
-        let subdomain = subdomain.to_ascii_lowercase();
-        Box::pin(async move {
-            let lock = self.projects.read().await;
-            Ok(lock.values().any(|p| {
-                Some(p.id) != exclude_id
-                    && p.subdomain
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&subdomain))
-            }))
         })
     }
 
@@ -620,15 +589,14 @@ impl ProjectStore for MemoryProjectStore {
                     .retain(|(pid, _, _), _| *pid != id);
 
                 // Close any still-open compute usage sessions while preserving historical usage.
-                let now = Utc::now();
                 let mut usage = self.compute_usage_events.write().await;
-                for ev in usage.iter_mut() {
-                    if ev.project_id == id && ev.stopped_at.is_none() {
-                        ev.stopped_at = Some(now);
-                        ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
-                        ev.stop_reason = Some("project_deleted".to_string());
-                    }
-                }
+                Self::close_open_compute_events(
+                    &mut usage,
+                    id,
+                    None,
+                    "project_deleted",
+                    Utc::now(),
+                );
             }
             Ok(removed)
         })
@@ -1205,16 +1173,13 @@ impl ProjectStore for MemoryProjectStore {
         Box::pin(async move {
             let now = Utc::now();
             let mut lock = self.compute_usage_events.write().await;
-            for ev in lock.iter_mut() {
-                if ev.project_id == project_id
-                    && ev.environment == environment
-                    && ev.stopped_at.is_none()
-                {
-                    ev.stopped_at = Some(now);
-                    ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
-                    ev.stop_reason = Some("superseded".to_string());
-                }
-            }
+            Self::close_open_compute_events(
+                &mut lock,
+                project_id,
+                Some(&environment),
+                "superseded",
+                now,
+            );
             let event = ComputeUsageEvent {
                 id: Uuid::new_v4(),
                 user_github_id,
@@ -1241,21 +1206,14 @@ impl ProjectStore for MemoryProjectStore {
         let environment = environment.to_string();
         let reason = reason.to_string();
         Box::pin(async move {
-            let now = Utc::now();
             let mut lock = self.compute_usage_events.write().await;
-            let mut closed = 0u64;
-            for ev in lock.iter_mut() {
-                if ev.project_id == project_id
-                    && ev.environment == environment
-                    && ev.stopped_at.is_none()
-                {
-                    ev.stopped_at = Some(now);
-                    ev.duration_seconds = Some((now - ev.started_at).num_seconds().max(0));
-                    ev.stop_reason = Some(reason.clone());
-                    closed += 1;
-                }
-            }
-            Ok(closed)
+            Ok(Self::close_open_compute_events(
+                &mut lock,
+                project_id,
+                Some(&environment),
+                &reason,
+                Utc::now(),
+            ))
         })
     }
 
@@ -1359,16 +1317,7 @@ impl ProjectStore for MemoryProjectStore {
         project_id: Uuid,
         since: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<Vec<EdgeTelemetryRollup>, ApiError>> {
-        Box::pin(async move {
-            let lock = self.edge_telemetry.read().await;
-            let mut items: Vec<EdgeTelemetryRollup> = lock
-                .values()
-                .filter(|r| r.project_id == project_id && r.bucket_hour >= since)
-                .cloned()
-                .collect();
-            items.sort_by_key(|r| r.bucket_hour);
-            Ok(items)
-        })
+        self.list_edge_telemetry_for_projects(&[project_id], since)
     }
 
     fn list_edge_telemetry_for_projects(

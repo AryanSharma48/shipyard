@@ -202,29 +202,11 @@ impl AppState {
     }
 
     pub fn in_memory_with_adapter(adapter: Arc<dyn RuntimeAdapter>) -> Self {
-        let secret = std::env::var("GITHUB_WEBHOOK_SECRET")
-            .unwrap_or_else(|_| "shipyard-test-secret".to_string());
-        Self::new(
-            Arc::new(store::MemoryProjectStore::new()),
-            adapter,
-            Arc::new(queue::MemoryJobQueue::new()),
-            secret,
-        )
+        Self::in_memory().with_adapter(adapter)
     }
 
     pub fn in_memory_with_queue(queue: Arc<dyn JobQueue>) -> Self {
-        let secret = std::env::var("GITHUB_WEBHOOK_SECRET")
-            .unwrap_or_else(|_| "shipyard-test-secret".to_string());
-        Self::new(
-            Arc::new(store::MemoryProjectStore::new()),
-            Arc::new(adapter::MockRuntimeAdapter::new()),
-            queue,
-            secret,
-        )
-    }
-
-    pub fn in_memory_with_api_key(api_key: String) -> Self {
-        Self::in_memory().with_api_key(Some(api_key))
+        Self::in_memory().with_queue(queue)
     }
 }
 

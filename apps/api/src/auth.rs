@@ -43,22 +43,16 @@ impl Default for OAuthConfig {
 
 impl OAuthConfig {
     pub fn from_env() -> Self {
-        let non_empty = |key: &str| {
-            std::env::var(key)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-
+        use crate::aws::non_empty_env;
         Self {
-            github_client_id: non_empty("GITHUB_CLIENT_ID"),
-            github_client_secret: non_empty("GITHUB_CLIENT_SECRET"),
-            allowed_github_username: non_empty("ALLOWED_GITHUB_USERNAME"),
-            jwt_secret: non_empty("JWT_SECRET"),
-            frontend_base_url: non_empty("FRONTEND_BASE_URL")
+            github_client_id: non_empty_env("GITHUB_CLIENT_ID"),
+            github_client_secret: non_empty_env("GITHUB_CLIENT_SECRET"),
+            allowed_github_username: non_empty_env("ALLOWED_GITHUB_USERNAME"),
+            jwt_secret: non_empty_env("JWT_SECRET"),
+            frontend_base_url: non_empty_env("FRONTEND_BASE_URL")
                 .map(|v| v.trim_end_matches('/').to_string())
                 .unwrap_or_else(|| "http://localhost:5173".to_string()),
-            github_oauth_base: non_empty("GITHUB_OAUTH_BASE")
+            github_oauth_base: non_empty_env("GITHUB_OAUTH_BASE")
                 .map(|v| v.trim_end_matches('/').to_string())
                 .unwrap_or_else(|| "https://github.com".to_string()),
         }

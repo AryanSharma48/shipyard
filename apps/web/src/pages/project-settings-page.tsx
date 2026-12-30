@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/common/skeleton';
+import { ComputeUsageBar, EdgeMetricsGrid } from '@/components/common/usage-telemetry';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,10 +14,58 @@ import { cn } from '@/lib/utils';
 import {
   api,
   GITHUB_APP_INSTALL_URL,
+  type Project,
   type ProjectMode,
   type RepoInspection,
   type UpdateProjectRequest,
 } from '@/services/api';
+
+interface SettingsFormState {
+  name: string;
+  defaultBranch: string;
+  rootDir: string;
+  projectMode: ProjectMode;
+  frontendRepoUrl: string;
+  frontendRootDir: string;
+  frontendBuildOutput: string;
+  backendRootDir: string;
+  stripApiPrefix: boolean;
+  edgeCacheEnabled: boolean;
+  evalGateEnabled: boolean;
+  subdomain: string;
+}
+
+const EMPTY_FORM: SettingsFormState = {
+  name: '',
+  defaultBranch: '',
+  rootDir: '',
+  projectMode: 'backend',
+  frontendRepoUrl: '',
+  frontendRootDir: '',
+  frontendBuildOutput: '',
+  backendRootDir: '',
+  stripApiPrefix: false,
+  edgeCacheEnabled: true,
+  evalGateEnabled: true,
+  subdomain: '',
+};
+
+function projectToForm(project: Project): SettingsFormState {
+  return {
+    name: project.name,
+    defaultBranch: project.default_branch,
+    rootDir: project.root_dir ?? '',
+    projectMode: project.project_mode ?? 'backend',
+    frontendRepoUrl: project.frontend_repo_url ?? '',
+    frontendRootDir: project.frontend_root_dir ?? '',
+    frontendBuildOutput: project.frontend_build_output ?? '',
+    backendRootDir: project.backend_root_dir ?? '',
+    stripApiPrefix: project.strip_api_prefix ?? false,
+    edgeCacheEnabled: project.edge_cache_enabled ?? true,
+    evalGateEnabled: project.eval_gate_enabled ?? true,
+    subdomain: project.subdomain ?? '',
+  };
+}
 
 export function ProjectSettingsPage() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
@@ -40,67 +89,35 @@ export function ProjectSettingsPage() {
   });
 
   const project = projectQuery.data;
-  const [name, setName] = useState('');
+  const [form, setForm] = useState<SettingsFormState>(EMPTY_FORM);
   const [nameError, setNameError] = useState<string | null>(null);
-  const [defaultBranch, setDefaultBranch] = useState('');
-  const [rootDir, setRootDir] = useState('');
-  const [projectMode, setProjectMode] = useState<ProjectMode>('backend');
-  const [frontendRepoUrl, setFrontendRepoUrl] = useState('');
-  const [frontendRootDir, setFrontendRootDir] = useState('');
-  const [frontendBuildOutput, setFrontendBuildOutput] = useState('');
-  const [backendRootDir, setBackendRootDir] = useState('');
-  const [stripApiPrefix, setStripApiPrefix] = useState(false);
-  const [edgeCacheEnabled, setEdgeCacheEnabled] = useState(true);
-  const [evalGateEnabled, setEvalGateEnabled] = useState(true);
-  const [subdomain, setSubdomain] = useState('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const projectIdVal = project?.id;
-  const projectNameVal = project?.name;
-  const projectBranchVal = project?.default_branch;
-  const projectRootDirVal = project?.root_dir ?? '';
-  const projectModeVal: ProjectMode = project?.project_mode ?? 'backend';
-  const projectFrontendRepoVal = project?.frontend_repo_url ?? '';
-  const projectFrontendRootVal = project?.frontend_root_dir ?? '';
-  const projectFrontendOutputVal = project?.frontend_build_output ?? '';
-  const projectBackendRootVal = project?.backend_root_dir ?? '';
-  const projectStripPrefixVal = project?.strip_api_prefix ?? false;
-  const projectEdgeCacheVal = project?.edge_cache_enabled ?? true;
-  const projectEvalGateVal = project?.eval_gate_enabled ?? true;
-  const projectSubdomainVal = project?.subdomain ?? '';
+  const patchForm = (patch: Partial<SettingsFormState>) =>
+    setForm((prev) => ({ ...prev, ...patch }));
 
   useEffect(() => {
-    if (projectIdVal) {
-      setName(projectNameVal ?? '');
+    if (project) {
+      setForm(projectToForm(project));
       setNameError(null);
-      setDefaultBranch(projectBranchVal ?? '');
-      setRootDir(projectRootDirVal);
-      setProjectMode(projectModeVal);
-      setFrontendRepoUrl(projectFrontendRepoVal);
-      setFrontendRootDir(projectFrontendRootVal);
-      setFrontendBuildOutput(projectFrontendOutputVal);
-      setBackendRootDir(projectBackendRootVal);
-      setStripApiPrefix(projectStripPrefixVal);
-      setEdgeCacheEnabled(projectEdgeCacheVal);
-      setEvalGateEnabled(projectEvalGateVal);
-      setSubdomain(projectSubdomainVal);
     }
-  }, [
-    projectIdVal,
-    projectNameVal,
-    projectBranchVal,
-    projectRootDirVal,
-    projectModeVal,
-    projectFrontendRepoVal,
-    projectFrontendRootVal,
-    projectFrontendOutputVal,
-    projectBackendRootVal,
-    projectStripPrefixVal,
-    projectEdgeCacheVal,
-    projectEvalGateVal,
-    projectSubdomainVal,
-  ]);
+  }, [project]);
+
+  const {
+    name,
+    defaultBranch,
+    rootDir,
+    projectMode,
+    frontendRepoUrl,
+    frontendRootDir,
+    frontendBuildOutput,
+    backendRootDir,
+    stripApiPrefix,
+    edgeCacheEnabled,
+    evalGateEnabled,
+    subdomain,
+  } = form;
 
   const inspectMutation = useMutation({
     mutationFn: api.inspectRepo,
@@ -240,7 +257,7 @@ export function ProjectSettingsPage() {
                 value={name}
                 aria-invalid={nameError ? true : undefined}
                 onChange={(e) => {
-                  setName(e.target.value);
+                  patchForm({ name: e.target.value });
                   if (nameError) setNameError(null);
                 }}
                 className={nameError ? 'border-status-failed focus-visible:ring-status-failed' : ''}
@@ -284,7 +301,7 @@ export function ProjectSettingsPage() {
                 id="settings-branch"
                 type="text"
                 value={defaultBranch}
-                onChange={(e) => setDefaultBranch(e.target.value)}
+                onChange={(e) => patchForm({ defaultBranch: e.target.value })}
                 className="font-mono"
               />
             </div>
@@ -303,7 +320,7 @@ export function ProjectSettingsPage() {
                     type="text"
                     placeholder="(repository root)"
                     value={rootDir}
-                    onChange={(e) => setRootDir(e.target.value)}
+                    onChange={(e) => patchForm({ rootDir: e.target.value })}
                     className="flex-1 font-mono"
                   />
                   <Button
@@ -330,7 +347,7 @@ export function ProjectSettingsPage() {
               <button
                 type="button"
                 aria-pressed={rootDir === ''}
-                onClick={() => setRootDir('')}
+                onClick={() => patchForm({ rootDir: '' })}
                 className={cn(
                   'flex w-full items-center justify-between rounded-control border px-2.5 py-1.5 text-xs',
                   rootDir === ''
@@ -346,7 +363,7 @@ export function ProjectSettingsPage() {
                   key={dir.path}
                   type="button"
                   aria-pressed={rootDir === dir.path}
-                  onClick={() => setRootDir(dir.path)}
+                  onClick={() => patchForm({ rootDir: dir.path })}
                   className={cn(
                     'flex w-full items-center justify-between rounded-control border px-2.5 py-1.5 text-xs',
                     rootDir === dir.path
@@ -403,7 +420,7 @@ export function ProjectSettingsPage() {
                 type="text"
                 placeholder="(uses project name)"
                 value={subdomain}
-                onChange={(e) => setSubdomain(e.target.value.toLowerCase())}
+                onChange={(e) => patchForm({ subdomain: e.target.value.toLowerCase() })}
                 className="font-mono"
               />
             </div>
@@ -422,7 +439,7 @@ export function ProjectSettingsPage() {
                 type="text"
                 placeholder="dist (auto-detected)"
                 value={frontendBuildOutput}
-                onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                onChange={(e) => patchForm({ frontendBuildOutput: e.target.value })}
                 className="font-mono"
               />
             </div>
@@ -443,7 +460,7 @@ export function ProjectSettingsPage() {
                   type="url"
                   placeholder="Leave blank for monorepo"
                   value={frontendRepoUrl}
-                  onChange={(e) => setFrontendRepoUrl(e.target.value)}
+                  onChange={(e) => patchForm({ frontendRepoUrl: e.target.value })}
                   className="font-mono text-xs"
                 />
               </div>
@@ -460,7 +477,7 @@ export function ProjectSettingsPage() {
                     type="text"
                     placeholder="apps/web"
                     value={frontendRootDir}
-                    onChange={(e) => setFrontendRootDir(e.target.value)}
+                    onChange={(e) => patchForm({ frontendRootDir: e.target.value })}
                     className="font-mono text-xs"
                   />
                 </div>
@@ -476,7 +493,7 @@ export function ProjectSettingsPage() {
                     type="text"
                     placeholder="apps/api"
                     value={backendRootDir}
-                    onChange={(e) => setBackendRootDir(e.target.value)}
+                    onChange={(e) => patchForm({ backendRootDir: e.target.value })}
                     className="font-mono text-xs"
                   />
                 </div>
@@ -493,7 +510,7 @@ export function ProjectSettingsPage() {
                   type="text"
                   placeholder="dist (auto-detected)"
                   value={frontendBuildOutput}
-                  onChange={(e) => setFrontendBuildOutput(e.target.value)}
+                  onChange={(e) => patchForm({ frontendBuildOutput: e.target.value })}
                   className="font-mono text-xs"
                 />
               </div>
@@ -506,7 +523,7 @@ export function ProjectSettingsPage() {
                 <input
                   type="checkbox"
                   checked={edgeCacheEnabled}
-                  onChange={(e) => setEdgeCacheEnabled(e.target.checked)}
+                  onChange={(e) => patchForm({ edgeCacheEnabled: e.target.checked })}
                   className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
                 />
                 <span>
@@ -534,7 +551,7 @@ export function ProjectSettingsPage() {
                   <input
                     type="checkbox"
                     checked={stripApiPrefix}
-                    onChange={(e) => setStripApiPrefix(e.target.checked)}
+                    onChange={(e) => patchForm({ stripApiPrefix: e.target.checked })}
                     className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
                   />
                   <span>
@@ -553,7 +570,7 @@ export function ProjectSettingsPage() {
                 <input
                   type="checkbox"
                   checked={evalGateEnabled}
-                  onChange={(e) => setEvalGateEnabled(e.target.checked)}
+                  onChange={(e) => patchForm({ evalGateEnabled: e.target.checked })}
                   className="mt-0.5 h-4 w-4 rounded border-border-strong accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
                 />
                 <span>
@@ -650,34 +667,7 @@ export function ProjectSettingsPage() {
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-md border border-border bg-background p-3">
-            <p className="text-[11px] uppercase tracking-wider text-muted">Requests (24h)</p>
-            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
-              {telemetryQuery.data ? telemetryQuery.data.summary.request_count.toLocaleString() : '—'}
-            </p>
-          </div>
-          <div className="rounded-md border border-border bg-background p-3">
-            <p className="text-[11px] uppercase tracking-wider text-muted">Error Rate</p>
-            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
-              {telemetryQuery.data ? `${telemetryQuery.data.summary.error_rate.toFixed(1)}%` : '—'}
-            </p>
-          </div>
-          <div className="rounded-md border border-border bg-background p-3">
-            <p className="text-[11px] uppercase tracking-wider text-muted">Avg Latency</p>
-            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
-              {telemetryQuery.data
-                ? `${Math.round(telemetryQuery.data.summary.avg_latency_ms)} ms`
-                : '—'}
-            </p>
-          </div>
-          <div className="rounded-md border border-border bg-background p-3">
-            <p className="text-[11px] uppercase tracking-wider text-muted">Cache Hit Rate</p>
-            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
-              {telemetryQuery.data ? `${telemetryQuery.data.summary.cache_hit_rate.toFixed(1)}%` : '—'}
-            </p>
-          </div>
-        </div>
+        <EdgeMetricsGrid summary={telemetryQuery.data?.summary} />
 
         <div className="border-t border-border pt-4">
           {project.project_mode === 'static' ? (
@@ -686,38 +676,7 @@ export function ProjectSettingsPage() {
               toward your monthly compute cap.
             </p>
           ) : usageQuery.data ? (
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-end justify-between gap-2">
-                <div>
-                  <p className="text-[11px] uppercase tracking-wider text-muted">
-                    Monthly Compute Hours
-                  </p>
-                  <p className="mt-0.5 font-mono text-xl font-semibold tabular-nums text-foreground">
-                    {(usageQuery.data.fargate_seconds_used / 3600).toFixed(2)}h
-                    {usageQuery.data.monthly_fargate_seconds_limit !== null ? (
-                      <span className="text-sm font-normal text-muted">
-                        {' '}
-                        / {(usageQuery.data.monthly_fargate_seconds_limit / 3600).toFixed(0)}h
-                      </span>
-                    ) : (
-                      <span className="text-sm font-normal text-muted"> / Uncapped</span>
-                    )}
-                  </p>
-                </div>
-                <span className="font-mono text-xs tabular-nums text-muted">
-                  {usageQuery.data.wake_count} wake{usageQuery.data.wake_count === 1 ? '' : 's'} ·{' '}
-                  {usageQuery.data.active_tasks} active
-                </span>
-              </div>
-              {usageQuery.data.usage_percent !== null && (
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
-                  <div
-                    className="h-full rounded-full bg-foreground transition-all"
-                    style={{ width: `${Math.min(100, Math.max(0, usageQuery.data.usage_percent))}%` }}
-                  />
-                </div>
-              )}
-            </div>
+            <ComputeUsageBar usage={usageQuery.data} showWakesInline />
           ) : (
             <p className="text-xs text-muted">Loading monthly compute usage...</p>
           )}

@@ -293,45 +293,30 @@ function triggerPrewarmWake(
   ctx.waitUntil(task);
 }
 
+const CONTENT_TYPES: Record<string, string> = {
+  html: 'text/html; charset=utf-8',
+  htm: 'text/html; charset=utf-8',
+  js: 'application/javascript; charset=utf-8',
+  mjs: 'application/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+  svg: 'image/svg+xml',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  ico: 'image/x-icon',
+  woff2: 'font/woff2',
+  woff: 'font/woff',
+  txt: 'text/plain; charset=utf-8',
+  xml: 'application/xml',
+  wasm: 'application/wasm',
+};
+
 function guessContentType(path: string): string {
-  const ext = path.split('.').pop()?.toLowerCase();
-  switch (ext) {
-    case 'html':
-    case 'htm':
-      return 'text/html; charset=utf-8';
-    case 'js':
-    case 'mjs':
-      return 'application/javascript; charset=utf-8';
-    case 'css':
-      return 'text/css; charset=utf-8';
-    case 'json':
-      return 'application/json; charset=utf-8';
-    case 'svg':
-      return 'image/svg+xml';
-    case 'png':
-      return 'image/png';
-    case 'jpg':
-    case 'jpeg':
-      return 'image/jpeg';
-    case 'webp':
-      return 'image/webp';
-    case 'gif':
-      return 'image/gif';
-    case 'ico':
-      return 'image/x-icon';
-    case 'woff2':
-      return 'font/woff2';
-    case 'woff':
-      return 'font/woff';
-    case 'txt':
-      return 'text/plain; charset=utf-8';
-    case 'xml':
-      return 'application/xml';
-    case 'wasm':
-      return 'application/wasm';
-    default:
-      return 'application/octet-stream';
-  }
+  const ext = path.split('.').pop()?.toLowerCase() ?? '';
+  return CONTENT_TYPES[ext] ?? 'application/octet-stream';
 }
 
 function cacheControlFor(relPath: string, cacheEnabled: boolean): string {
@@ -356,17 +341,14 @@ function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const ERROR_TITLES: Record<number, string> = {
+  404: 'Boo! App not found!',
+  502: 'Sparks in the hull!',
+  503: 'Docked for repairs!',
+};
+
 function defaultErrorTitle(status: number): string {
-  switch (status) {
-    case 404:
-      return 'Boo! App not found!';
-    case 502:
-      return 'Sparks in the hull!';
-    case 503:
-      return 'Docked for repairs!';
-    default:
-      return `Error ${status}`;
-  }
+  return ERROR_TITLES[status] ?? `Error ${status}`;
 }
 
 function errorResponse(
@@ -636,12 +618,19 @@ async function proxyToBackend(
     }
   }
 
+  const runBg = async (task: Promise<unknown>) => {
+    if (ctx) ctx.waitUntil(task);
+    else await task;
+  };
+
   let cacheStatus = 'BYPASS';
+  let responseBody = upstream.body;
   if (cache && cacheKey && upstream.status === 200) {
     const ttl = computeCacheTtl(respHeaders);
     if (ttl !== null) {
       cacheStatus = 'MISS';
       const [clientBody, cacheBody] = upstream.body ? upstream.body.tee() : [null, null];
+      responseBody = clientBody;
       const cacheHeaders = new Headers(respHeaders);
       cacheHeaders.set('cache-control', `public, max-age=${ttl}`);
       const toStore = new Response(cacheBody, {
@@ -649,22 +638,7 @@ async function proxyToBackend(
         statusText: upstream.statusText,
         headers: cacheHeaders,
       });
-      const putPromise = cache.put(cacheKey, toStore).catch(() => undefined);
-      if (ctx) {
-        ctx.waitUntil(putPromise);
-      } else {
-        await putPromise;
-      }
-
-      respHeaders.set('x-shipyard-cache', cacheStatus);
-      return {
-        response: new Response(clientBody, {
-          status: upstream.status,
-          statusText: upstream.statusText,
-          headers: respHeaders,
-        }),
-        cacheHit: false,
-      };
+      await runBg(cache.put(cacheKey, toStore).catch(() => undefined));
     }
   } else if (
     cache &&
@@ -674,19 +648,16 @@ async function proxyToBackend(
     upstream.status < 300
   ) {
     const urls = invalidationUrlsFor(url);
-    const purgePromise = Promise.all(
-      urls.map((u) => cache.delete(new Request(u, { method: 'GET' })).catch(() => false)),
-    ).then(() => undefined);
-    if (ctx) {
-      ctx.waitUntil(purgePromise);
-    } else {
-      await purgePromise;
-    }
+    await runBg(
+      Promise.all(
+        urls.map((u) => cache.delete(new Request(u, { method: 'GET' })).catch(() => false)),
+      ),
+    );
   }
 
   respHeaders.set('x-shipyard-cache', cacheStatus);
   return {
-    response: new Response(upstream.body, {
+    response: new Response(responseBody, {
       status: upstream.status,
       statusText: upstream.statusText,
       headers: respHeaders,

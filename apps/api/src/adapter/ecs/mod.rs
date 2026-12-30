@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 pub use config::EcsConfig;
-use naming::parse_region_from_ecr_url;
+pub(crate) use naming::parse_region_from_ecr_url;
 pub use naming::{
     ecs_service_name, format_app_url, is_reserved_project_slug, normalize_app_domain,
     slugify_project_name,
@@ -50,31 +50,24 @@ impl EcsFargateRuntimeAdapter {
         store: Arc<dyn ProjectStore>,
         mut config: EcsConfig,
     ) -> Result<Self, ApiError> {
-        config.cluster_name = config.cluster_name.trim().to_string();
-        if config.cluster_name.is_empty() {
-            return Err(ApiError::Internal(
-                "ECS_CLUSTER_NAME cannot be empty".to_string(),
-            ));
-        }
+        let require = |val: &str, msg: &str| -> Result<String, ApiError> {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                Err(ApiError::Internal(msg.to_string()))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        };
 
-        config.ecr_repository_url = config
-            .ecr_repository_url
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        if config.ecr_repository_url.is_empty() {
-            return Err(ApiError::Internal(
-                "ECR_REPOSITORY_URL cannot be empty for EcsFargateRuntimeAdapter".to_string(),
-            ));
-        }
-
-        config.task_execution_role_arn = config.task_execution_role_arn.trim().to_string();
-        if config.task_execution_role_arn.is_empty() {
-            return Err(ApiError::Internal(
-                "ECS_TASK_EXECUTION_ROLE_ARN cannot be empty".to_string(),
-            ));
-        }
-
+        config.cluster_name = require(&config.cluster_name, "ECS_CLUSTER_NAME cannot be empty")?;
+        config.ecr_repository_url = require(
+            config.ecr_repository_url.trim().trim_end_matches('/'),
+            "ECR_REPOSITORY_URL cannot be empty for EcsFargateRuntimeAdapter",
+        )?;
+        config.task_execution_role_arn = require(
+            &config.task_execution_role_arn,
+            "ECS_TASK_EXECUTION_ROLE_ARN cannot be empty",
+        )?;
         config.subnets = config
             .subnets
             .into_iter()
@@ -86,13 +79,10 @@ impl EcsFargateRuntimeAdapter {
                 "ECS_SUBNET_IDS must contain at least one subnet ID".to_string(),
             ));
         }
-
-        config.security_group_id = config.security_group_id.trim().to_string();
-        if config.security_group_id.is_empty() {
-            return Err(ApiError::Internal(
-                "ECS_SECURITY_GROUP_ID cannot be empty".to_string(),
-            ));
-        }
+        config.security_group_id = require(
+            &config.security_group_id,
+            "ECS_SECURITY_GROUP_ID cannot be empty",
+        )?;
 
         config.log_group_name = config.log_group_name.trim().to_string();
         if config.log_group_name.is_empty() {
@@ -147,17 +137,14 @@ impl EcsFargateRuntimeAdapter {
     }
 
     pub fn from_env(store: Arc<dyn ProjectStore>) -> Result<Self, ApiError> {
-        let ecr_url = non_empty_env("ECR_REPOSITORY_URL")
-            .ok_or_else(|| ApiError::Internal("ECR_REPOSITORY_URL is required".to_string()))?;
-        let cluster_name = non_empty_env("ECS_CLUSTER_NAME")
-            .ok_or_else(|| ApiError::Internal("ECS_CLUSTER_NAME is required".to_string()))?;
-        let role_arn = non_empty_env("ECS_TASK_EXECUTION_ROLE_ARN").ok_or_else(|| {
-            ApiError::Internal("ECS_TASK_EXECUTION_ROLE_ARN is required".to_string())
-        })?;
-        let subnets_raw = non_empty_env("ECS_SUBNET_IDS")
-            .ok_or_else(|| ApiError::Internal("ECS_SUBNET_IDS is required".to_string()))?;
-        let security_group_id = non_empty_env("ECS_SECURITY_GROUP_ID")
-            .ok_or_else(|| ApiError::Internal("ECS_SECURITY_GROUP_ID is required".to_string()))?;
+        let req_env = |key: &str| {
+            non_empty_env(key).ok_or_else(|| ApiError::Internal(format!("{key} is required")))
+        };
+        let ecr_url = req_env("ECR_REPOSITORY_URL")?;
+        let cluster_name = req_env("ECS_CLUSTER_NAME")?;
+        let role_arn = req_env("ECS_TASK_EXECUTION_ROLE_ARN")?;
+        let subnets_raw = req_env("ECS_SUBNET_IDS")?;
+        let security_group_id = req_env("ECS_SECURITY_GROUP_ID")?;
 
         let subnets = subnets_raw.split(',').map(str::to_string).collect();
         let credentials = AwsCredentials::from_env(parse_region_from_ecr_url(&ecr_url).as_deref());
@@ -193,6 +180,23 @@ impl EcsFargateRuntimeAdapter {
         }
 
         Self::new(AwsSigV4Client::new(credentials), store, config)
+    }
+
+    async fn set_service_desired_count(
+        &self,
+        service_name: &str,
+        desired_count: u32,
+    ) -> Result<(), ApiError> {
+        self.ecs_rpc(
+            "UpdateService",
+            &json!({
+                "cluster": self.config.cluster_name,
+                "service": service_name,
+                "desiredCount": desired_count,
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn deploy_revision(
@@ -527,16 +531,7 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             if desired == 0 {
-                adapter
-                    .ecs_rpc(
-                        "UpdateService",
-                        &json!({
-                            "cluster": adapter.config.cluster_name,
-                            "service": service_name,
-                            "desiredCount": 1,
-                        }),
-                    )
-                    .await?;
+                adapter.set_service_desired_count(&service_name, 1).await?;
             }
 
             let public_ip = adapter
@@ -589,16 +584,7 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
             let mut put_to_sleep = 0;
             for key in idle_keys {
                 let service_name = ecs_service_name(key.0, &key.1);
-                adapter
-                    .ecs_rpc(
-                        "UpdateService",
-                        &json!({
-                            "cluster": adapter.config.cluster_name,
-                            "service": service_name,
-                            "desiredCount": 0,
-                        }),
-                    )
-                    .await?;
+                adapter.set_service_desired_count(&service_name, 0).await?;
 
                 if let Some(route) = adapter.routes.write().await.get_mut(&key) {
                     route.sleeping = true;
@@ -627,18 +613,8 @@ impl RuntimeAdapter for EcsFargateRuntimeAdapter {
 
             let mut stopped_keys: Vec<(Uuid, String)> = Vec::new();
             for service_name in running {
-                match adapter
-                    .ecs_rpc(
-                        "UpdateService",
-                        &json!({
-                            "cluster": adapter.config.cluster_name,
-                            "service": service_name,
-                            "desiredCount": 0,
-                        }),
-                    )
-                    .await
-                {
-                    Ok(_) => {
+                match adapter.set_service_desired_count(&service_name, 0).await {
+                    Ok(()) => {
                         put_to_sleep += 1;
                         if let Some(&project_id) = name_to_project.get(&service_name) {
                             stopped_keys.push((project_id, "production".to_string()));

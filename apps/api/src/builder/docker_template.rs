@@ -5,14 +5,73 @@ use std::fmt::Write;
 
 pub struct DockerfileGenerator;
 
+fn node_pm_config(pm: PackageManager) -> (&'static str, &'static str) {
+    match pm {
+        PackageManager::Npm => ("package-lock.json*", ""),
+        PackageManager::Pnpm => (
+            "pnpm-lock.yaml*",
+            "RUN corepack enable && corepack prepare pnpm@latest --activate\n",
+        ),
+        PackageManager::Yarn => (
+            "yarn.lock*",
+            "RUN corepack enable && corepack prepare yarn@stable --activate\n",
+        ),
+    }
+}
+
+fn write_node_deps_and_builder(
+    dockerfile: &mut String,
+    version: &str,
+    config: &NodeProjectConfig,
+    sub: Option<&str>,
+    build_cmd: Option<&str>,
+    arg_lines: &str,
+) {
+    let (lockfile, pm_setup) = node_pm_config(config.package_manager);
+    let (deps_workdir, copy_manifests) = match sub {
+        Some(dir) => (
+            format!("/app/{dir}"),
+            format!("{dir}/package.json {dir}/{lockfile}"),
+        ),
+        None => ("/app".to_string(), format!("package.json {lockfile}")),
+    };
+
+    let _ = writeln!(
+        dockerfile,
+        "# Stage 1: Dependencies\n\
+         FROM node:{version} AS deps\n\
+         WORKDIR {deps_workdir}\n\
+         {pm_setup}\
+         COPY {copy_manifests} ./\n\
+         RUN {}\n",
+        config.install_command
+    );
+
+    if let Some(cmd) = build_cmd {
+        let copy_and_workdir = match sub {
+            Some(dir) => format!(
+                "COPY . .\n\
+                 WORKDIR /app/{dir}\n\
+                 COPY --from=deps /app/{dir}/node_modules ./node_modules\n"
+            ),
+            None => "COPY --from=deps /app/node_modules ./node_modules\nCOPY . .\n".to_string(),
+        };
+        let _ = writeln!(
+            dockerfile,
+            "# Stage 2: Builder\n\
+             FROM node:{version} AS builder\n\
+             WORKDIR /app\n\
+             {pm_setup}\
+             {copy_and_workdir}\
+             {arg_lines}\
+             RUN {cmd}\n"
+        );
+    }
+}
+
 impl DockerfileGenerator {
     /**
      * Generates a hardened, multi-stage Dockerfile from a [`NodeProjectConfig`].
-     *
-     * The generated Dockerfile follows security and caching best practices:
-     * 1. Stage 1 (deps): Installs dependencies with cached lockfile
-     * 2. Stage 2 (builder): Runs build script (if configured)
-     * 3. Stage 3 (runner): Minimal alpine image, non-root `node` user, healthcheck, and exposed port 3000
      *
      * # Examples
      *
@@ -45,117 +104,49 @@ impl DockerfileGenerator {
         let sub = root_dir
             .map(|r| r.trim_matches('/'))
             .filter(|r| !r.is_empty());
-        let (lockfile, pm_setup) = match config.package_manager {
-            PackageManager::Npm => ("package-lock.json*", ""),
-            PackageManager::Pnpm => (
-                "pnpm-lock.yaml*",
-                "RUN corepack enable && corepack prepare pnpm@latest --activate\n",
-            ),
-            PackageManager::Yarn => (
-                "yarn.lock*",
-                "RUN corepack enable && corepack prepare yarn@stable --activate\n",
-            ),
-        };
 
         let mut dockerfile = String::with_capacity(1024);
+        write_node_deps_and_builder(
+            &mut dockerfile,
+            version,
+            config,
+            sub,
+            config.build_command.as_deref(),
+            "",
+        );
 
-        if let Some(dir) = sub {
-            // Stage 1: deps
-            let _ = writeln!(
-                dockerfile,
-                "# Stage 1: Dependencies\n\
-                FROM node:{version} AS deps\n\
-                WORKDIR /app/{dir}\n\
-                {pm_setup}\
-                COPY {dir}/package.json {dir}/{lockfile} ./\n\
-                RUN {install_cmd}\n",
-                install_cmd = config.install_command
-            );
+        let _ = writeln!(
+            dockerfile,
+            "# Stage 3: Production Runner\n\
+             FROM node:{version} AS runner\n\
+             WORKDIR /app\n\
+             ENV NODE_ENV=production\n\
+             ENV PORT=3000\n\
+             USER node",
+        );
 
-            // Stage 2: builder
-            if let Some(build_cmd) = &config.build_command {
+        match (sub, config.build_command.is_some()) {
+            (Some(dir), true) => {
                 let _ = writeln!(
                     dockerfile,
-                    "# Stage 2: Builder\n\
-                    FROM node:{version} AS builder\n\
-                    WORKDIR /app\n\
-                    {pm_setup}\
-                    COPY . .\n\
-                    WORKDIR /app/{dir}\n\
-                    COPY --from=deps /app/{dir}/node_modules ./node_modules\n\
-                    RUN {build_cmd}\n",
+                    "COPY --from=builder --chown=node:node /app ./\nWORKDIR /app/{dir}"
                 );
             }
-
-            // Stage 3: runner
-            let _ = writeln!(
-                dockerfile,
-                "# Stage 3: Production Runner\n\
-                FROM node:{version} AS runner\n\
-                WORKDIR /app\n\
-                ENV NODE_ENV=production\n\
-                ENV PORT=3000\n\
-                USER node",
-            );
-
-            if config.build_command.is_some() {
-                let _ = writeln!(
-                    dockerfile,
-                    "COPY --from=builder --chown=node:node /app ./\n\
-                    WORKDIR /app/{dir}",
-                );
-            } else {
+            (Some(dir), false) => {
                 let _ = writeln!(
                     dockerfile,
                     "COPY --chown=node:node . ./\n\
-                    COPY --from=deps --chown=node:node /app/{dir}/node_modules ./{dir}/node_modules\n\
-                    WORKDIR /app/{dir}",
+                     COPY --from=deps --chown=node:node /app/{dir}/node_modules ./{dir}/node_modules\n\
+                     WORKDIR /app/{dir}"
                 );
             }
-        } else {
-            // Stage 1: deps
-            let _ = writeln!(
-                dockerfile,
-                "# Stage 1: Dependencies\n\
-                FROM node:{version} AS deps\n\
-                WORKDIR /app\n\
-                {pm_setup}\
-                COPY package.json {lockfile} ./\n\
-                RUN {install_cmd}\n",
-                install_cmd = config.install_command
-            );
-
-            // Stage 2: builder
-            if let Some(build_cmd) = &config.build_command {
-                let _ = writeln!(
-                    dockerfile,
-                    "# Stage 2: Builder\n\
-                    FROM node:{version} AS builder\n\
-                    WORKDIR /app\n\
-                    {pm_setup}\
-                    COPY --from=deps /app/node_modules ./node_modules\n\
-                    COPY . .\n\
-                    RUN {build_cmd}\n",
-                );
-            }
-
-            // Stage 3: runner
-            let _ = writeln!(
-                dockerfile,
-                "# Stage 3: Production Runner\n\
-                FROM node:{version} AS runner\n\
-                WORKDIR /app\n\
-                ENV NODE_ENV=production\n\
-                ENV PORT=3000\n\
-                USER node",
-            );
-
-            if config.build_command.is_some() {
+            (None, true) => {
                 dockerfile.push_str("COPY --from=builder --chown=node:node /app ./\n");
-            } else {
+            }
+            (None, false) => {
                 dockerfile.push_str(
                     "COPY --from=deps --chown=node:node /app/node_modules ./node_modules\n\
-                    COPY --chown=node:node . ./\n",
+                     COPY --chown=node:node . ./\n",
                 );
             }
         }
@@ -164,9 +155,9 @@ impl DockerfileGenerator {
         let _ = writeln!(
             dockerfile,
             "EXPOSE 3000\n\
-            HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
-              CMD node -e \"const s=require('net').connect(3000,'127.0.0.1',()=>{{s.end();process.exit(0)}});s.on('error',()=>process.exit(1))\"\n\
-            CMD {formatted_cmd}",
+             HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
+               CMD node -e \"const s=require('net').connect(3000,'127.0.0.1',()=>{{s.end();process.exit(0)}});s.on('error',()=>process.exit(1))\"\n\
+             CMD {formatted_cmd}",
         );
 
         dockerfile
@@ -180,22 +171,10 @@ impl DockerfileGenerator {
         root_dir: Option<&str>,
         build_arg_keys: &[String],
     ) -> String {
-        let version = "22-alpine";
         let sub = root_dir
             .map(|r| r.trim_matches('/'))
             .filter(|r| !r.is_empty());
         let out_dir = output_dir.trim_matches('/');
-        let (lockfile, pm_setup) = match config.package_manager {
-            PackageManager::Npm => ("package-lock.json*", ""),
-            PackageManager::Pnpm => (
-                "pnpm-lock.yaml*",
-                "RUN corepack enable && corepack prepare pnpm@latest --activate\n",
-            ),
-            PackageManager::Yarn => (
-                "yarn.lock*",
-                "RUN corepack enable && corepack prepare yarn@stable --activate\n",
-            ),
-        };
         let build_cmd = config.build_command.as_deref().unwrap_or("npm run build");
 
         let mut arg_lines = String::new();
@@ -204,59 +183,29 @@ impl DockerfileGenerator {
         }
 
         let mut dockerfile = String::with_capacity(1024);
-        let built_path = if let Some(dir) = sub {
-            let _ = writeln!(
-                dockerfile,
-                "# Stage 1: Dependencies\n\
-                FROM node:{version} AS deps\n\
-                WORKDIR /app/{dir}\n\
-                {pm_setup}\
-                COPY {dir}/package.json {dir}/{lockfile} ./\n\
-                RUN {install_cmd}\n\n\
-                # Stage 2: Builder\n\
-                FROM node:{version} AS builder\n\
-                WORKDIR /app\n\
-                {pm_setup}\
-                COPY . .\n\
-                WORKDIR /app/{dir}\n\
-                COPY --from=deps /app/{dir}/node_modules ./node_modules\n\
-                {arg_lines}\
-                RUN {build_cmd}\n",
-                install_cmd = config.install_command
-            );
-            format!("/app/{dir}/{out_dir}")
-        } else {
-            let _ = writeln!(
-                dockerfile,
-                "# Stage 1: Dependencies\n\
-                FROM node:{version} AS deps\n\
-                WORKDIR /app\n\
-                {pm_setup}\
-                COPY package.json {lockfile} ./\n\
-                RUN {install_cmd}\n\n\
-                # Stage 2: Builder\n\
-                FROM node:{version} AS builder\n\
-                WORKDIR /app\n\
-                {pm_setup}\
-                COPY --from=deps /app/node_modules ./node_modules\n\
-                COPY . .\n\
-                {arg_lines}\
-                RUN {build_cmd}\n",
-                install_cmd = config.install_command
-            );
-            format!("/app/{out_dir}")
-        };
+        write_node_deps_and_builder(
+            &mut dockerfile,
+            "22-alpine",
+            config,
+            sub,
+            Some(build_cmd),
+            &arg_lines,
+        );
 
+        let built_path = match sub {
+            Some(dir) => format!("/app/{dir}/{out_dir}"),
+            None => format!("/app/{out_dir}"),
+        };
         let _ = writeln!(
             dockerfile,
             "# Stage 3: Static Runner\n\
-            FROM nginxinc/nginx-unprivileged:1.27-alpine AS runner\n\
-            RUN printf 'server {{\\n  listen 3000;\\n  root /usr/share/nginx/html;\\n  index index.html;\\n  location / {{\\n    try_files $uri $uri/ /index.html;\\n  }}\\n}}\\n' > /etc/nginx/conf.d/default.conf\n\
-            COPY --from=builder --chown=nginx:nginx {built_path} /usr/share/nginx/html\n\
-            EXPOSE 3000\n\
-            HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
-              CMD wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1\n\
-            CMD [\"nginx\", \"-g\", \"daemon off;\"]",
+             FROM nginxinc/nginx-unprivileged:1.27-alpine AS runner\n\
+             RUN printf 'server {{\\n  listen 3000;\\n  root /usr/share/nginx/html;\\n  index index.html;\\n  location / {{\\n    try_files $uri $uri/ /index.html;\\n  }}\\n}}\\n' > /etc/nginx/conf.d/default.conf\n\
+             COPY --from=builder --chown=nginx:nginx {built_path} /usr/share/nginx/html\n\
+             EXPOSE 3000\n\
+             HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
+               CMD wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1\n\
+             CMD [\"nginx\", \"-g\", \"daemon off;\"]",
         );
 
         dockerfile
@@ -281,38 +230,27 @@ impl DockerfileGenerator {
 
         let copy_and_install = match (config.package_manager, sub) {
             (PythonPackageManager::Pip, Some(dir)) => format!(
-                "COPY {dir}/requirements.txt ./{dir}/requirements.txt\n\
-                WORKDIR /app/{dir}\n\
-                RUN pip install --upgrade pip && {install_cmd}\n",
-                install_cmd = config.install_command
+                "COPY {dir}/requirements.txt ./{dir}/requirements.txt\nWORKDIR /app/{dir}\n"
             ),
-            (PythonPackageManager::Pyproject, Some(dir)) => format!(
-                "COPY . .\n\
-                WORKDIR /app/{dir}\n\
-                RUN pip install --upgrade pip && {install_cmd}\n",
-                install_cmd = config.install_command
-            ),
-            (PythonPackageManager::Pip, None) => format!(
-                "COPY requirements.txt ./\n\
-                RUN pip install --upgrade pip && {install_cmd}\n",
-                install_cmd = config.install_command
-            ),
-            (PythonPackageManager::Pyproject, None) => format!(
-                "COPY pyproject.toml ./\n\
-                COPY . .\n\
-                RUN pip install --upgrade pip && {install_cmd}\n",
-                install_cmd = config.install_command
-            ),
+            (PythonPackageManager::Pyproject, Some(dir)) => {
+                format!("COPY . .\nWORKDIR /app/{dir}\n")
+            }
+            (PythonPackageManager::Pip, None) => "COPY requirements.txt ./\n".to_string(),
+            (PythonPackageManager::Pyproject, None) => {
+                "COPY pyproject.toml ./\nCOPY . .\n".to_string()
+            }
         };
 
         let _ = writeln!(
             dockerfile,
             "# Stage 1: Builder\n\
-            FROM python:{version} AS builder\n\
-            WORKDIR /app\n\
-            RUN python -m venv /opt/venv\n\
-            ENV PATH=\"/opt/venv/bin:$PATH\"\n\
-            {copy_and_install}"
+             FROM python:{version} AS builder\n\
+             WORKDIR /app\n\
+             RUN python -m venv /opt/venv\n\
+             ENV PATH=\"/opt/venv/bin:$PATH\"\n\
+             {copy_and_install}\
+             RUN pip install --upgrade pip && {}\n",
+            config.install_command
         );
 
         let runner_workdir = sub
@@ -322,21 +260,21 @@ impl DockerfileGenerator {
         let _ = writeln!(
             dockerfile,
             "# Stage 2: Production Runner\n\
-            FROM python:{version} AS runner\n\
-            WORKDIR /app\n\
-            ENV PYTHONDONTWRITEBYTECODE=1\n\
-            ENV PYTHONUNBUFFERED=1\n\
-            ENV PORT=3000\n\
-            ENV PATH=\"/opt/venv/bin:$PATH\"\n\
-            RUN useradd --create-home --shell /bin/bash appuser\n\
-            COPY --from=builder --chown=appuser:appuser /opt/venv /opt/venv\n\
-            COPY --chown=appuser:appuser . .\n\
-            {runner_workdir}\
-            USER appuser\n\
-            EXPOSE 3000\n\
-            HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
-              CMD python -c \"import socket; s=socket.create_connection(('127.0.0.1', 3000), timeout=2); s.close()\" || exit 1\n\
-            CMD {formatted_cmd}",
+             FROM python:{version} AS runner\n\
+             WORKDIR /app\n\
+             ENV PYTHONDONTWRITEBYTECODE=1\n\
+             ENV PYTHONUNBUFFERED=1\n\
+             ENV PORT=3000\n\
+             ENV PATH=\"/opt/venv/bin:$PATH\"\n\
+             RUN useradd --create-home --shell /bin/bash appuser\n\
+             COPY --from=builder --chown=appuser:appuser /opt/venv /opt/venv\n\
+             COPY --chown=appuser:appuser . .\n\
+             {runner_workdir}\
+             USER appuser\n\
+             EXPOSE 3000\n\
+             HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  \
+               CMD python -c \"import socket; s=socket.create_connection(('127.0.0.1', 3000), timeout=2); s.close()\" || exit 1\n\
+             CMD {formatted_cmd}",
         );
 
         dockerfile
@@ -360,23 +298,14 @@ impl DockerfileGenerator {
     }
 
     fn format_cmd(start_command: &str) -> String {
-        let mut words = start_command.split_whitespace();
-        let first = match words.next() {
-            Some(w) => w,
-            None => return "[\"node\", \"server.js\"]".to_string(),
-        };
-
-        let mut out = String::from("[\"");
-        out.push_str(first);
-        out.push('"');
-
-        for word in words {
-            out.push_str(", \"");
-            out.push_str(word);
-            out.push('"');
+        let words: Vec<String> = start_command
+            .split_whitespace()
+            .map(|w| format!("\"{w}\""))
+            .collect();
+        if words.is_empty() {
+            "[\"node\", \"server.js\"]".to_string()
+        } else {
+            format!("[{}]", words.join(", "))
         }
-
-        out.push(']');
-        out
     }
 }

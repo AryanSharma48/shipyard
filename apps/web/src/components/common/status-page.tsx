@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { toast } from 'sonner';
+import { Ghost404Svg } from '@/components/common/ghost-404-svg';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { useAuthStore } from '@/lib/store/auth.store';
 import { api } from '@/services/api';
 
-export type StatusCode = 403 | 500 | 503;
+export type StatusCode = 403 | 404 | 500 | 503;
 export type ForbiddenReason = 'not_allowed';
 export type AccessRequestPageStatus = 'pending';
 
@@ -13,7 +15,7 @@ const REQUEST_ACCESS_INTENT_KEY = 'shipyard_request_access_intent';
 interface StatusPageConfig {
   leadingDigit: string;
   trailingDigit: string;
-  imageSrc: string;
+  imageSrc?: string;
   imageAlt: string;
   title: string;
   subtitle: string;
@@ -35,6 +37,17 @@ const STATUS_PAGES: Record<StatusCode, StatusPageConfig> = {
     actionType: 'link',
     explanation:
       "HTTP 403 Forbidden means your account is signed in, but doesn't own or have access to this project or route.",
+  },
+  404: {
+    leadingDigit: '4',
+    trailingDigit: '4',
+    imageAlt: 'Ghost illustration',
+    title: 'Boo! Page missing!',
+    subtitle: "Whoops! This page must be a ghost - it's not here!",
+    actionLabel: 'Find shelter',
+    actionType: 'link',
+    explanation:
+      'HTTP 404 Not Found means the requested route does not exist on this Shipyard instance.',
   },
   500: {
     leadingDigit: '5',
@@ -72,7 +85,7 @@ export interface StatusPageProps {
   onRetry?: () => void;
 }
 
-/** Shared full-page status view matching the 404 ghost aesthetic for 403, 500, and 503. */
+/** Shared full-page status view matching the ghost aesthetic for 403, 404, 500, and 503. */
 export function StatusPage({
   code,
   reason,
@@ -89,12 +102,10 @@ export function StatusPage({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(requestStatus === 'pending');
 
-  // Clear any request-access login intent flag once landed on a status page.
   useEffect(() => {
     sessionStorage.removeItem(REQUEST_ACCESS_INTENT_KEY);
   }, []);
 
-  // Keep verified token in state and strip it from browser URL history.
   useEffect(() => {
     if (!requestToken) return;
     setVerifiedToken(requestToken);
@@ -138,7 +149,6 @@ export function StatusPage({
       setShowRequestForm(true);
       return;
     }
-    // No verified token yet — authenticate via GitHub so we detect the real username.
     window.location.assign(api.oauthGithubUrl());
   };
 
@@ -191,11 +201,15 @@ export function StatusPage({
           <span className="text-7xl sm:text-8xl font-bold leading-none text-foreground/65 select-none">
             {config.leadingDigit}
           </span>
-          <img
-            src={config.imageSrc}
-            alt={config.imageAlt}
-            className="h-36 sm:h-44 w-auto select-none"
-          />
+          {config.imageSrc ? (
+            <img
+              src={config.imageSrc}
+              alt={config.imageAlt}
+              className="h-36 sm:h-44 w-auto select-none"
+            />
+          ) : (
+            <Ghost404Svg className="h-32 sm:h-40 w-auto" />
+          )}
           <span className="text-7xl sm:text-8xl font-bold leading-none text-foreground/65 select-none">
             {config.trailingDigit}
           </span>
@@ -233,20 +247,12 @@ export function StatusPage({
             className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm text-foreground placeholder:text-muted focus:outline-none focus:border-foreground/40"
           />
           <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowRequestForm(false)}
-              className="rounded-md border border-border bg-panel px-3 py-2 text-xs font-medium text-muted hover:text-foreground cursor-pointer"
-            >
+            <Button variant="secondary" size="sm" onClick={() => setShowRequestForm(false)}>
               Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-60 transition-opacity cursor-pointer"
-            >
+            </Button>
+            <Button type="submit" variant="primary" size="md" disabled={isSubmitting}>
               {isSubmitting ? 'Submitting...' : 'Submit request'}
-            </button>
+            </Button>
           </div>
         </form>
       ) : (
@@ -254,32 +260,19 @@ export function StatusPage({
           {isNotAllowed ? (
             submitted ? (
               <>
-                <Link
-                  to="/"
-                  className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity"
-                >
+                <Link to="/" className={buttonVariants({ variant: 'primary', size: 'md' })}>
                   Back to home
                 </Link>
-                <Link
-                  to="/login"
-                  className="inline-flex items-center rounded-md border border-border bg-panel px-4 py-2.5 text-sm font-medium text-foreground hover:border-foreground/30 transition-colors"
-                >
+                <Link to="/login" className={buttonVariants({ variant: 'secondary', size: 'md' })}>
                   Try another account
                 </Link>
               </>
             ) : (
               <>
-                <button
-                  type="button"
-                  onClick={handleRequestAccessClick}
-                  className="inline-flex items-center rounded-md bg-accent px-6 py-3 text-base font-medium text-white hover:bg-accent-hover transition-opacity cursor-pointer"
-                >
+                <Button variant="primary" size="md" onClick={handleRequestAccessClick}>
                   Request access
-                </button>
-                <Link
-                  to="/login"
-                  className="inline-flex items-center rounded-md border border-border bg-panel px-4 py-3 text-sm font-medium text-foreground hover:border-foreground/30 transition-colors"
-                >
+                </Button>
+                <Link to="/login" className={buttonVariants({ variant: 'secondary', size: 'md' })}>
                   Try another account
                 </Link>
               </>
@@ -287,27 +280,17 @@ export function StatusPage({
           ) : (
             <>
               {config.actionType === 'link' ? (
-                <Link
-                  to={homePath}
-                  className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity"
-                >
-                  {isAuthenticated ? config.actionLabel : 'Go home'}
+                <Link to={homePath} className={buttonVariants({ variant: 'primary', size: 'md' })}>
+                  {code === 404 || isAuthenticated ? config.actionLabel : 'Go home'}
                 </Link>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleRetry}
-                  className="inline-flex items-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-opacity cursor-pointer"
-                >
+                <Button variant="primary" size="md" onClick={handleRetry}>
                   {config.actionLabel}
-                </button>
+                </Button>
               )}
 
               {config.showHomeSecondary && (
-                <Link
-                  to={homePath}
-                  className="inline-flex items-center rounded-md border border-border bg-panel px-4 py-2.5 text-sm font-medium text-foreground hover:border-foreground/30 transition-colors"
-                >
+                <Link to={homePath} className={buttonVariants({ variant: 'secondary', size: 'md' })}>
                   {isAuthenticated ? 'Back to dashboard' : 'Go home'}
                 </Link>
               )}

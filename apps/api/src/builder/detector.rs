@@ -39,64 +39,7 @@ pub struct NodeDetector;
 
 impl NodeDetector {
     pub fn detect_from_package_json(content: &str) -> Result<NodeProjectConfig, ApiError> {
-        let json: Value = serde_json::from_str(content)
-            .map_err(|err| ApiError::BadRequest(format!("Failed to parse package.json: {err}")))?;
-
-        // 1. Detect package manager
-        let pm = if let Some(pm_str) = json.get("packageManager").and_then(|v| v.as_str()) {
-            if pm_str.starts_with("pnpm") {
-                PackageManager::Pnpm
-            } else if pm_str.starts_with("yarn") {
-                PackageManager::Yarn
-            } else {
-                PackageManager::Npm
-            }
-        } else {
-            PackageManager::Npm
-        };
-
-        // 2. Resolve install command
-        let install_command = match pm {
-            PackageManager::Npm => "npm ci".to_string(),
-            PackageManager::Pnpm => "pnpm install --frozen-lockfile".to_string(),
-            PackageManager::Yarn => "yarn install --frozen-lockfile".to_string(),
-        };
-
-        // 3. Resolve build command
-        let scripts = json.get("scripts").and_then(|v| v.as_object());
-        let build_command = scripts
-            .and_then(|s| s.get("build"))
-            .and_then(|b| b.as_str())
-            .map(|_| format!("{} run build", pm.as_str()));
-
-        // 4. Resolve start command
-        let start_command = if let Some(s) = scripts
-            .and_then(|s| s.get("start"))
-            .and_then(|v| v.as_str())
-        {
-            if !s.trim().is_empty() {
-                format!("{} start", pm.as_str())
-            } else {
-                Self::fallback_start(&json)
-            }
-        } else {
-            Self::fallback_start(&json)
-        };
-
-        Ok(NodeProjectConfig {
-            package_manager: pm,
-            install_command,
-            build_command,
-            start_command,
-        })
-    }
-
-    fn fallback_start(json: &Value) -> String {
-        if let Some(main) = json.get("main").and_then(|v| v.as_str()) {
-            format!("node {main}")
-        } else {
-            "node index.js".to_string()
-        }
+        Self::detect_internal(content, None)
     }
 
     pub fn detect_with_lockfiles(
@@ -105,49 +48,81 @@ impl NodeDetector {
         has_pnpm_lock: bool,
         has_yarn_lock: bool,
     ) -> Result<NodeProjectConfig, ApiError> {
-        let mut cfg = Self::detect_from_package_json(content)?;
+        Self::detect_internal(
+            content,
+            Some((has_package_lock, has_pnpm_lock, has_yarn_lock)),
+        )
+    }
+
+    fn detect_internal(
+        content: &str,
+        lockfiles: Option<(bool, bool, bool)>,
+    ) -> Result<NodeProjectConfig, ApiError> {
         let json: Value = serde_json::from_str(content)
             .map_err(|err| ApiError::BadRequest(format!("Failed to parse package.json: {err}")))?;
-        let has_explicit_pm = json
+
+        let explicit_pm = json
             .get("packageManager")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        if !has_explicit_pm {
-            let lock_pm = if has_pnpm_lock {
-                Some(PackageManager::Pnpm)
-            } else if has_yarn_lock {
-                Some(PackageManager::Yarn)
+        let pm = if let Some(pm_str) = explicit_pm {
+            if pm_str.starts_with("pnpm") {
+                PackageManager::Pnpm
+            } else if pm_str.starts_with("yarn") {
+                PackageManager::Yarn
             } else {
-                None
-            };
-
-            if let Some(pm) = lock_pm {
-                cfg.package_manager = pm;
-                if cfg.build_command.is_some() {
-                    cfg.build_command = Some(format!("{} run build", pm.as_str()));
-                }
-                let has_start_script = json
-                    .get("scripts")
-                    .and_then(|v| v.get("start"))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty());
-                if has_start_script {
-                    cfg.start_command = format!("{} start", pm.as_str());
-                }
+                PackageManager::Npm
             }
-        }
-
-        cfg.install_command = match cfg.package_manager {
-            PackageManager::Npm if has_package_lock => "npm ci".to_string(),
-            PackageManager::Npm => "npm install".to_string(),
-            PackageManager::Pnpm if has_pnpm_lock => "pnpm install --frozen-lockfile".to_string(),
-            PackageManager::Pnpm => "pnpm install".to_string(),
-            PackageManager::Yarn if has_yarn_lock => "yarn install --frozen-lockfile".to_string(),
-            PackageManager::Yarn => "yarn install".to_string(),
+        } else if let Some((_, has_pnpm, has_yarn)) = lockfiles {
+            if has_pnpm {
+                PackageManager::Pnpm
+            } else if has_yarn {
+                PackageManager::Yarn
+            } else {
+                PackageManager::Npm
+            }
+        } else {
+            PackageManager::Npm
         };
 
-        Ok(cfg)
+        let (has_npm_lock, has_pnpm_lock, has_yarn_lock) = lockfiles.unwrap_or((true, true, true));
+        let install_command = match pm {
+            PackageManager::Npm if has_npm_lock => "npm ci",
+            PackageManager::Npm => "npm install",
+            PackageManager::Pnpm if has_pnpm_lock => "pnpm install --frozen-lockfile",
+            PackageManager::Pnpm => "pnpm install",
+            PackageManager::Yarn if has_yarn_lock => "yarn install --frozen-lockfile",
+            PackageManager::Yarn => "yarn install",
+        }
+        .to_string();
+
+        let scripts = json.get("scripts").and_then(|v| v.as_object());
+        let build_command = scripts
+            .and_then(|s| s.get("build"))
+            .and_then(|b| b.as_str())
+            .map(|_| format!("{} run build", pm.as_str()));
+
+        let start_command = match scripts
+            .and_then(|s| s.get("start"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(_) => format!("{} start", pm.as_str()),
+            None => json
+                .get("main")
+                .and_then(|v| v.as_str())
+                .map(|m| format!("node {m}"))
+                .unwrap_or_else(|| "node index.js".to_string()),
+        };
+
+        Ok(NodeProjectConfig {
+            package_manager: pm,
+            install_command,
+            build_command,
+            start_command,
+        })
     }
 }
 
@@ -272,6 +247,25 @@ enum PackageJsonHosting {
     Ambiguous,
 }
 
+fn pkg_has_dep(json: &Value, name: &str) -> bool {
+    json.get("dependencies").and_then(|d| d.get(name)).is_some()
+        || json
+            .get("devDependencies")
+            .and_then(|d| d.get(name))
+            .is_some()
+}
+
+fn pkg_has_astro_ssr_adapter(json: &Value) -> bool {
+    [
+        "@astrojs/node",
+        "@astrojs/vercel",
+        "@astrojs/cloudflare",
+        "@astrojs/netlify",
+    ]
+    .iter()
+    .any(|adapter| pkg_has_dep(json, adapter))
+}
+
 fn classify_package_json_hosting(pkg_json: &str) -> PackageJsonHosting {
     let Ok(json) = serde_json::from_str::<Value>(pkg_json) else {
         return PackageJsonHosting::Ambiguous;
@@ -283,9 +277,8 @@ fn classify_package_json_hosting(pkg_json: &str) -> PackageJsonHosting {
         return PackageJsonHosting::Static(out);
     }
 
-    let has_build = json
-        .get("scripts")
-        .and_then(|v| v.as_object())
+    let scripts = json.get("scripts").and_then(|v| v.as_object());
+    let has_build = scripts
         .and_then(|s| s.get("build"))
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty());
@@ -293,25 +286,12 @@ fn classify_package_json_hosting(pkg_json: &str) -> PackageJsonHosting {
         return PackageJsonHosting::Server;
     }
 
-    let has_dep = |name: &str| {
-        json.get("dependencies").and_then(|d| d.get(name)).is_some()
-            || json
-                .get("devDependencies")
-                .and_then(|d| d.get(name))
-                .is_some()
-    };
-
-    // Static bundlers that also define a non-dev `start` script (e.g. `serve -s dist`) or `main`
-    // may be either a static SPA or a custom server — prompt the user instead of guessing.
-    // Next.js repos without `next start` (e.g. `output: 'export'` static exports) are also ambiguous.
-    let raw_start = json
-        .get("scripts")
-        .and_then(|v| v.as_object())
+    let raw_start = scripts
         .and_then(|s| s.get("start"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if has_dep("next") {
+    if pkg_has_dep(&json, "next") {
         let uses_next_start =
             raw_start.is_some_and(|s| s == "next start" || s.starts_with("next start "));
         return if uses_next_start {
@@ -321,21 +301,24 @@ fn classify_package_json_hosting(pkg_json: &str) -> PackageJsonHosting {
         };
     }
 
-    let has_ssr_framework = has_dep("nuxt")
-        || has_dep("@sveltejs/kit")
-        || has_dep("@remix-run/node")
-        || has_dep("@remix-run/serve")
-        || has_dep("@react-router/serve");
+    let has_ssr_framework = [
+        "nuxt",
+        "@sveltejs/kit",
+        "@remix-run/node",
+        "@remix-run/serve",
+        "@react-router/serve",
+    ]
+    .iter()
+    .any(|fw| pkg_has_dep(&json, fw));
     if !has_ssr_framework {
-        if has_dep("astro") {
-            let has_ssr_adapter = has_dep("@astrojs/node")
-                || has_dep("@astrojs/vercel")
-                || has_dep("@astrojs/cloudflare")
-                || has_dep("@astrojs/netlify");
-            if !has_ssr_adapter {
+        if pkg_has_dep(&json, "astro") {
+            if !pkg_has_astro_ssr_adapter(&json) {
                 return PackageJsonHosting::Ambiguous;
             }
-        } else if has_dep("react-scripts") || has_dep("vite") || has_dep("parcel") {
+        } else if ["react-scripts", "vite", "parcel"]
+            .iter()
+            .any(|b| pkg_has_dep(&json, b))
+        {
             return PackageJsonHosting::Ambiguous;
         }
     }
@@ -386,27 +369,35 @@ fn detect_static_output_dir_from_value(json: &Value) -> Option<&'static str> {
         return None;
     }
 
-    let has_dep = |name: &str| {
-        json.get("dependencies").and_then(|d| d.get(name)).is_some()
-            || json
-                .get("devDependencies")
-                .and_then(|d| d.get(name))
-                .is_some()
-    };
-
     // Check Astro before Vite so SSR Astro apps with a Vite devDependency stay Node.
-    if has_dep("astro") {
-        let has_ssr_adapter = has_dep("@astrojs/node")
-            || has_dep("@astrojs/vercel")
-            || has_dep("@astrojs/cloudflare")
-            || has_dep("@astrojs/netlify");
-        (!has_ssr_adapter).then_some("dist")
-    } else if has_dep("react-scripts") {
+    if pkg_has_dep(json, "astro") {
+        (!pkg_has_astro_ssr_adapter(json)).then_some("dist")
+    } else if pkg_has_dep(json, "react-scripts") {
         Some("build")
-    } else if has_dep("vite") || has_dep("parcel") {
+    } else if pkg_has_dep(json, "vite") || pkg_has_dep(json, "parcel") {
         Some("dist")
     } else {
         None
+    }
+}
+
+fn apply_node_hosting(
+    is_static: &mut Option<bool>,
+    build_output_dir: &mut Option<String>,
+    runtime_ambiguous: &mut bool,
+    pkg_res: Result<String, impl std::fmt::Display>,
+) {
+    match pkg_res.ok().map(|pkg| classify_package_json_hosting(&pkg)) {
+        Some(PackageJsonHosting::Static(out)) => {
+            *is_static = Some(true);
+            *build_output_dir = Some(out.to_string());
+        }
+        Some(PackageJsonHosting::Server) => {
+            *is_static = Some(false);
+        }
+        Some(PackageJsonHosting::Ambiguous) | None => {
+            *runtime_ambiguous = true;
+        }
     }
 }
 
@@ -775,46 +766,22 @@ pub fn inspect_local_dir(repo_dir: &Path) -> Result<RepoInspection, ApiError> {
     let mut inspection = inspect_repo_paths(&repo_dir.display().to_string(), "local", &blob_paths);
 
     if inspection.root_runtime.as_deref() == Some("node") {
-        let pkg_path = repo_dir.join("package.json");
-        match fs::read_to_string(&pkg_path) {
-            Ok(pkg) => match classify_package_json_hosting(&pkg) {
-                PackageJsonHosting::Static(out) => {
-                    inspection.root_is_static = Some(true);
-                    inspection.root_build_output_dir = Some(out.to_string());
-                }
-                PackageJsonHosting::Server => {
-                    inspection.root_is_static = Some(false);
-                }
-                PackageJsonHosting::Ambiguous => {
-                    inspection.root_runtime_ambiguous = true;
-                }
-            },
-            Err(_) => {
-                inspection.root_runtime_ambiguous = true;
-            }
-        }
+        apply_node_hosting(
+            &mut inspection.root_is_static,
+            &mut inspection.root_build_output_dir,
+            &mut inspection.root_runtime_ambiguous,
+            fs::read_to_string(repo_dir.join("package.json")),
+        );
     }
 
     for dir in &mut inspection.directories {
         if dir.runtime.as_deref() == Some("node") {
-            let pkg_path = repo_dir.join(&dir.path).join("package.json");
-            match fs::read_to_string(&pkg_path) {
-                Ok(pkg) => match classify_package_json_hosting(&pkg) {
-                    PackageJsonHosting::Static(out) => {
-                        dir.is_static = Some(true);
-                        dir.build_output_dir = Some(out.to_string());
-                    }
-                    PackageJsonHosting::Server => {
-                        dir.is_static = Some(false);
-                    }
-                    PackageJsonHosting::Ambiguous => {
-                        dir.runtime_ambiguous = true;
-                    }
-                },
-                Err(_) => {
-                    dir.runtime_ambiguous = true;
-                }
-            }
+            apply_node_hosting(
+                &mut dir.is_static,
+                &mut dir.build_output_dir,
+                &mut dir.runtime_ambiguous,
+                fs::read_to_string(repo_dir.join(&dir.path).join("package.json")),
+            );
         }
     }
 
@@ -940,6 +907,55 @@ pub fn validate_git_ref(git_ref: &str) -> Result<(), ApiError> {
 
 const MAX_INSPECTED_NODE_SUBDIRS: usize = 8;
 
+fn map_inspect_github_error(
+    err: GitHubFetchFailure,
+    url: &str,
+    owner: &str,
+    repo: &str,
+    git_ref: Option<&str>,
+) -> ApiError {
+    match err {
+        GitHubFetchFailure::Http {
+            status,
+            is_rate_limited: false,
+            ..
+        } if status == StatusCode::NOT_FOUND
+            || (git_ref.is_some() && status == StatusCode::UNPROCESSABLE_ENTITY) =>
+        {
+            match git_ref {
+                Some(r) => ApiError::NotFound(format!(
+                    "Repository '{owner}/{repo}' or branch '{r}' was not found"
+                )),
+                None => ApiError::NotFound(format!(
+                    "GitHub repository '{owner}/{repo}' was not found or is private"
+                )),
+            }
+        }
+        GitHubFetchFailure::Http {
+            status: StatusCode::CONFLICT,
+            is_rate_limited: false,
+            ..
+        } if git_ref.is_some() => {
+            ApiError::BadRequest(format!("GitHub repository '{owner}/{repo}' is empty"))
+        }
+        GitHubFetchFailure::Http {
+            status: StatusCode::UNAUTHORIZED,
+            is_rate_limited: false,
+            ..
+        } => ApiError::Unauthorized(
+            "GitHub authentication failed while inspecting repository".to_string(),
+        ),
+        GitHubFetchFailure::Http {
+            status: StatusCode::FORBIDDEN,
+            is_rate_limited: false,
+            ..
+        } => ApiError::Forbidden(format!(
+            "Access denied for GitHub repository '{owner}/{repo}'"
+        )),
+        other => other.into_api_error(url),
+    }
+}
+
 async fn fetch_github_tree_blobs_for_inspect(
     http: &reqwest::Client,
     github_api_base: &str,
@@ -950,53 +966,10 @@ async fn fetch_github_tree_blobs_for_inspect(
 ) -> Result<Vec<String>, ApiError> {
     let base = github_api_base.trim_end_matches('/');
     let tree_url = format!("{base}/repos/{owner}/{repo}/git/trees/{git_ref}?recursive=1");
-    let tree_text = match github_get_checked(
-        http,
-        &tree_url,
-        "application/vnd.github+json",
-        access_token,
-    )
-    .await
-    {
-        Ok(text) => text,
-        Err(GitHubFetchFailure::Http {
-            status,
-            is_rate_limited: false,
-            ..
-        }) if status == StatusCode::NOT_FOUND || status == StatusCode::UNPROCESSABLE_ENTITY => {
-            return Err(ApiError::NotFound(format!(
-                "Repository '{owner}/{repo}' or branch '{git_ref}' was not found"
-            )));
-        }
-        Err(GitHubFetchFailure::Http {
-            status,
-            is_rate_limited: false,
-            ..
-        }) if status == StatusCode::CONFLICT => {
-            return Err(ApiError::BadRequest(format!(
-                "GitHub repository '{owner}/{repo}' is empty"
-            )));
-        }
-        Err(GitHubFetchFailure::Http {
-            status,
-            is_rate_limited: false,
-            ..
-        }) if status == StatusCode::UNAUTHORIZED => {
-            return Err(ApiError::Unauthorized(
-                "GitHub authentication failed while inspecting repository".to_string(),
-            ));
-        }
-        Err(GitHubFetchFailure::Http {
-            status,
-            is_rate_limited: false,
-            ..
-        }) if status == StatusCode::FORBIDDEN => {
-            return Err(ApiError::Forbidden(format!(
-                "Access denied for GitHub repository '{owner}/{repo}'"
-            )));
-        }
-        Err(err) => return Err(err.into_api_error(&tree_url)),
-    };
+    let tree_text =
+        github_get_checked(http, &tree_url, "application/vnd.github+json", access_token)
+            .await
+            .map_err(|err| map_inspect_github_error(err, &tree_url, owner, repo, Some(git_ref)))?;
     parse_github_tree_blobs(&tree_text)
 }
 
@@ -1053,44 +1026,14 @@ pub async fn inspect_github_repo(
         }
         None => {
             let repo_meta_url = format!("{base}/repos/{owner}/{repo}");
-            let meta_text = match github_get_checked(
+            let meta_text = github_get_checked(
                 http,
                 &repo_meta_url,
                 "application/vnd.github+json",
                 access_token,
             )
             .await
-            {
-                Ok(text) => text,
-                Err(GitHubFetchFailure::Http {
-                    status,
-                    is_rate_limited: false,
-                    ..
-                }) if status == StatusCode::NOT_FOUND => {
-                    return Err(ApiError::NotFound(format!(
-                        "GitHub repository '{owner}/{repo}' was not found or is private"
-                    )));
-                }
-                Err(GitHubFetchFailure::Http {
-                    status,
-                    is_rate_limited: false,
-                    ..
-                }) if status == StatusCode::UNAUTHORIZED => {
-                    return Err(ApiError::Unauthorized(
-                        "GitHub authentication failed while inspecting repository".to_string(),
-                    ));
-                }
-                Err(GitHubFetchFailure::Http {
-                    status,
-                    is_rate_limited: false,
-                    ..
-                }) if status == StatusCode::FORBIDDEN => {
-                    return Err(ApiError::Forbidden(format!(
-                        "Access denied for GitHub repository '{owner}/{repo}'"
-                    )));
-                }
-                Err(err) => return Err(err.into_api_error(&repo_meta_url)),
-            };
+            .map_err(|err| map_inspect_github_error(err, &repo_meta_url, &owner, &repo, None))?;
             let meta_json: Value = serde_json::from_str(&meta_text).map_err(|err| {
                 ApiError::Internal(format!("Invalid GitHub repository JSON response: {err}"))
             })?;
@@ -1170,30 +1113,8 @@ pub async fn inspect_github_repo(
         let Ok((target_idx, fetch_res)) = joined else {
             continue;
         };
-        let apply = |is_static: &mut Option<bool>,
-                     build_output_dir: &mut Option<String>,
-                     runtime_ambiguous: &mut bool,
-                     res: Result<String, ApiError>| {
-            match res {
-                Ok(pkg) => match classify_package_json_hosting(&pkg) {
-                    PackageJsonHosting::Static(out) => {
-                        *is_static = Some(true);
-                        *build_output_dir = Some(out.to_string());
-                    }
-                    PackageJsonHosting::Server => {
-                        *is_static = Some(false);
-                    }
-                    PackageJsonHosting::Ambiguous => {
-                        *runtime_ambiguous = true;
-                    }
-                },
-                Err(_) => {
-                    *runtime_ambiguous = true;
-                }
-            }
-        };
         match target_idx {
-            None => apply(
+            None => apply_node_hosting(
                 &mut inspection.root_is_static,
                 &mut inspection.root_build_output_dir,
                 &mut inspection.root_runtime_ambiguous,
@@ -1201,7 +1122,7 @@ pub async fn inspect_github_repo(
             ),
             Some(idx) => {
                 let dir = &mut inspection.directories[idx];
-                apply(
+                apply_node_hosting(
                     &mut dir.is_static,
                     &mut dir.build_output_dir,
                     &mut dir.runtime_ambiguous,

@@ -134,7 +134,7 @@ impl EvalStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, sqlx::FromRow)]
 pub struct Deployment {
     pub id: Uuid,
     pub project_id: Uuid,

@@ -125,7 +125,7 @@ pub fn normalize_subdomain(raw: Option<&str>) -> Result<Option<String>, ApiError
     Ok(Some(trimmed))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct Project {
     pub id: Uuid,
     pub name: String,

@@ -1,4 +1,4 @@
-import { Suspense, lazy } from 'react';
+import { Suspense, lazy, type ComponentType } from 'react';
 import {
   Outlet,
   createRootRoute,
@@ -12,50 +12,16 @@ import { hasValidSession, useAuthStore } from '@/lib/store/auth.store';
 import { StatusPage } from '@/components/common/status-page';
 import { HomePage } from '@/pages/home-page';
 import { LoginPage } from '@/pages/login-page';
-import { NotFoundPage } from '@/pages/not-found-page';
-
-// Route-level code splitting (vercel-react-best-practices: bundle-dynamic-imports)
-const AuthCallbackPage = lazy(() =>
-  import('@/pages/auth-callback-page').then((m) => ({ default: m.AuthCallbackPage })),
-);
-const EvalsPage = lazy(() =>
-  import('@/pages/evals-page').then((m) => ({ default: m.EvalsPage })),
-);
-const FullstackPage = lazy(() =>
-  import('@/pages/fullstack-page').then((m) => ({ default: m.FullstackPage })),
-);
-const DashboardPage = lazy(() =>
-  import('@/pages/dashboard-page').then((m) => ({ default: m.DashboardPage })),
-);
-const NewProjectPage = lazy(() =>
-  import('@/pages/new-project-page').then((m) => ({ default: m.NewProjectPage })),
-);
-const ProjectDeploymentsPage = lazy(() =>
-  import('@/pages/project-deployments-page').then((m) => ({
-    default: m.ProjectDeploymentsPage,
-  })),
-);
-const ProjectBuildsPage = lazy(() =>
-  import('@/pages/project-builds-page').then((m) => ({ default: m.ProjectBuildsPage })),
-);
-const ProjectLogsPage = lazy(() =>
-  import('@/pages/project-logs-page').then((m) => ({ default: m.ProjectLogsPage })),
-);
-const ProjectEnvPage = lazy(() =>
-  import('@/pages/project-env-page').then((m) => ({ default: m.ProjectEnvPage })),
-);
-const ProjectSettingsPage = lazy(() =>
-  import('@/pages/project-settings-page').then((m) => ({ default: m.ProjectSettingsPage })),
-);
-const AdminPage = lazy(() =>
-  import('@/pages/admin-page').then((m) => ({ default: m.AdminPage })),
-);
 
 const ROUTE_FALLBACK = (
   <div className="py-12 text-center text-sm text-muted">Loading view...</div>
 );
 
-function withSuspense(Component: React.ComponentType) {
+function lazyRoute<K extends string, T extends Record<K, ComponentType>>(
+  loader: () => Promise<T>,
+  key: K,
+) {
+  const Component = lazy(() => loader().then((m) => ({ default: m[key] as ComponentType })));
   return function SuspendedRoute() {
     return (
       <Suspense fallback={ROUTE_FALLBACK}>
@@ -65,10 +31,34 @@ function withSuspense(Component: React.ComponentType) {
   };
 }
 
+const AuthCallbackPage = lazyRoute(() => import('@/pages/auth-callback-page'), 'AuthCallbackPage');
+const EvalsPage = lazyRoute(() => import('@/pages/evals-page'), 'EvalsPage');
+const FullstackPage = lazyRoute(() => import('@/pages/fullstack-page'), 'FullstackPage');
+const DashboardPage = lazyRoute(() => import('@/pages/dashboard-page'), 'DashboardPage');
+const NewProjectPage = lazyRoute(() => import('@/pages/new-project-page'), 'NewProjectPage');
+const ProjectDeploymentsPage = lazyRoute(
+  () => import('@/pages/project-deployments-page'),
+  'ProjectDeploymentsPage',
+);
+const ProjectBuildsPage = lazyRoute(
+  () => import('@/pages/project-builds-page'),
+  'ProjectBuildsPage',
+);
+const ProjectLogsPage = lazyRoute(() => import('@/pages/project-logs-page'), 'ProjectLogsPage');
+const ProjectEnvPage = lazyRoute(() => import('@/pages/project-env-page'), 'ProjectEnvPage');
+const ProjectSettingsPage = lazyRoute(
+  () => import('@/pages/project-settings-page'),
+  'ProjectSettingsPage',
+);
+const AdminPage = lazyRoute(() => import('@/pages/admin-page'), 'AdminPage');
+
+const NotFoundView = () => <StatusPage code={404} />;
+const ErrorView = ({ reset }: { reset: () => void }) => <StatusPage code={500} onRetry={reset} />;
+
 const rootRoute = createRootRoute({
   component: () => <Outlet />,
-  notFoundComponent: NotFoundPage,
-  errorComponent: ({ reset }) => <StatusPage code={500} onRetry={reset} />,
+  notFoundComponent: NotFoundView,
+  errorComponent: ErrorView,
 });
 
 const isMaintenanceMode = () => import.meta.env.VITE_MAINTENANCE_MODE === 'true';
@@ -110,7 +100,7 @@ const authCallbackRoute = createRoute({
       throw redirect({ to: '/503', replace: true });
     }
   },
-  component: withSuspense(AuthCallbackPage),
+  component: AuthCallbackPage,
 });
 
 const authLayoutRoute = createRoute({
@@ -135,19 +125,19 @@ const authLayoutRoute = createRoute({
 const dashboardRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/dashboard',
-  component: withSuspense(DashboardPage),
+  component: DashboardPage,
 });
 
 const evalsRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/evals',
-  component: withSuspense(EvalsPage),
+  component: EvalsPage,
 });
 
 const fullstackRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: '/fullstack',
-  component: withSuspense(FullstackPage),
+  component: FullstackPage,
 });
 
 const adminRoute = createRoute({
@@ -159,7 +149,7 @@ const adminRoute = createRoute({
       throw redirect({ to: '/403', replace: true });
     }
   },
-  component: withSuspense(AdminPage),
+  component: AdminPage,
 });
 
 const newProjectRoute = createRoute({
@@ -174,7 +164,7 @@ const newProjectRoute = createRoute({
       : {}),
     ...(search.mode === 'fullstack' ? { mode: 'fullstack' as const } : {}),
   }),
-  component: withSuspense(NewProjectPage),
+  component: NewProjectPage,
 });
 
 const projectLayoutRoute = createRoute({
@@ -186,31 +176,31 @@ const projectLayoutRoute = createRoute({
 const projectDeploymentsRoute = createRoute({
   getParentRoute: () => projectLayoutRoute,
   path: '/',
-  component: withSuspense(ProjectDeploymentsPage),
+  component: ProjectDeploymentsPage,
 });
 
 const projectBuildsRoute = createRoute({
   getParentRoute: () => projectLayoutRoute,
   path: '/builds',
-  component: withSuspense(ProjectBuildsPage),
+  component: ProjectBuildsPage,
 });
 
 const projectLogsRoute = createRoute({
   getParentRoute: () => projectLayoutRoute,
   path: '/logs',
-  component: withSuspense(ProjectLogsPage),
+  component: ProjectLogsPage,
 });
 
 const projectEnvRoute = createRoute({
   getParentRoute: () => projectLayoutRoute,
   path: '/env',
-  component: withSuspense(ProjectEnvPage),
+  component: ProjectEnvPage,
 });
 
 const projectSettingsRoute = createRoute({
   getParentRoute: () => projectLayoutRoute,
   path: '/settings',
-  component: withSuspense(ProjectSettingsPage),
+  component: ProjectSettingsPage,
 });
 
 const forbiddenRoute = createRoute({
@@ -282,8 +272,8 @@ const routeTree = rootRoute.addChildren([
 
 export const router = createRouter({
   routeTree,
-  defaultNotFoundComponent: NotFoundPage,
-  defaultErrorComponent: ({ reset }) => <StatusPage code={500} onRetry={reset} />,
+  defaultNotFoundComponent: NotFoundView,
+  defaultErrorComponent: ErrorView,
   notFoundMode: 'root',
 });
 

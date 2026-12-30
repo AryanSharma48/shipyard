@@ -2,6 +2,13 @@ import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useParams } from '@tanstack/react-router';
 import { toast } from 'sonner';
+import {
+  createDraftRow,
+  EnvDraftRows,
+  mergeDraftRows,
+  readDotEnvFile,
+  type DraftEnvRow,
+} from '@/components/common/env-draft-list';
 import { Skeleton } from '@/components/common/skeleton';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -13,18 +20,6 @@ import { cn, formatRelativeTime } from '@/lib/utils';
 import { api, type BuildTarget } from '@/services/api';
 
 const ENV_SKELETONS = [1, 2, 3];
-const MAX_ENV_FILE_BYTES = 1_000_000;
-
-interface DraftRow {
-  id: string;
-  key: string;
-  value: string;
-  showValue: boolean;
-}
-
-function createDraftRow(key = '', value = ''): DraftRow {
-  return { id: `draft-${Date.now()}-${Math.random()}`, key, value, showValue: true };
-}
 
 export function ProjectEnvPage() {
   const { projectId } = useParams({ strict: false }) as { projectId: string };
@@ -38,7 +33,7 @@ export function ProjectEnvPage() {
     Record<string, { value: string; showValue: boolean }>
   >({});
   // Brand-new unsaved variables
-  const [drafts, setDrafts] = useState<DraftRow[]>([]);
+  const [drafts, setDrafts] = useState<DraftEnvRow[]>([]);
   // Inline delete confirmation
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [showRedeployPrompt, setShowRedeployPrompt] = useState(false);
@@ -160,17 +155,13 @@ export function ProjectEnvPage() {
   ) => {
     const existingKeys = new Set(existingVars.map((v) => v.key));
     const nextReplacements: Record<string, { value: string; showValue: boolean }> = {};
-    const draftUpdates = new Map<string, string>();
-    const existingDraftKeys = new Set(drafts.map((row) => row.key.trim()).filter(Boolean));
-    const newEntries: ParsedEnvEntry[] = [];
+    const draftEntries: ParsedEnvEntry[] = [];
 
     for (const entry of entries) {
       if (existingKeys.has(entry.key)) {
         nextReplacements[entry.key] = { value: entry.value, showValue: false };
-      } else if (existingDraftKeys.has(entry.key)) {
-        draftUpdates.set(entry.key, entry.value);
       } else {
-        newEntries.push(entry);
+        draftEntries.push(entry);
       }
     }
 
@@ -179,42 +170,22 @@ export function ProjectEnvPage() {
       setReplacements((prev) => ({ ...prev, ...nextReplacements }));
     }
 
-    const newRows = newEntries.map((entry) => createDraftRow(entry.key, entry.value));
-    const nextDrafts = drafts.map((row) => {
-      const updated = draftUpdates.get(row.key.trim());
-      return updated !== undefined ? { ...row, value: updated } : row;
-    });
-
-    if (targetDraftId) {
-      const targetIdx = nextDrafts.findIndex((row) => row.id === targetDraftId);
-      const targetRow = targetIdx >= 0 ? nextDrafts[targetIdx] : undefined;
-      if (targetRow && !targetRow.key.trim() && !targetRow.value) {
-        nextDrafts.splice(targetIdx, 1, ...newRows);
-      } else if (newRows.length > 0) {
-        nextDrafts.push(...newRows);
-      }
-    } else if (
-      nextDrafts.length === 1 &&
-      !nextDrafts[0].key.trim() &&
-      !nextDrafts[0].value &&
-      newRows.length > 0
-    ) {
-      nextDrafts.splice(0, 1, ...newRows);
-    } else if (newRows.length > 0) {
-      nextDrafts.push(...newRows);
-    }
-
+    const { nextDrafts, addedCount, updatedCount } = mergeDraftRows(
+      drafts,
+      draftEntries,
+      targetDraftId,
+    );
     setDrafts(nextDrafts);
 
     const parts: string[] = [];
-    if (newRows.length > 0) {
-      parts.push(`added ${newRows.length} ${newRows.length === 1 ? 'variable' : 'variables'}`);
+    if (addedCount > 0) {
+      parts.push(`added ${addedCount} ${addedCount === 1 ? 'variable' : 'variables'}`);
     }
     if (replacedCount > 0) {
       parts.push(`staged ${replacedCount} existing for replacement`);
     }
-    if (draftUpdates.size > 0) {
-      parts.push(`updated ${draftUpdates.size} ${draftUpdates.size === 1 ? 'draft' : 'drafts'}`);
+    if (updatedCount > 0) {
+      parts.push(`updated ${updatedCount} ${updatedCount === 1 ? 'draft' : 'drafts'}`);
     }
     const summary = parts.join(', ');
     const skippedNote =
@@ -234,32 +205,8 @@ export function ProjectEnvPage() {
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (file.size > MAX_ENV_FILE_BYTES) {
-      toast.error('File is too large. Maximum supported size is 1 MB.');
-      return;
-    }
-    try {
-      const text = await file.text();
-      const { entries, skipped } = parseDotEnv(text);
-      if (entries.length === 0) {
-        toast.error('No valid environment variables found in file.');
-        return;
-      }
-      applyParsedEntries(entries, skipped);
-    } catch {
-      toast.error('Failed to read file.');
-    }
-  };
-
-  const updateDraft = (id: string, patch: Partial<DraftRow>) => {
-    setDrafts((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
-  };
-
-  const removeDraft = (id: string) => {
-    setDrafts((prev) => prev.filter((row) => row.id !== id));
+    const parsed = await readDotEnvFile(e);
+    if (parsed) applyParsedEntries(parsed.entries, parsed.skipped);
   };
 
   const startReplace = (key: string) => {
@@ -598,61 +545,14 @@ export function ProjectEnvPage() {
               );
             })}
 
-            {drafts.map((row) => {
-              const keyTrimmed = row.key.trim();
-              const keyInvalid = keyTrimmed.length > 0 && !POSIX_ENV_KEY_RE.test(keyTrimmed);
-              return (
-                <div
-                  key={row.id}
-                  className="flex flex-col gap-3 bg-canvas/50 px-4 py-3 sm:flex-row sm:items-start"
-                >
-                  <div className="shrink-0 space-y-1 sm:w-56">
-                    <Input
-                      type="text"
-                      value={row.key}
-                      onChange={(e) => updateDraft(row.id, { key: e.target.value.toUpperCase() })}
-                      onPaste={(e) => handleKeyPaste(row.id, e)}
-                      placeholder="NEW_VAR_KEY"
-                      aria-label="Variable key"
-                      className="px-2.5 py-1.5 font-mono text-xs"
-                    />
-                    {keyInvalid && (
-                      <p className="text-[11px] text-status-failed">
-                        Must match [A-Za-z_][A-Za-z0-9_]*
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="relative min-w-0 flex-1">
-                    <Input
-                      type={row.showValue ? 'text' : 'password'}
-                      value={row.value}
-                      onChange={(e) => updateDraft(row.id, { value: e.target.value })}
-                      placeholder="Value"
-                      aria-label="Variable value"
-                      className="px-2.5 py-1.5 pr-14 font-mono text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => updateDraft(row.id, { showValue: !row.showValue })}
-                      aria-label={row.showValue ? 'Hide value' : 'Show value'}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted hover:text-foreground"
-                    >
-                      {row.showValue ? 'Hide' : 'Show'}
-                    </button>
-                  </div>
-
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    className="shrink-0 self-start"
-                    onClick={() => removeDraft(row.id)}
-                  >
-                    Remove
-                  </Button>
-                </div>
-              );
-            })}
+            <EnvDraftRows
+              rows={drafts}
+              onChange={setDrafts}
+              onPasteKey={handleKeyPaste}
+              keyPlaceholder="NEW_VAR_KEY"
+              rowClassName="flex flex-col gap-3 bg-canvas/50 px-4 py-3 sm:flex-row sm:items-start"
+              keyWidthClass="sm:w-56"
+            />
           </div>
         )}
       </Panel>

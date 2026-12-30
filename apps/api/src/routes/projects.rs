@@ -32,45 +32,30 @@ pub async fn get_github_installation(
     State(state): State<AppState>,
     auth_user: Option<Extension<AuthUser>>,
 ) -> Result<Json<GitHubInstallationStatus>, ApiError> {
-    let Some(app) = &state.github_app else {
-        return Ok(Json(GitHubInstallationStatus {
-            configured: false,
+    let uninstalled = |configured| {
+        Json(GitHubInstallationStatus {
+            configured,
             installed: false,
             installation_id: None,
             repositories: Vec::new(),
-        }));
+        })
     };
-
+    let Some(app) = &state.github_app else {
+        return Ok(uninstalled(false));
+    };
     let Some(Extension(user)) = auth_user else {
-        return Ok(Json(GitHubInstallationStatus {
-            configured: true,
-            installed: false,
-            installation_id: None,
-            repositories: Vec::new(),
-        }));
+        return Ok(uninstalled(true));
     };
 
     let inst = match app.lookup_user_installation(&user.username).await {
         Ok(Some(inst)) if inst.account_id == Some(user.github_id) => inst,
-        Ok(_) => {
-            return Ok(Json(GitHubInstallationStatus {
-                configured: true,
-                installed: false,
-                installation_id: None,
-                repositories: Vec::new(),
-            }));
-        }
+        Ok(_) => return Ok(uninstalled(true)),
         Err(err) => {
             eprintln!(
                 "Warning: GitHub App user installation lookup failed for '{}': {err}",
                 user.username
             );
-            return Ok(Json(GitHubInstallationStatus {
-                configured: true,
-                installed: false,
-                installation_id: None,
-                repositories: Vec::new(),
-            }));
+            return Ok(uninstalled(true));
         }
     };
 
@@ -321,11 +306,14 @@ pub async fn update_project(
         None => None,
     };
 
+    let normalize_opt_dir =
+        |opt: Option<Option<String>>| -> Result<Option<Option<String>>, ApiError> {
+            opt.map(|inner| normalize_root_dir(inner.as_deref()))
+                .transpose()
+        };
+
     let default_branch = payload.default_branch.map(|b| b.trim().to_string());
-    let root_dir = match payload.root_dir {
-        Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
-        None => None,
-    };
+    let root_dir = normalize_opt_dir(payload.root_dir)?;
     let frontend_repo_url = match payload.frontend_repo_url {
         Some(opt) => {
             let cleaned = opt
@@ -345,18 +333,9 @@ pub async fn update_project(
         }
         None => None,
     };
-    let frontend_root_dir = match payload.frontend_root_dir {
-        Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
-        None => None,
-    };
-    let frontend_build_output = match payload.frontend_build_output {
-        Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
-        None => None,
-    };
-    let backend_root_dir = match payload.backend_root_dir {
-        Some(opt) => Some(normalize_root_dir(opt.as_deref())?),
-        None => None,
-    };
+    let frontend_root_dir = normalize_opt_dir(payload.frontend_root_dir)?;
+    let frontend_build_output = normalize_opt_dir(payload.frontend_build_output)?;
+    let backend_root_dir = normalize_opt_dir(payload.backend_root_dir)?;
     let subdomain = match payload.subdomain {
         Some(opt) => {
             let normalized = normalize_subdomain(opt.as_deref())?;

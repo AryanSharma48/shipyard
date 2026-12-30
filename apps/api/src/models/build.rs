@@ -77,7 +77,7 @@ impl BuildTarget {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct Build {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -99,7 +99,7 @@ pub struct Build {
 
 pub const MAX_BUILD_LOG_BYTES: usize = 128 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct BuildLog {
     pub build_id: Uuid,
     pub content: String,
@@ -126,8 +126,6 @@ pub fn format_bounded_logs(lines: &[String], max_bytes: usize) -> (String, bool)
 #[derive(Debug, Clone, Deserialize)]
 pub struct GitHubRepository {
     pub full_name: String,
-    pub clone_url: Option<String>,
-    pub html_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

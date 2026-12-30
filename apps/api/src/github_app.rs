@@ -144,55 +144,13 @@ impl GitHubAppClient {
         Ok(format!("{signing_input}.{sig_b64}"))
     }
 
-    /// Looks up the GitHub App installation for `owner/repo`.
-    /// Returns `Ok(None)` when the app is not installed on that repository (HTTP 404).
-    pub async fn lookup_repo_installation(
+    async fn lookup_installation(
         &self,
-        owner: &str,
-        repo: &str,
+        path: &str,
+        label: &str,
     ) -> Result<Option<RepoInstallation>, ApiError> {
         let jwt = self.sign_app_jwt()?;
-        let url = format!("{}/repos/{owner}/{repo}/installation", self.api_base);
-        let resp = self
-            .http
-            .get(&url)
-            .header("User-Agent", "shipyard-cloud")
-            .header("Accept", "application/vnd.github+json")
-            .bearer_auth(&jwt)
-            .send()
-            .await
-            .map_err(|err| ApiError::Internal(format!("GitHub App lookup failed: {err}")))?;
-
-        if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Internal(format!(
-                "GitHub App installation lookup returned HTTP {status}: {body}"
-            )));
-        }
-
-        let parsed: InstallationResponse = resp.json().await.map_err(|err| {
-            ApiError::Internal(format!(
-                "Failed to parse GitHub installation response: {err}"
-            ))
-        })?;
-        Ok(Some(RepoInstallation {
-            id: parsed.id,
-            account_id: parsed.account.map(|a| a.id),
-        }))
-    }
-
-    /// Looks up the GitHub App installation for a GitHub username (`GET /users/{username}/installation`).
-    /// Returns `Ok(None)` when the user has not installed the app (HTTP 404).
-    pub async fn lookup_user_installation(
-        &self,
-        username: &str,
-    ) -> Result<Option<RepoInstallation>, ApiError> {
-        let jwt = self.sign_app_jwt()?;
-        let url = format!("{}/users/{username}/installation", self.api_base);
+        let url = format!("{}{path}", self.api_base);
         let resp = self
             .http
             .get(&url)
@@ -202,7 +160,7 @@ impl GitHubAppClient {
             .send()
             .await
             .map_err(|err| {
-                ApiError::Internal(format!("GitHub App user installation lookup failed: {err}"))
+                ApiError::Internal(format!("GitHub App {label} lookup failed: {err}"))
             })?;
 
         if resp.status() == StatusCode::NOT_FOUND {
@@ -212,19 +170,44 @@ impl GitHubAppClient {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             return Err(ApiError::Internal(format!(
-                "GitHub App user installation lookup returned HTTP {status}: {body}"
+                "GitHub App {label} lookup returned HTTP {status}: {body}"
             )));
         }
 
         let parsed: InstallationResponse = resp.json().await.map_err(|err| {
-            ApiError::Internal(format!(
-                "Failed to parse GitHub user installation response: {err}"
-            ))
+            ApiError::Internal(format!("Failed to parse GitHub {label} response: {err}"))
         })?;
         Ok(Some(RepoInstallation {
             id: parsed.id,
             account_id: parsed.account.map(|a| a.id),
         }))
+    }
+
+    /// Looks up the GitHub App installation for `owner/repo`.
+    /// Returns `Ok(None)` when the app is not installed on that repository (HTTP 404).
+    pub async fn lookup_repo_installation(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Option<RepoInstallation>, ApiError> {
+        self.lookup_installation(
+            &format!("/repos/{owner}/{repo}/installation"),
+            "installation",
+        )
+        .await
+    }
+
+    /// Looks up the GitHub App installation for a GitHub username (`GET /users/{username}/installation`).
+    /// Returns `Ok(None)` when the user has not installed the app (HTTP 404).
+    pub async fn lookup_user_installation(
+        &self,
+        username: &str,
+    ) -> Result<Option<RepoInstallation>, ApiError> {
+        self.lookup_installation(
+            &format!("/users/{username}/installation"),
+            "user installation",
+        )
+        .await
     }
 
     /// Lists all repositories accessible to the given installation ID, paginating

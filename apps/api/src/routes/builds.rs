@@ -252,16 +252,11 @@ fn slice_log_content(log: &BuildLog, offset: usize) -> (String, bool, DateTime<U
     )
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ListLimitQuery {
-    pub limit: Option<i64>,
-}
-
 pub async fn list_project_builds(
     State(state): State<AppState>,
     auth_user: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
-    Query(query): Query<ListLimitQuery>,
+    Query(query): Query<crate::routes::deployments::ListLimitQuery>,
 ) -> Result<Json<Vec<Build>>, ApiError> {
     get_owned_project(&state, project_id, auth_user.as_deref()).await?;
 

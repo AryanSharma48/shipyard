@@ -60,7 +60,7 @@ fn slugify_part(raw: &str) -> String {
         .join("-")
 }
 
-pub(super) fn parse_region_from_ecr_url(url: &str) -> Option<String> {
+pub(crate) fn parse_region_from_ecr_url(url: &str) -> Option<String> {
     let parts: Vec<&str> = url.trim().split('/').next()?.split('.').collect();
     (parts.len() >= 5 && parts[1] == "dkr" && parts[2] == "ecr").then(|| parts[3].to_string())
 }

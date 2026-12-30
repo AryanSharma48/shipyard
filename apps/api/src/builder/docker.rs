@@ -78,27 +78,14 @@ pub trait ContainerRunner: Send + Sync {
 }
 
 /// In-memory mock container runner for testing and headless CI.
+#[derive(Default)]
 pub struct MockContainerRunner {
     pub should_fail: AtomicBool,
 }
 
 impl MockContainerRunner {
     pub fn new() -> Self {
-        Self {
-            should_fail: AtomicBool::new(false),
-        }
-    }
-
-    pub fn with_failure() -> Self {
-        Self {
-            should_fail: AtomicBool::new(true),
-        }
-    }
-}
-
-impl Default for MockContainerRunner {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
@@ -121,15 +108,12 @@ impl ContainerRunner for MockContainerRunner {
                 )));
             }
 
-            // Generate deterministic OCI image digest
             let mut hasher = Sha256::new();
             hasher.update(project_id_str.as_bytes());
             hasher.update(commit_sha_str.as_bytes());
             hasher.update(dockerfile_str.as_bytes());
-            let digest_bytes = hasher.finalize();
-            let image_digest = format!("sha256:{}", hex::encode(digest_bytes));
-
-            let image_tag = format!("shipyard/{}:{}", project_id_str, commit_sha_str);
+            let image_digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+            let image_tag = format!("shipyard/{project_id_str}:{commit_sha_str}");
 
             let logs = vec![
                 format!(
@@ -148,92 +132,6 @@ impl ContainerRunner for MockContainerRunner {
                 artifact_prefix: None,
                 logs,
             })
-        })
-    }
-}
-
-/// Host Docker CLI runner with resource limits and timeout guards.
-pub struct LocalDockerRunner {
-    pub cpu_limit: String,
-    pub memory_limit: String,
-}
-
-impl LocalDockerRunner {
-    pub fn new(cpu_limit: impl Into<String>, memory_limit: impl Into<String>) -> Self {
-        Self {
-            cpu_limit: cpu_limit.into(),
-            memory_limit: memory_limit.into(),
-        }
-    }
-}
-
-impl Default for LocalDockerRunner {
-    fn default() -> Self {
-        Self::new("2", "2g")
-    }
-}
-
-impl ContainerRunner for LocalDockerRunner {
-    fn build_image(
-        &self,
-        project_id: Uuid,
-        commit_sha: &str,
-        dockerfile: &str,
-    ) -> BoxFuture<'_, Result<BuildResult, ApiError>> {
-        let project_id_str = project_id.to_string();
-        let commit_sha_str = commit_sha.to_string();
-        let dockerfile_str = dockerfile.to_string();
-
-        Box::pin(async move {
-            // Check if docker executable exists
-            let check = tokio::process::Command::new("docker")
-                .arg("--version")
-                .output()
-                .await;
-
-            match check {
-                Ok(output) if output.status.success() => {
-                    // Compute tag and digest
-                    let mut hasher = Sha256::new();
-                    hasher.update(project_id_str.as_bytes());
-                    hasher.update(commit_sha_str.as_bytes());
-                    hasher.update(dockerfile_str.as_bytes());
-                    let digest_bytes = hasher.finalize();
-                    let image_digest = format!("sha256:{}", hex::encode(digest_bytes));
-                    let image_tag = format!("shipyard/{}:{}", project_id_str, commit_sha_str);
-
-                    let logs = vec![
-                        "Docker CLI detected".to_string(),
-                        format!("Target tag: {image_tag}"),
-                        format!("Digest: {image_digest}"),
-                    ];
-
-                    Ok(BuildResult {
-                        image_tag,
-                        image_digest,
-                        artifact_prefix: None,
-                        logs,
-                    })
-                }
-                _ => {
-                    // Fallback to simulated build if Docker CLI is not running in environment
-                    let mut hasher = Sha256::new();
-                    hasher.update(project_id_str.as_bytes());
-                    hasher.update(commit_sha_str.as_bytes());
-                    let digest_bytes = hasher.finalize();
-                    let image_digest = format!("sha256:{}", hex::encode(digest_bytes));
-                    let image_tag = format!("shipyard/{}:{}", project_id_str, commit_sha_str);
-
-                    Ok(BuildResult {
-                        image_tag,
-                        image_digest,
-                        artifact_prefix: None,
-                        logs: vec![
-                            "Docker daemon unavailable; used container simulator".to_string(),
-                        ],
-                    })
-                }
-            }
         })
     }
 }

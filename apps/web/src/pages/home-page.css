@@ -10,7 +10,6 @@ body:has(.rd-page) {
   --ink: #0b0b09;
   --muted: #727267;
   --violet: #8b5cf6;
-  --violet-deep: #5b21b6;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --pad: clamp(20px, 4vw, 56px);
 
@@ -1348,16 +1347,6 @@ body:has(.rd-page) {
   gap: 8px;
 }
 
-.rd-feat h3 em {
-  font-style: normal;
-  font-size: 7.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  padding: 2px 5px;
-  border: 1px solid var(--line);
-  color: var(--muted);
-}
-
 .rd-feat p {
   margin: 0;
   font-size: 11.5px;
@@ -1459,14 +1448,12 @@ body:has(.rd-page) {
   .rd-mega-grid,
   .rd-console-split,
   .rd-steps-grid,
-  .rd-stack,
-  .rd-quote {
+  .rd-stack {
     grid-template-columns: 1fr;
   }
 
   .rd-feat-grid--4,
-  .rd-feat-grid--3,
-  .rd-showcase {
+  .rd-feat-grid--3 {
     grid-template-columns: 1fr 1fr;
   }
 

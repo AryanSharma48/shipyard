@@ -22,9 +22,7 @@ export function useBuildLogs(buildId?: string | null, isActive = false) {
     queryFn: async () => {
       const id = buildId!;
       const cursor = liveCursorRef.current;
-      const shouldUseOffset =
-        cursor && cursor.buildId === id && cursor.isLive && (isActive || cursor.isLive);
-      const useOffset = shouldUseOffset ? cursor.offset : 0;
+      const useOffset = cursor && cursor.buildId === id && cursor.isLive ? cursor.offset : 0;
 
       const res = await api.getBuildLogs(id, useOffset);
 
