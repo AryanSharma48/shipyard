@@ -1,24 +1,33 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDotEnv } from '@/lib/env-parser';
 import { ProjectEnvPage } from '@/pages/project-env-page';
 import { api } from '@/services/api';
+import { makeBuild, makeProject, renderWithQueryClient } from './helpers';
 
 vi.mock('@tanstack/react-router', () => ({
   useParams: () => ({ projectId: 'proj-1' }),
 }));
 
-function renderEnvPage() {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+function mockEnvApi(
+  keys: string[] = [],
+  target?: 'frontend' | 'backend',
+) {
+  const now = new Date().toISOString();
+  const listSpy = vi.spyOn(api, 'listEnvVars').mockResolvedValue({
+    project_id: 'proj-1',
+    environment: 'production',
+    ...(target ? { target } : {}),
+    variables: keys.map((key) => ({ key, value: '********', updated_at: now })),
   });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <ProjectEnvPage />
-    </QueryClientProvider>,
-  );
+  const upsertSpy = vi.spyOn(api, 'upsertEnvVars').mockResolvedValue({
+    project_id: 'proj-1',
+    environment: 'production',
+    ...(target ? { target } : {}),
+    variables: [],
+  });
+  return { listSpy, upsertSpy };
 }
 
 describe('ProjectEnvPage (redaction-safe env editor)', () => {
@@ -28,22 +37,9 @@ describe('ProjectEnvPage (redaction-safe env editor)', () => {
 
   it('keeps saved values masked and only submits explicitly replaced keys', async () => {
     const user = userEvent.setup();
+    const { upsertSpy } = mockEnvApi(['DATABASE_URL', 'PORT']);
 
-    vi.spyOn(api, 'listEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [
-        { key: 'DATABASE_URL', value: '********', updated_at: new Date().toISOString() },
-        { key: 'PORT', value: '********', updated_at: new Date().toISOString() },
-      ],
-    });
-    const upsertSpy = vi.spyOn(api, 'upsertEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [],
-    });
-
-    renderEnvPage();
+    renderWithQueryClient(<ProjectEnvPage />);
 
     expect(await screen.findByText('DATABASE_URL')).toBeInTheDocument();
     expect(screen.getByText('PORT')).toBeInTheDocument();
@@ -69,15 +65,9 @@ describe('ProjectEnvPage (redaction-safe env editor)', () => {
 
   it('blocks saving invalid POSIX environment variable keys', async () => {
     const user = userEvent.setup();
+    const { upsertSpy } = mockEnvApi();
 
-    vi.spyOn(api, 'listEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [],
-    });
-    const upsertSpy = vi.spyOn(api, 'upsertEnvVars');
-
-    renderEnvPage();
+    renderWithQueryClient(<ProjectEnvPage />);
 
     await screen.findByText(/no variables configured/i);
     await user.click(screen.getByRole('button', { name: /add variable/i }));
@@ -92,19 +82,9 @@ describe('ProjectEnvPage (redaction-safe env editor)', () => {
 
   it('splits pasted multi-line .env content into separate draft rows and preserves value casing', async () => {
     const user = userEvent.setup();
+    const { upsertSpy } = mockEnvApi();
 
-    vi.spyOn(api, 'listEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [],
-    });
-    const upsertSpy = vi.spyOn(api, 'upsertEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [],
-    });
-
-    renderEnvPage();
+    renderWithQueryClient(<ProjectEnvPage />);
 
     await screen.findByText(/no variables configured/i);
     await user.click(screen.getByRole('button', { name: /add variable/i }));
@@ -138,21 +118,9 @@ describe('ProjectEnvPage (redaction-safe env editor)', () => {
 
   it('stages matching saved keys as replacements when pasting and does not hijack value pastes', async () => {
     const user = userEvent.setup();
+    const { upsertSpy } = mockEnvApi(['DATABASE_URL']);
 
-    vi.spyOn(api, 'listEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [
-        { key: 'DATABASE_URL', value: '********', updated_at: new Date().toISOString() },
-      ],
-    });
-    const upsertSpy = vi.spyOn(api, 'upsertEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [],
-    });
-
-    renderEnvPage();
+    renderWithQueryClient(<ProjectEnvPage />);
 
     await screen.findByText('DATABASE_URL');
     await user.click(screen.getByRole('button', { name: /add variable/i }));
@@ -193,13 +161,9 @@ describe('ProjectEnvPage (redaction-safe env editor)', () => {
   });
 
   it('imports variables from an uploaded .env file', async () => {
-    vi.spyOn(api, 'listEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      variables: [],
-    });
+    mockEnvApi();
 
-    renderEnvPage();
+    renderWithQueryClient(<ProjectEnvPage />);
 
     await screen.findByText(/no variables configured/i);
 
@@ -230,46 +194,21 @@ describe('ProjectEnvPage (redaction-safe env editor)', () => {
   it('separates Frontend vs Backend tabs on Full-Stack projects, inserts ${SHIPYARD_APP_URL}, and rebuilds Frontend only', async () => {
     const user = userEvent.setup();
 
-    vi.spyOn(api, 'getProject').mockResolvedValue({
-      id: 'proj-1',
-      name: 'online-buzzer',
-      repo_url: 'https://github.com/acme/online-buzzer',
-      default_branch: 'main',
-      root_dir: null,
-      project_mode: 'fullstack',
-      frontend_root_dir: 'frontend',
-      backend_root_dir: 'backend',
-      owner_username: 'acme',
-      created_at: '2026-01-01T00:00:00Z',
-      updated_at: '2026-01-01T00:00:00Z',
-    });
-    const listSpy = vi.spyOn(api, 'listEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      target: 'frontend',
-      variables: [],
-    });
-    const upsertSpy = vi.spyOn(api, 'upsertEnvVars').mockResolvedValue({
-      project_id: 'proj-1',
-      environment: 'production',
-      target: 'frontend',
-      variables: [],
-    });
-    const buildSpy = vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue({
-      id: 'b-fe-2',
-      project_id: 'proj-1',
-      commit_sha: 'a237a2b',
-      branch: 'main',
-      status: 'queued',
-      build_target: 'frontend',
-      image_digest: null,
-      created_at: '2026-01-01T00:00:00Z',
-      started_at: null,
-      finished_at: null,
-      failure_reason: null,
-    });
+    vi.spyOn(api, 'getProject').mockResolvedValue(
+      makeProject({
+        name: 'online-buzzer',
+        repo_url: 'https://github.com/acme/online-buzzer',
+        project_mode: 'fullstack',
+        frontend_root_dir: 'frontend',
+        backend_root_dir: 'backend',
+      }),
+    );
+    const { listSpy, upsertSpy } = mockEnvApi([], 'frontend');
+    const buildSpy = vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue(
+      makeBuild({ id: 'b-fe-2', commit_sha: 'a237a2b', build_target: 'frontend' }),
+    );
 
-    renderEnvPage();
+    renderWithQueryClient(<ProjectEnvPage />);
 
     expect(await screen.findByRole('tab', { name: /Frontend \(Static Build\)/i })).toHaveAttribute(
       'aria-selected',

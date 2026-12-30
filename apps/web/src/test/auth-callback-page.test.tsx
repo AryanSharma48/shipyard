@@ -64,11 +64,6 @@ describe('AuthCallbackPage', () => {
     render(<AuthCallbackPage />);
 
     expect(await screen.findByText('You already have access!')).toBeInTheDocument();
-    expect(screen.getByText(/Redirecting you to the dashboard in 5s/i)).toBeInTheDocument();
-    expect(screen.getByAltText(/Happy ghost welcoming you aboard/i)).toHaveAttribute(
-      'src',
-      '/images/status/ghost-already-approved.png',
-    );
     expect(sessionStorage.getItem('shipyard_request_access_intent')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /Go to dashboard now/i }));

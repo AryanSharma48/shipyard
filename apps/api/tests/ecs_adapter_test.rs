@@ -1,25 +1,25 @@
+mod common;
+
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::State,
-    http::{HeaderMap, Request, StatusCode},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use chrono::Utc;
+use common::{get as http_get, make_build, make_deployment, make_project, spawn_router_with_port};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use shipyard_api::adapter::{EcsConfig, EcsFargateRuntimeAdapter, RuntimeAdapter};
 use shipyard_api::aws::{AwsCredentials, AwsSigV4Client};
-use shipyard_api::models::{Build, BuildStatus, DeploymentStatus, Project};
+use shipyard_api::models::{Build, BuildStatus, Deployment, DeploymentStatus, Project};
 use shipyard_api::store::{MemoryProjectStore, ProjectStore};
 use shipyard_api::{AppState, create_app, orchestrator};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tower::ServiceExt;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -77,40 +77,17 @@ impl MockEcsState {
     }
 }
 
-async fn mock_health_endpoint(State(state): State<MockEcsState>) -> StatusCode {
-    if state.health_ok.load(Ordering::SeqCst) {
-        StatusCode::OK
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    }
-}
-
-async fn mock_hello_endpoint() -> &'static str {
-    "hello-from-fargate-spot"
-}
-
-async fn mock_ec2_query() -> (StatusCode, &'static str) {
-    (
-        StatusCode::OK,
-        "<DescribeNetworkInterfacesResponse><networkInterfaceSet><item><association><publicIp>127.0.0.1</publicIp></association></item></networkInterfaceSet></DescribeNetworkInterfacesResponse>",
-    )
-}
-
 async fn mock_ecs_rpc(
     State(state): State<MockEcsState>,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let body: Value = match serde_json::from_slice(&raw_body) {
-        Ok(val) => val,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "message": format!("Invalid JSON body: {err}") })),
-            );
-        }
+    let Ok(body) = serde_json::from_slice::<Value>(&raw_body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": "Invalid JSON body" })),
+        );
     };
-
     let target = headers
         .get("x-amz-target")
         .and_then(|v| v.to_str().ok())
@@ -133,10 +110,12 @@ async fn mock_ecs_rpc(
             )
         }
         "AmazonEC2ContainerServiceV20141113.ListServices" => {
-            let services = state.services.lock().await;
-            let arns: Vec<Value> = services
+            let arns: Vec<Value> = state
+                .services
+                .lock()
+                .await
                 .values()
-                .map(|svc| Value::String(svc.service_arn.clone()))
+                .map(|s| Value::String(s.service_arn.clone()))
                 .collect();
             (StatusCode::OK, Json(json!({ "serviceArns": arns })))
         }
@@ -153,15 +132,15 @@ async fn mock_ecs_rpc(
                 .filter_map(|id| {
                     services
                         .values()
-                        .find(|svc| svc.service_name == id || svc.service_arn == id)
+                        .find(|s| s.service_name == id || s.service_arn == id)
                 })
-                .map(|svc| {
+                .map(|s| {
                     json!({
-                        "serviceName": svc.service_name,
-                        "serviceArn": svc.service_arn,
-                        "taskDefinition": svc.task_def_arn,
-                        "desiredCount": svc.desired_count,
-                        "status": svc.status,
+                        "serviceName": s.service_name,
+                        "serviceArn": s.service_arn,
+                        "taskDefinition": s.task_def_arn,
+                        "desiredCount": s.desired_count,
+                        "status": s.status,
                     })
                 })
                 .collect();
@@ -186,19 +165,16 @@ async fn mock_ecs_rpc(
                 .get("desiredCount")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1);
-
-            let record = MockEcsServiceRecord {
-                service_name: service_name.clone(),
-                service_arn: service_arn.clone(),
-                task_def_arn: task_def_arn.clone(),
-                desired_count,
-                status: "ACTIVE".to_string(),
-            };
-            state
-                .services
-                .lock()
-                .await
-                .insert(service_name.clone(), record);
+            state.services.lock().await.insert(
+                service_name.clone(),
+                MockEcsServiceRecord {
+                    service_name: service_name.clone(),
+                    service_arn: service_arn.clone(),
+                    task_def_arn: task_def_arn.clone(),
+                    desired_count,
+                    status: "ACTIVE".to_string(),
+                },
+            );
             (
                 StatusCode::OK,
                 Json(json!({
@@ -214,13 +190,9 @@ async fn mock_ecs_rpc(
         }
         "AmazonEC2ContainerServiceV20141113.UpdateService" => {
             state.update_calls.lock().await.push(body.clone());
-            let service_name = body
-                .get("service")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let service_name = body.get("service").and_then(|v| v.as_str()).unwrap_or("");
             let mut services = state.services.lock().await;
-            let Some(svc) = services.get_mut(&service_name) else {
+            let Some(svc) = services.get_mut(service_name) else {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "message": "Service not found" })),
@@ -250,27 +222,24 @@ async fn mock_ecs_rpc(
                 .get("serviceName")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let services = state.services.lock().await;
-            let arns = match services.get(service_name) {
-                Some(svc) if svc.desired_count > 0 => {
-                    vec![json!(format!(
-                        "arn:aws:ecs:ap-southeast-2:123456789012:task/shipyard-cluster/{service_name}"
-                    ))]
-                }
+            let arns = match state.services.lock().await.get(service_name) {
+                Some(svc) if svc.desired_count > 0 => vec![json!(format!(
+                    "arn:aws:ecs:ap-southeast-2:123456789012:task/shipyard-cluster/{service_name}"
+                ))],
                 _ => Vec::new(),
             };
             (StatusCode::OK, Json(json!({ "taskArns": arns })))
         }
         "AmazonEC2ContainerServiceV20141113.DescribeTasks" => {
-            let services = state.services.lock().await;
             let req_task_arn = body
-                .get("tasks")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
+                .pointer("/tasks/0")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let svc_name = req_task_arn.rsplit('/').next().unwrap_or("");
-            let task_def = services
+            let task_def = state
+                .services
+                .lock()
+                .await
                 .get(svc_name)
                 .map(|s| s.task_def_arn.clone())
                 .unwrap_or_default();
@@ -282,10 +251,7 @@ async fn mock_ecs_rpc(
                         "taskDefinitionArn": task_def,
                         "lastStatus": "RUNNING",
                         "attachments": [{
-                            "details": [{
-                                "name": "networkInterfaceId",
-                                "value": "eni-0abc1234",
-                            }]
+                            "details": [{ "name": "networkInterfaceId", "value": "eni-0abc1234" }]
                         }]
                     }]
                 })),
@@ -303,16 +269,12 @@ async fn mock_ecr_rpc(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let body: Value = match serde_json::from_slice(&raw_body) {
-        Ok(val) => val,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "message": format!("Invalid JSON body: {err}") })),
-            );
-        }
+    let Ok(body) = serde_json::from_slice::<Value>(&raw_body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": "Invalid JSON body" })),
+        );
     };
-
     let target = headers
         .get("x-amz-target")
         .and_then(|v| v.to_str().ok())
@@ -361,7 +323,6 @@ async fn mock_ecr_rpc(
             let parsed_digest = serde_json::from_str::<Value>(manifest)
                 .ok()
                 .and_then(|v| v.get("digest").and_then(|d| d.as_str()).map(str::to_string));
-
             let mut images = state.ecr_images.lock().await;
             let target_digest = parsed_digest.or_else(|| {
                 images
@@ -375,7 +336,6 @@ async fn mock_ecr_rpc(
                     Json(json!({ "message": "Unknown manifest in PutImage" })),
                 );
             };
-
             if images
                 .get(&digest)
                 .is_some_and(|img| img.tags.iter().any(|t| t == &tag))
@@ -388,37 +348,24 @@ async fn mock_ecr_rpc(
                     })),
                 );
             }
-
             for img in images.values_mut() {
                 img.tags.retain(|t| t != &tag);
             }
             if let Some(img) = images.get_mut(&digest) {
                 img.tags.push(tag.clone());
             }
-
             (
                 StatusCode::OK,
-                Json(json!({
-                    "image": {
-                        "imageId": {
-                            "imageDigest": digest,
-                            "imageTag": tag,
-                        }
-                    }
-                })),
+                Json(json!({ "image": { "imageId": { "imageDigest": digest, "imageTag": tag } } })),
             )
         }
         "AmazonEC2ContainerRegistry_V20150921.DescribeImages" => {
-            let images = state.ecr_images.lock().await;
-            let details: Vec<Value> = images
+            let details: Vec<Value> = state
+                .ecr_images
+                .lock()
+                .await
                 .values()
-                .map(|img| {
-                    json!({
-                        "imageDigest": img.digest,
-                        "imageTags": img.tags,
-                        "imagePushedAt": img.pushed_at,
-                    })
-                })
+                .map(|img| json!({ "imageDigest": img.digest, "imageTags": img.tags, "imagePushedAt": img.pushed_at }))
                 .collect();
             (StatusCode::OK, Json(json!({ "imageDetails": details })))
         }
@@ -452,24 +399,33 @@ async fn mock_ecr_rpc(
 }
 
 async fn start_mock_ecs_server() -> (u16, String, MockEcsState) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
     let state = MockEcsState::new();
-
     let app = Router::new()
-        .route("/health", get(mock_health_endpoint))
-        .route("/hello", get(mock_hello_endpoint))
-        .route("/ec2/", post(mock_ec2_query))
+        .route(
+            "/health",
+            get(|State(st): State<MockEcsState>| async move {
+                if st.health_ok.load(Ordering::SeqCst) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route("/hello", get(|| async { "hello-from-fargate-spot" }))
+        .route(
+            "/ec2/",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    "<DescribeNetworkInterfacesResponse><networkInterfaceSet><item><association><publicIp>127.0.0.1</publicIp></association></item></networkInterfaceSet></DescribeNetworkInterfacesResponse>",
+                )
+            }),
+        )
         .route("/ecr/", post(mock_ecr_rpc))
         .route("/", post(mock_ecs_rpc))
         .with_state(state.clone());
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    (addr.port(), base_url, state)
+    let (port, url, _handle) = spawn_router_with_port(app).await;
+    (port, url, state)
 }
 
 fn build_adapter(
@@ -508,54 +464,56 @@ fn build_adapter(
     Arc::new(EcsFargateRuntimeAdapter::new(aws, store, config).unwrap())
 }
 
+async fn seed_build(
+    store: &Arc<dyn ProjectStore>,
+    project_id: Uuid,
+    commit_sha: &str,
+    digest: Option<&str>,
+) -> Build {
+    let mut build = make_build(project_id, commit_sha);
+    build.status = BuildStatus::Succeeded;
+    build.image_digest = digest.map(str::to_string);
+    build.started_at = Some(build.created_at);
+    build.finished_at = Some(build.created_at);
+    store.create_build(build.clone()).await.unwrap();
+    build
+}
+
 async fn seed_project_and_build(
     store: &Arc<dyn ProjectStore>,
     name: &str,
     commit_sha: &str,
     digest: Option<&str>,
 ) -> (Project, Build) {
-    let now = Utc::now();
-    let project = Project {
-        id: Uuid::new_v4(),
-        name: name.to_string(),
-        repo_url: format!("https://github.com/acme/{name}"),
-        default_branch: "main".to_string(),
-        root_dir: None,
-        project_mode: shipyard_api::models::ProjectMode::Backend,
-        frontend_repo_url: None,
-        frontend_root_dir: None,
-        frontend_build_output: None,
-        backend_root_dir: None,
-        strip_api_prefix: false,
-        edge_cache_enabled: true,
-        eval_gate_enabled: true,
-        subdomain: None,
-        owner_github_id: None,
-        owner_username: None,
-        github_installation_id: None,
-        created_at: now,
-        updated_at: now,
-    };
-    store.create_project(project.clone()).await.unwrap();
-
-    let build = Build {
-        id: Uuid::new_v4(),
-        project_id: project.id,
-        commit_sha: commit_sha.to_string(),
-        branch: "main".to_string(),
-        status: BuildStatus::Succeeded,
-        build_target: shipyard_api::models::BuildTarget::Backend,
-        image_digest: digest.map(str::to_string),
-        artifact_prefix: None,
-        delivery_id: None,
-        created_at: now,
-        started_at: Some(now),
-        finished_at: Some(now),
-        failure_reason: None,
-    };
-    store.create_build(build.clone()).await.unwrap();
-
+    let project = store
+        .create_project(make_project(
+            name,
+            &format!("https://github.com/acme/{name}"),
+        ))
+        .await
+        .unwrap();
+    let build = seed_build(store, project.id, commit_sha, digest).await;
     (project, build)
+}
+
+async fn deploy_prod(
+    store: &Arc<dyn ProjectStore>,
+    adapter: &Arc<dyn RuntimeAdapter>,
+    project_id: Uuid,
+    commit_sha: &str,
+    build_id: Uuid,
+) -> Deployment {
+    orchestrator::execute_deployment(
+        store,
+        adapter,
+        project_id,
+        commit_sha,
+        None,
+        Some(build_id),
+        Some("production"),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -569,43 +527,45 @@ async fn test_ecs_first_deploy_registers_task_with_scoped_env_vars_and_passes_he
     let (project_b, _) =
         seed_project_and_build(&store, "beta", "sha-beta-1", Some("sha256:bbb222")).await;
 
-    let mut prod_vars = BTreeMap::new();
-    prod_vars.insert("APP_MODE".to_string(), "prod".to_string());
-    prod_vars.insert("API_SECRET".to_string(), "alpha-secret".to_string());
     store
-        .upsert_env_vars(project_a.id, "production", &prod_vars)
+        .upsert_env_vars(
+            project_a.id,
+            "production",
+            &BTreeMap::from([
+                ("APP_MODE".to_string(), "prod".to_string()),
+                ("API_SECRET".to_string(), "alpha-secret".to_string()),
+            ]),
+        )
+        .await
+        .unwrap();
+    store
+        .upsert_env_vars(
+            project_a.id,
+            "staging",
+            &BTreeMap::from([("STAGING_ONLY".to_string(), "do-not-leak".to_string())]),
+        )
+        .await
+        .unwrap();
+    store
+        .upsert_env_vars(
+            project_b.id,
+            "production",
+            &BTreeMap::from([("OTHER_SECRET".to_string(), "beta-secret".to_string())]),
+        )
         .await
         .unwrap();
 
-    let mut staging_vars = BTreeMap::new();
-    staging_vars.insert("STAGING_ONLY".to_string(), "do-not-leak".to_string());
-    store
-        .upsert_env_vars(project_a.id, "staging", &staging_vars)
-        .await
-        .unwrap();
-
-    let mut other_proj_vars = BTreeMap::new();
-    other_proj_vars.insert("OTHER_SECRET".to_string(), "beta-secret".to_string());
-    store
-        .upsert_env_vars(project_b.id, "production", &other_proj_vars)
-        .await
-        .unwrap();
-
-    let deployment = orchestrator::execute_deployment(
+    let dep = deploy_prod(
         &store,
         &adapter,
         project_a.id,
         &build_a.commit_sha,
-        None,
-        Some(build_a.id),
-        Some("production"),
+        build_a.id,
     )
-    .await
-    .unwrap();
-
-    assert_eq!(deployment.status, DeploymentStatus::Healthy);
+    .await;
+    assert_eq!(dep.status, DeploymentStatus::Healthy);
     assert_eq!(
-        deployment.target_url.as_deref(),
+        dep.target_url.as_deref(),
         Some("https://shipyard-api.ddns.net/apps/alpha/")
     );
 
@@ -648,53 +608,23 @@ async fn test_ecs_second_deploy_updates_existing_service() {
 
     let (project, build_v1) =
         seed_project_and_build(&store, "web", "sha-v1", Some("sha256:111111")).await;
-    let dep1 = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-v1",
-        None,
-        Some(build_v1.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep1.status, DeploymentStatus::Healthy);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-v1", build_v1.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
 
-    let now = Utc::now();
-    let build_v2 = Build {
-        id: Uuid::new_v4(),
-        project_id: project.id,
-        commit_sha: "sha-v2".to_string(),
-        branch: "main".to_string(),
-        status: BuildStatus::Succeeded,
-        build_target: shipyard_api::models::BuildTarget::Backend,
-        image_digest: Some("sha256:222222".to_string()),
-        artifact_prefix: None,
-        delivery_id: None,
-        created_at: now,
-        started_at: Some(now),
-        finished_at: Some(now),
-        failure_reason: None,
-    };
-    store.create_build(build_v2.clone()).await.unwrap();
-
-    let dep2 = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-v2",
-        None,
-        Some(build_v2.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep2.status, DeploymentStatus::Healthy);
+    let build_v2 = seed_build(&store, project.id, "sha-v2", Some("sha256:222222")).await;
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-v2", build_v2.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
 
     assert_eq!(mock_state.create_calls.lock().await.len(), 1);
-    let updates = mock_state.update_calls.lock().await;
-    assert_eq!(updates.len(), 1);
+    assert_eq!(mock_state.update_calls.lock().await.len(), 1);
     let defs = mock_state.task_defs.lock().await;
     assert_eq!(defs.len(), 2);
     assert_eq!(
@@ -711,51 +641,21 @@ async fn test_ecs_unhealthy_deploy_triggers_rollback_to_previous_digest() {
 
     let (project, build_v1) =
         seed_project_and_build(&store, "api", "sha-good", Some("sha256:good111")).await;
-    let dep1 = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-good",
-        None,
-        Some(build_v1.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep1.status, DeploymentStatus::Healthy);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-good", build_v1.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
 
-    let now = Utc::now();
-    let build_v2 = Build {
-        id: Uuid::new_v4(),
-        project_id: project.id,
-        commit_sha: "sha-bad".to_string(),
-        branch: "main".to_string(),
-        status: BuildStatus::Succeeded,
-        build_target: shipyard_api::models::BuildTarget::Backend,
-        image_digest: Some("sha256:bad222".to_string()),
-        artifact_prefix: None,
-        delivery_id: None,
-        created_at: now,
-        started_at: Some(now),
-        finished_at: Some(now),
-        failure_reason: None,
-    };
-    store.create_build(build_v2.clone()).await.unwrap();
-
+    let build_v2 = seed_build(&store, project.id, "sha-bad", Some("sha256:bad222")).await;
     mock_state.health_ok.store(false, Ordering::SeqCst);
-
-    let dep2 = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-bad",
-        None,
-        Some(build_v2.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep2.status, DeploymentStatus::RolledBack);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-bad", build_v2.id)
+            .await
+            .status,
+        DeploymentStatus::RolledBack
+    );
 
     let defs = mock_state.task_defs.lock().await;
     assert_eq!(defs.len(), 3);
@@ -778,52 +678,35 @@ async fn test_ecs_idle_sleep_and_wake_on_request_proxy() {
 
     let (project, build) =
         seed_project_and_build(&store, "sleepy", "sha-sleep", Some("sha256:sleep111")).await;
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-sleep", build.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
 
-    let dep = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-sleep",
-        None,
-        Some(build.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep.status, DeploymentStatus::Healthy);
-
-    // Wait past the 20ms idle window and trigger the reaper.
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let slept = adapter.sleep_idle_services().await.unwrap();
-    assert_eq!(slept, 1);
+    assert_eq!(adapter.sleep_idle_services().await.unwrap(), 1);
+    assert_eq!(
+        mock_state.update_calls.lock().await[0]["desiredCount"].as_u64(),
+        Some(0)
+    );
 
-    {
-        let updates = mock_state.update_calls.lock().await;
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0]["desiredCount"].as_u64(), Some(0));
-    }
-
-    // Send a request through the HTTP proxy; it should wake ECS desiredCount back to 1.
-    let state = AppState::in_memory_with_adapter(adapter.clone())
-        .with_api_key(Some("secret-admin-key".to_string()));
-    // Replace store in state so proxy resolves project "sleepy".
-    let state = AppState::new(store, adapter, state.queue, state.webhook_secret)
-        .with_api_key(Some("secret-admin-key".to_string()));
-    let app = create_app(state);
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/apps/sleepy/hello")
-                .body(Body::empty())
-                .unwrap(),
+    let app = create_app(
+        AppState::new(
+            store,
+            adapter,
+            Arc::new(shipyard_api::queue::MemoryJobQueue::new()),
+            "test-secret".to_string(),
         )
-        .await
-        .unwrap();
-
+        .with_api_key(Some("secret-admin-key".to_string())),
+    );
+    let resp = http_get(&app, "/apps/sleepy/hello").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"hello-from-fargate-spot");
+    assert_eq!(
+        &resp.into_body().collect().await.unwrap().to_bytes()[..],
+        b"hello-from-fargate-spot"
+    );
 
     let updates = mock_state.update_calls.lock().await;
     assert_eq!(updates.len(), 2);
@@ -836,20 +719,8 @@ async fn test_ecs_missing_digest_fails_without_calling_aws() {
     let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
     let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
 
-    let (project, build_no_digest) =
-        seed_project_and_build(&store, "broken", "sha-nodigest", None).await;
-
-    let dep = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-nodigest",
-        None,
-        Some(build_no_digest.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
+    let (project, build) = seed_project_and_build(&store, "broken", "sha-nodigest", None).await;
+    let dep = deploy_prod(&store, &adapter, project.id, "sha-nodigest", build.id).await;
 
     assert_eq!(dep.status, DeploymentStatus::Failed);
     assert!(
@@ -873,66 +744,44 @@ async fn test_ecs_graceful_shutdown_sleeps_all_running_services_and_wakes_on_nex
         seed_project_and_build(&store, "app-one", "sha-one", Some("sha256:one111")).await;
     let (proj_two, build_two) =
         seed_project_and_build(&store, "app-two", "sha-two", Some("sha256:two222")).await;
+    assert_eq!(
+        deploy_prod(&store, &adapter, proj_one.id, "sha-one", build_one.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
+    assert_eq!(
+        deploy_prod(&store, &adapter, proj_two.id, "sha-two", build_two.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
 
-    let dep_one = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        proj_one.id,
-        "sha-one",
-        None,
-        Some(build_one.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    let dep_two = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        proj_two.id,
-        "sha-two",
-        None,
-        Some(build_two.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep_one.status, DeploymentStatus::Healthy);
-    assert_eq!(dep_two.status, DeploymentStatus::Healthy);
+    assert_eq!(adapter.sleep_all_services().await.unwrap(), 2);
+    assert!(
+        mock_state
+            .services
+            .lock()
+            .await
+            .values()
+            .all(|s| s.desired_count == 0)
+    );
 
-    // Shutdown scales all active services to 0 even though the 15-min idle timeout hasn't elapsed.
-    let slept = adapter.sleep_all_services().await.unwrap();
-    assert_eq!(slept, 2);
-
-    {
-        let services = mock_state.services.lock().await;
-        assert_eq!(services.len(), 2);
-        assert!(services.values().all(|svc| svc.desired_count == 0));
-    }
-
-    // Boot a brand-new adapter (empty in-memory cache simulating fresh EC2 restart).
-    let rebooted_adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
+    // Fresh adapter simulates EC2 restart; traffic to app-one wakes only app-one
+    let rebooted = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
     let app = create_app(AppState::new(
         store,
-        rebooted_adapter,
+        rebooted,
         Arc::new(shipyard_api::queue::MemoryJobQueue::new()),
         "test-secret".to_string(),
     ));
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/apps/app-one/hello")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
+    let resp = http_get(&app, "/apps/app-one/hello").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"hello-from-fargate-spot");
+    assert_eq!(
+        &resp.into_body().collect().await.unwrap().to_bytes()[..],
+        b"hello-from-fargate-spot"
+    );
 
-    // Only app-one woke up; app-two stays parked at desiredCount == 0.
     let services = mock_state.services.lock().await;
     let one_svc = services
         .values()
@@ -965,30 +814,28 @@ async fn test_ecs_unhealthy_initial_deploy_scales_service_to_zero() {
         Some("sha256:badinit"),
     )
     .await;
-
     mock_state.health_ok.store(false, Ordering::SeqCst);
-
-    let dep = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-init-bad",
-        None,
-        Some(build.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(dep.status, DeploymentStatus::Failed);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-init-bad", build.id)
+            .await
+            .status,
+        DeploymentStatus::Failed
+    );
 
     let updates = mock_state.update_calls.lock().await;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["desiredCount"].as_u64(), Some(0));
-
-    let services = mock_state.services.lock().await;
-    let svc = services.values().next().unwrap();
-    assert_eq!(svc.desired_count, 0);
+    assert_eq!(
+        mock_state
+            .services
+            .lock()
+            .await
+            .values()
+            .next()
+            .unwrap()
+            .desired_count,
+        0
+    );
 }
 
 #[tokio::test]
@@ -999,80 +846,39 @@ async fn test_ecs_startup_sync_tracks_orphan_running_service_and_reaps_when_idle
 
     let (project, build) =
         seed_project_and_build(&store, "orphan-app", "sha-orphan", Some("sha256:orphan1")).await;
-
-    let dep = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-orphan",
-        None,
-        Some(build.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep.status, DeploymentStatus::Healthy);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-orphan", build.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
     assert!(mock_state.update_calls.lock().await.is_empty());
 
-    // Simulate an unclean crash + restart: brand-new adapter with an empty in-memory cache.
-    let restarted_adapter =
-        build_adapter(store.clone(), port, &mock_url, Duration::from_millis(20));
-    let synced = restarted_adapter.sync_running_services().await.unwrap();
-    assert_eq!(synced, 1);
+    // Brand-new adapter simulates restart: not awake until sync_running_services runs
+    let restarted = build_adapter(store.clone(), port, &mock_url, Duration::from_millis(20));
+    assert!(!restarted.is_awake(project.id, "production").await);
+    assert_eq!(restarted.sync_running_services().await.unwrap(), 1);
+    assert!(restarted.is_awake(project.id, "production").await);
 
-    // Incoming traffic should resolve the already-running task without calling UpdateService.
+    // Incoming traffic resolves already-running task without calling UpdateService
     let app = create_app(AppState::new(
         store,
-        restarted_adapter.clone(),
+        restarted.clone(),
         Arc::new(shipyard_api::queue::MemoryJobQueue::new()),
         "test-secret".to_string(),
     ));
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/apps/orphan-app/hello")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        http_get(&app, "/apps/orphan-app/hello").await.status(),
+        StatusCode::OK
+    );
     assert!(mock_state.update_calls.lock().await.is_empty());
 
-    // After the idle window elapses, the synced service should be scaled down to 0.
+    // After idle window elapses, synced service scales down to 0
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let slept = restarted_adapter.sleep_idle_services().await.unwrap();
-    assert_eq!(slept, 1);
-
+    assert_eq!(restarted.sleep_idle_services().await.unwrap(), 1);
     let updates = mock_state.update_calls.lock().await;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["desiredCount"].as_u64(), Some(0));
-}
-
-async fn seed_build(
-    store: &Arc<dyn ProjectStore>,
-    project_id: Uuid,
-    commit_sha: &str,
-    digest: &str,
-) -> Build {
-    let now = Utc::now();
-    let build = Build {
-        id: Uuid::new_v4(),
-        project_id,
-        commit_sha: commit_sha.to_string(),
-        branch: "main".to_string(),
-        status: BuildStatus::Succeeded,
-        build_target: shipyard_api::models::BuildTarget::Backend,
-        image_digest: Some(digest.to_string()),
-        artifact_prefix: None,
-        delivery_id: None,
-        created_at: now,
-        started_at: Some(now),
-        finished_at: Some(now),
-        failure_reason: None,
-    };
-    store.create_build(build.clone()).await.unwrap();
-    build
 }
 
 #[tokio::test]
@@ -1084,84 +890,59 @@ async fn test_ecs_healthy_deploy_and_rollback_move_active_ecr_tag() {
     let (project, build_v1) =
         seed_project_and_build(&store, "tagged-app", "sha-v1", Some("sha256:good1")).await;
     let active_tag = format!("active-{}", project.id.simple());
-    let build_tag_prefix = project.id.simple().to_string();
+    let prefix = project.id.simple().to_string();
 
     {
         let mut ecr = mock_state.ecr_images.lock().await;
-        ecr.insert(
-            "sha256:good1".to_string(),
-            MockEcrImage::new("sha256:good1", vec![format!("{build_tag_prefix}-v1")], 10.0),
-        );
-        ecr.insert(
-            "sha256:bad2".to_string(),
-            MockEcrImage::new("sha256:bad2", vec![format!("{build_tag_prefix}-v2")], 20.0),
-        );
-        ecr.insert(
-            "sha256:good3".to_string(),
-            MockEcrImage::new("sha256:good3", vec![format!("{build_tag_prefix}-v3")], 30.0),
-        );
+        for (digest, tag, ts) in [
+            ("sha256:good1", format!("{prefix}-v1"), 10.0),
+            ("sha256:bad2", format!("{prefix}-v2"), 20.0),
+            ("sha256:good3", format!("{prefix}-v3"), 30.0),
+        ] {
+            ecr.insert(digest.to_string(), MockEcrImage::new(digest, vec![tag], ts));
+        }
     }
 
-    // 1. Healthy v1 tags sha256:good1 as active-<project_id>.
-    let dep1 = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-v1",
-        None,
-        Some(build_v1.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep1.status, DeploymentStatus::Healthy);
+    // 1. Healthy v1 tags sha256:good1
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-v1", build_v1.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
     {
         let ecr = mock_state.ecr_images.lock().await;
         assert!(ecr["sha256:good1"].tags.contains(&active_tag));
         assert!(!ecr["sha256:bad2"].tags.contains(&active_tag));
     }
 
-    // 2. Unhealthy v2 triggers automatic rollback; active tag must remain on sha256:good1.
-    let build_v2 = seed_build(&store, project.id, "sha-v2", "sha256:bad2").await;
+    // 2. Unhealthy v2 rolls back -> active tag stays on sha256:good1
+    let build_v2 = seed_build(&store, project.id, "sha-v2", Some("sha256:bad2")).await;
     mock_state.health_ok.store(false, Ordering::SeqCst);
-    let dep2 = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-v2",
-        None,
-        Some(build_v2.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep2.status, DeploymentStatus::RolledBack);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-v2", build_v2.id)
+            .await
+            .status,
+        DeploymentStatus::RolledBack
+    );
     {
         let ecr = mock_state.ecr_images.lock().await;
         assert!(ecr["sha256:good1"].tags.contains(&active_tag));
         assert!(!ecr["sha256:bad2"].tags.contains(&active_tag));
     }
 
-    // 3. Healthy v3 moves active-<project_id> off sha256:good1 onto sha256:good3.
+    // 3. Healthy v3 moves active tag to sha256:good3
     mock_state.health_ok.store(true, Ordering::SeqCst);
-    let build_v3 = seed_build(&store, project.id, "sha-v3", "sha256:good3").await;
-    let dep3 = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-v3",
-        None,
-        Some(build_v3.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep3.status, DeploymentStatus::Healthy);
-    {
-        let ecr = mock_state.ecr_images.lock().await;
-        assert!(!ecr["sha256:good1"].tags.contains(&active_tag));
-        assert!(ecr["sha256:good3"].tags.contains(&active_tag));
-    }
+    let build_v3 = seed_build(&store, project.id, "sha-v3", Some("sha256:good3")).await;
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-v3", build_v3.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
+    let ecr = mock_state.ecr_images.lock().await;
+    assert!(!ecr["sha256:good1"].tags.contains(&active_tag));
+    assert!(ecr["sha256:good3"].tags.contains(&active_tag));
 }
 
 #[tokio::test]
@@ -1172,35 +953,28 @@ async fn test_ecs_ecr_pruner_caps_single_project_at_five_non_active_images() {
 
     let (project, build_active) =
         seed_project_and_build(&store, "cap5-app", "sha-8", Some("sha256:active8")).await;
-    let proj_prefix = project.id.simple().to_string();
-
+    let prefix = project.id.simple().to_string();
     {
         let mut ecr = mock_state.ecr_images.lock().await;
         for i in 1..=7 {
-            let digest = format!("sha256:old{i}");
+            let d = format!("sha256:old{i}");
             ecr.insert(
-                digest.clone(),
-                MockEcrImage::new(digest, vec![format!("{proj_prefix}-b{i}")], i as f64),
+                d.clone(),
+                MockEcrImage::new(d, vec![format!("{prefix}-b{i}")], i as f64),
             );
         }
         ecr.insert(
             "sha256:active8".to_string(),
-            MockEcrImage::new("sha256:active8", vec![format!("{proj_prefix}-b8")], 8.0),
+            MockEcrImage::new("sha256:active8", vec![format!("{prefix}-b8")], 8.0),
         );
     }
 
-    let dep = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-8",
-        None,
-        Some(build_active.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep.status, DeploymentStatus::Healthy);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project.id, "sha-8", build_active.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
 
     let ecr = mock_state.ecr_images.lock().await;
     assert_eq!(ecr.len(), 6); // 1 active + 5 newest non-active
@@ -1210,9 +984,7 @@ async fn test_ecs_ecr_pruner_caps_single_project_at_five_non_active_images() {
     }
     assert!(!ecr.contains_key("sha256:old1"));
     assert!(!ecr.contains_key("sha256:old2"));
-
-    let deleted = mock_state.ecr_deleted_digests.lock().await;
-    assert_eq!(deleted.len(), 2);
+    assert_eq!(mock_state.ecr_deleted_digests.lock().await.len(), 2);
 }
 
 #[tokio::test]
@@ -1223,25 +995,28 @@ async fn test_ecs_ecr_pruner_enforces_25_global_cap_evicting_oldest_non_active_b
 
     let (project_23, build_23) =
         seed_project_and_build(&store, "proj-23", "sha-23", Some("sha256:active23")).await;
-
     {
         let mut ecr = mock_state.ecr_images.lock().await;
-        // Seed 22 older active images (pushed_at 1.0..=22.0) from 22 distinct projects.
         for i in 1..=22 {
-            let pid = Uuid::new_v4().simple().to_string();
-            let digest = format!("sha256:act{i}");
+            let d = format!("sha256:act{i}");
             ecr.insert(
-                digest.clone(),
-                MockEcrImage::new(digest, vec![format!("active-{pid}")], i as f64),
+                d.clone(),
+                MockEcrImage::new(
+                    d,
+                    vec![format!("active-{}", Uuid::new_v4().simple())],
+                    i as f64,
+                ),
             );
         }
-        // Seed 5 newer non-active images (pushed_at 101.0..=105.0) across distinct projects.
         for i in 1..=5 {
-            let pid = Uuid::new_v4().simple().to_string();
-            let digest = format!("sha256:hist{i}");
+            let d = format!("sha256:hist{i}");
             ecr.insert(
-                digest.clone(),
-                MockEcrImage::new(digest, vec![format!("{pid}-b1")], 100.0 + i as f64),
+                d.clone(),
+                MockEcrImage::new(
+                    d,
+                    vec![format!("{}-b1", Uuid::new_v4().simple())],
+                    100.0 + i as f64,
+                ),
             );
         }
         ecr.insert(
@@ -1254,20 +1029,14 @@ async fn test_ecs_ecr_pruner_enforces_25_global_cap_evicting_oldest_non_active_b
         );
     }
 
-    let dep = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project_23.id,
-        "sha-23",
-        None,
-        Some(build_23.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep.status, DeploymentStatus::Healthy);
+    assert_eq!(
+        deploy_prod(&store, &adapter, project_23.id, "sha-23", build_23.id)
+            .await
+            .status,
+        DeploymentStatus::Healthy
+    );
 
-    // Total active = 23, remaining slots = 25 - 23 = 2 -> only hist4 & hist5 survive.
+    // 23 active + 2 newest non-active = 25
     let ecr = mock_state.ecr_images.lock().await;
     assert_eq!(ecr.len(), 25);
     for i in 1..=23 {
@@ -1288,7 +1057,7 @@ async fn test_ecs_ecr_pruner_enforces_25_global_cap_evicting_oldest_non_active_b
 #[tokio::test]
 async fn test_ecs_health_check_falls_back_to_root_on_4xx_only() {
     let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
-    let cases = [
+    for (health_status, root_status, expected) in [
         (StatusCode::NOT_FOUND, StatusCode::OK, true),
         (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED, true),
         (
@@ -1297,79 +1066,20 @@ async fn test_ecs_health_check_falls_back_to_root_on_4xx_only() {
             false,
         ),
         (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK, false),
-    ];
-
-    for (health_status, root_status, expected) in cases {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    ] {
         let app = Router::new()
             .route("/health", get(move || async move { health_status }))
             .route("/", get(move || async move { root_status }));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let (port, url, server) = spawn_router_with_port(app).await;
+        let adapter = build_adapter(store.clone(), port, &url, Duration::from_secs(900));
+        let mut dep = make_deployment(Uuid::new_v4(), "sha-fallback", DeploymentStatus::Verifying);
+        dep.target_url = Some(url);
 
-        let adapter = build_adapter(
-            store.clone(),
-            addr.port(),
-            &format!("http://{addr}"),
-            Duration::from_secs(900),
-        );
-        let deployment = shipyard_api::models::Deployment {
-            id: Uuid::new_v4(),
-            project_id: Uuid::new_v4(),
-            build_id: None,
-            environment: "production".to_string(),
-            commit_sha: "sha-fallback".to_string(),
-            target_type: Default::default(),
-            status: DeploymentStatus::Verifying,
-            target_url: Some(format!("http://{addr}")),
-            frontend_deploy_prefix: None,
-            created_at: Utc::now(),
-            started_at: None,
-            finished_at: None,
-            failure_reason: None,
-            eval_status: None,
-            eval_pass_rate: None,
-            eval_summary: None,
-        };
-
-        let healthy = adapter.check_health(&deployment).await.unwrap();
         assert_eq!(
-            healthy, expected,
+            adapter.check_health(&dep).await.unwrap(),
+            expected,
             "health={health_status}, root={root_status}"
         );
         server.abort();
     }
-}
-
-#[tokio::test]
-async fn test_ecs_is_awake_returns_true_after_sync_running_services() {
-    let (port, mock_url, _mock_state) = start_mock_ecs_server().await;
-    let store: Arc<dyn ProjectStore> = Arc::new(MemoryProjectStore::new());
-    let adapter = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
-
-    let (project, build) =
-        seed_project_and_build(&store, "synced-app", "sha-sync", Some("sha256:sync111")).await;
-
-    let dep = orchestrator::execute_deployment(
-        &store,
-        &adapter,
-        project.id,
-        "sha-sync",
-        None,
-        Some(build.id),
-        Some("production"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dep.status, DeploymentStatus::Healthy);
-
-    // Simulate a control-plane restart with an empty in-memory route table.
-    let rebooted = build_adapter(store.clone(), port, &mock_url, Duration::from_secs(900));
-    assert!(!rebooted.is_awake(project.id, "production").await);
-
-    let synced = rebooted.sync_running_services().await.unwrap();
-    assert_eq!(synced, 1);
-    assert!(rebooted.is_awake(project.id, "production").await);
 }

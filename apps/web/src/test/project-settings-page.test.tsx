@@ -1,9 +1,9 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSettingsPage } from '@/pages/project-settings-page';
-import { api, type Project } from '@/services/api';
+import { api } from '@/services/api';
+import { makeProject, renderWithQueryClient } from './helpers';
 
 const navigateMock = vi.fn();
 
@@ -12,27 +12,10 @@ vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigateMock,
 }));
 
-const BASE_PROJECT: Project = {
-  id: 'proj-1',
-  name: 'my-api',
+const BASE_PROJECT = makeProject({
   repo_url: 'https://github.com/alice/my-api',
-  default_branch: 'main',
-  root_dir: null,
   owner_username: 'alice',
-  created_at: new Date().toISOString(),
-  updated_at: new Date().toISOString(),
-};
-
-function renderSettingsPage() {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <ProjectSettingsPage />
-    </QueryClientProvider>,
-  );
-}
+});
 
 describe('ProjectSettingsPage (rename, collision, delete)', () => {
   beforeEach(() => {
@@ -50,7 +33,7 @@ describe('ProjectSettingsPage (rename, collision, delete)', () => {
       },
     });
 
-    renderSettingsPage();
+    renderWithQueryClient(<ProjectSettingsPage />);
 
     const nameInput = await screen.findByLabelText('Project Name');
     await user.clear(nameInput);
@@ -78,7 +61,7 @@ describe('ProjectSettingsPage (rename, collision, delete)', () => {
     vi.spyOn(api, 'getProject').mockResolvedValue(BASE_PROJECT);
     const deleteSpy = vi.spyOn(api, 'deleteProject').mockResolvedValue();
 
-    renderSettingsPage();
+    renderWithQueryClient(<ProjectSettingsPage />);
 
     const deleteTrigger = await screen.findByRole('button', { name: /delete project/i });
     await user.click(deleteTrigger);

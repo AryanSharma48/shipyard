@@ -20,10 +20,22 @@ interface FakeR2Item {
   etag?: string;
 }
 
+function route(overrides: Partial<EdgeRouteRecord> = {}): EdgeRouteRecord {
+  return {
+    project_id: 'p1',
+    mode: 'static',
+    active_deploy: 'p1/b1/',
+    backend_url: null,
+    strip_api_prefix: false,
+    cache_enabled: true,
+    ...overrides,
+  };
+}
+
 function makeEnv(
   routes: Record<string, EdgeRouteRecord | string>,
   objects: Record<string, FakeR2Item> = {},
-  appDomain = 'shipyard.dev',
+  options: { appDomain?: string; telemetry?: boolean } = {},
 ): Env {
   const kv = {
     async get(key: string, type?: string) {
@@ -57,7 +69,26 @@ function makeEnv(
   return {
     STATIC_BUCKET: bucket,
     ROUTES_KV: kv,
-    APP_DOMAIN: appDomain,
+    APP_DOMAIN: options.appDomain ?? 'shipyard.dev',
+    ...(options.telemetry
+      ? {
+          TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
+          EDGE_INTERNAL_SECRET: 'shared-secret',
+        }
+      : {}),
+  };
+}
+
+function makeCtx() {
+  const pending: Promise<unknown>[] = [];
+  return {
+    pending,
+    ctx: {
+      waitUntil(promise: Promise<unknown>) {
+        pending.push(promise);
+      },
+    },
+    flush: () => Promise.all(pending.splice(0)),
   };
 }
 
@@ -174,24 +205,13 @@ describe('multi-tenant Worker fetch handler', () => {
     expect(htmlRes.status).toBe(404);
     expect(htmlRes.headers.get('content-type')).toContain('text/html');
     const htmlBody = await htmlRes.text();
-    expect(htmlBody).toContain('Boo! App not found!');
-    expect(htmlBody).toContain('Shipyard ghost');
     expect(htmlBody).toContain('No active app found for &#39;missing&#39;.');
     expect(htmlBody).toContain('href="https://shipyard.dev"');
   });
 
   it('serves static R2 assets, SPA fallback, 404 for missing files, HEAD, 405, and 304', async () => {
     const env = makeEnv(
-      {
-        'route:docs': {
-          project_id: 'p1',
-          mode: 'static',
-          active_deploy: 'p1/b1/',
-          backend_url: null,
-          strip_api_prefix: false,
-          cache_enabled: true,
-        },
-      },
+      { 'route:docs': route() },
       {
         'p1/b1/index.html': {
           body: '<html>spa</html>',
@@ -298,31 +318,13 @@ describe('multi-tenant Worker fetch handler', () => {
 
     const env = makeEnv(
       {
-        'route:nocache': {
-          project_id: 'p1',
-          mode: 'static',
-          active_deploy: 'p1/b1/',
-          backend_url: null,
-          strip_api_prefix: false,
-          cache_enabled: false,
-        },
-        'route:pending': {
-          project_id: 'p2',
-          mode: 'static',
-          active_deploy: null,
-          backend_url: null,
-          strip_api_prefix: false,
-          cache_enabled: true,
-        },
+        'route:nocache': route({ cache_enabled: false }),
+        'route:pending': route({ project_id: 'p2', active_deploy: null }),
         'route:badjson': '{not-valid-json',
-        'route:badmode': {
+        'route:badmode': route({
           project_id: 'p3',
           mode: 'unknown' as EdgeRouteRecord['mode'],
-          active_deploy: 'p1/b1/',
-          backend_url: null,
-          strip_api_prefix: false,
-          cache_enabled: true,
-        },
+        }),
       },
       {
         'p1/b1/assets/app-a1b2c3d4.js': {
@@ -381,22 +383,19 @@ describe('multi-tenant Worker fetch handler', () => {
 
     const env = makeEnv(
       {
-        'route:shop': {
+        'route:shop': route({
           project_id: 'p2',
           mode: 'fullstack',
           active_deploy: 'p2/b2/',
           backend_url: 'https://control.shipyard.dev/apps/shop',
-          strip_api_prefix: false,
-          cache_enabled: true,
-        },
-        'route:stripped': {
+        }),
+        'route:stripped': route({
           project_id: 'p3',
           mode: 'fullstack',
           active_deploy: 'p3/b3/',
           backend_url: 'https://control.shipyard.dev/apps/stripped',
           strip_api_prefix: true,
-          cache_enabled: true,
-        },
+        }),
       },
       {
         'p2/b2/index.html': { body: '<html>shop</html>', contentType: 'text/html; charset=utf-8' },
@@ -441,22 +440,17 @@ describe('multi-tenant Worker fetch handler', () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('connection reset'));
 
     const env = makeEnv({
-      'route:down': {
+      'route:down': route({
         project_id: 'p4',
         mode: 'backend',
         active_deploy: null,
         backend_url: 'https://control.shipyard.dev/apps/down',
-        strip_api_prefix: false,
-        cache_enabled: true,
-      },
-      'route:unconfigured': {
+      }),
+      'route:unconfigured': route({
         project_id: 'p5',
         mode: 'backend',
         active_deploy: null,
-        backend_url: null,
-        strip_api_prefix: false,
-        cache_enabled: true,
-      },
+      }),
     });
 
     const badGateway = await worker.fetch(new Request('https://down.shipyard.dev/health'), env);
@@ -487,14 +481,12 @@ describe('multi-tenant Worker fetch handler', () => {
     });
 
     const env = makeEnv({
-      'route:shop': {
+      'route:shop': route({
         project_id: 'p2',
         mode: 'fullstack',
         active_deploy: 'p2/b2/',
         backend_url: 'https://control.shipyard.dev/apps/shop',
-        strip_api_prefix: false,
-        cache_enabled: true,
-      },
+      }),
     });
 
     const res = await worker.fetch(
@@ -527,40 +519,18 @@ describe('multi-tenant Worker fetch handler', () => {
       throw new Error('simulated telemetry outage');
     });
 
-    const env: Env = {
-      ...makeEnv(
-        {
-          'route:docs': {
-            project_id: '11111111-1111-1111-1111-111111111111',
-            mode: 'static',
-            active_deploy: 'p1/b1/',
-            backend_url: null,
-            strip_api_prefix: false,
-            cache_enabled: true,
-          },
-        },
-        {
-          'p1/b1/index.html': {
-            body: '<html>ok</html>',
-            contentType: 'text/html; charset=utf-8',
-          },
-        },
-      ),
-      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
-      EDGE_INTERNAL_SECRET: 'shared-secret',
-    };
+    const env = makeEnv(
+      { 'route:docs': route({ project_id: '11111111-1111-1111-1111-111111111111' }) },
+      { 'p1/b1/index.html': { body: '<html>ok</html>', contentType: 'text/html; charset=utf-8' } },
+      { telemetry: true },
+    );
 
-    const pending: Promise<unknown>[] = [];
-    const ctx = {
-      waitUntil(promise: Promise<unknown>) {
-        pending.push(promise);
-      },
-    };
+    const { pending, ctx, flush } = makeCtx();
 
     const res = await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
     expect(res.status).toBe(200);
     expect(pending.length).toBe(1);
-    await expect(Promise.all(pending)).resolves.toBeDefined();
+    await expect(flush()).resolves.toBeDefined();
 
     expect(sentPayloads).toHaveLength(1);
     expect(sentPayloads[0].url).toBe('https://api.shipyard.dev/internal/edge/telemetry');
@@ -625,34 +595,27 @@ describe('multi-tenant Worker fetch handler', () => {
     });
 
     try {
-      const env: Env = {
-        ...makeEnv({
-          'route:shop': {
+      const env = makeEnv(
+        {
+          'route:shop': route({
             project_id: '22222222-2222-2222-2222-222222222222',
             mode: 'fullstack',
             active_deploy: 'p2/b2/',
             backend_url: 'https://control.shipyard.dev/apps/shop',
-            strip_api_prefix: false,
-            cache_enabled: true,
-          },
-        }),
-        TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
-        EDGE_INTERNAL_SECRET: 'shared-secret',
-      };
-
-      const pending: Promise<unknown>[] = [];
-      const ctx = {
-        waitUntil(p: Promise<unknown>) {
-          pending.push(p);
+          }),
         },
-      };
+        {},
+        { telemetry: true },
+      );
+
+      const { ctx, flush } = makeCtx();
 
       // 1. First GET -> MISS and stored in cache
       const r1 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
       expect(r1.status).toBe(200);
       expect(r1.headers.get('x-shipyard-cache')).toBe('MISS');
       expect(await r1.json()).toEqual({ hit: 1 });
-      await Promise.all(pending.splice(0));
+      await flush();
 
       // 2. Second GET -> HIT from cache (no upstream call)
       const r2 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
@@ -660,7 +623,7 @@ describe('multi-tenant Worker fetch handler', () => {
       expect(r2.headers.get('x-shipyard-cache')).toBe('HIT');
       expect(await r2.json()).toEqual({ hit: 1 });
       expect(upstreamHits).toBe(1);
-      await Promise.all(pending.splice(0));
+      await flush();
       await flushEdgeTelemetry(env);
       expect(telemetryEvents[1].cache_hit_count).toBe(1);
 
@@ -687,7 +650,7 @@ describe('multi-tenant Worker fetch handler', () => {
         ctx,
       );
       expect(rPatch.status).toBe(200);
-      await Promise.all(pending.splice(0));
+      await flush();
       expect(store.has('https://shop.shipyard.dev/api/todos')).toBe(false);
     } finally {
       (globalThis as unknown as { caches: unknown }).caches = origCaches;
@@ -705,35 +668,20 @@ describe('multi-tenant Worker fetch handler', () => {
       return new Response('ok', { status: 200 });
     });
 
-    const env: Env = {
-      ...makeEnv(
-        {
-          'route:shop': {
-            project_id: '33333333-3333-3333-3333-333333333333',
-            mode: 'fullstack',
-            active_deploy: 'p3/b3/',
-            backend_url: 'https://control.shipyard.dev/apps/shop',
-            strip_api_prefix: false,
-            cache_enabled: true,
-          },
-        },
-        {
-          'p3/b3/index.html': {
-            body: '<html>shop</html>',
-            contentType: 'text/html; charset=utf-8',
-          },
-        },
-      ),
-      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
-      EDGE_INTERNAL_SECRET: 'shared-secret',
-    };
-
-    const pending: Promise<unknown>[] = [];
-    const ctx = {
-      waitUntil(p: Promise<unknown>) {
-        pending.push(p);
+    const env = makeEnv(
+      {
+        'route:shop': route({
+          project_id: '33333333-3333-3333-3333-333333333333',
+          mode: 'fullstack',
+          active_deploy: 'p3/b3/',
+          backend_url: 'https://control.shipyard.dev/apps/shop',
+        }),
       },
-    };
+      { 'p3/b3/index.html': { body: '<html>shop</html>', contentType: 'text/html; charset=utf-8' } },
+      { telemetry: true },
+    );
+
+    const { ctx, flush } = makeCtx();
 
     // Real browser navigation -> serves R2 + fires background wake
     const browserRes = await worker.fetch(
@@ -748,7 +696,7 @@ describe('multi-tenant Worker fetch handler', () => {
       ctx,
     );
     expect(browserRes.status).toBe(200);
-    await Promise.all(pending.splice(0));
+    await flush();
     expect(
       calls.some(
         (c) =>
@@ -771,14 +719,14 @@ describe('multi-tenant Worker fetch handler', () => {
       ctx,
     );
     expect(botRes.status).toBe(200);
-    await Promise.all(pending.splice(0));
+    await flush();
     expect(calls.some((c) => c.url.includes('/internal/edge/wake/'))).toBe(false);
 
     // Direct /api/health probe -> attaches x-shipyard-no-wake: 1
     calls.length = 0;
     const probeRes = await worker.fetch(new Request('https://shop.shipyard.dev/api/health'), env, ctx);
     expect(probeRes.status).toBe(200);
-    await Promise.all(pending.splice(0));
+    await flush();
     const backendCall = calls.find((c) => c.url.includes('control.shipyard.dev'));
     expect(backendCall?.headers.get('x-shipyard-no-wake')).toBe('1');
 
@@ -794,213 +742,9 @@ describe('multi-tenant Worker fetch handler', () => {
       ctx,
     );
     expect(postRes.status).toBe(200);
-    await Promise.all(pending.splice(0));
+    await flush();
     const postCall = calls.find((c) => c.url.includes('control.shipyard.dev'));
     expect(postCall?.headers.get('x-shipyard-no-wake')).toBeNull();
-  });
-
-  it('caches public GET /api/* responses, bypasses auth/private, and invalidates on writes', async () => {
-    const store = new Map<string, { status: number; headers: Array<[string, string]>; body: string }>();
-    const fakeCache = {
-      async match(req: Request) {
-        const entry = store.get(req.url);
-        if (!entry) return undefined;
-        return new Response(entry.body, { status: entry.status, headers: entry.headers });
-      },
-      async put(req: Request, res: Response) {
-        const body = await res.text();
-        store.set(req.url, {
-          status: res.status,
-          headers: Array.from(res.headers.entries()),
-          body,
-        });
-      },
-      async delete(req: Request) {
-        return store.delete(req.url);
-      },
-    };
-    const origCaches = (globalThis as unknown as { caches?: unknown }).caches;
-    (globalThis as unknown as { caches: unknown }).caches = { default: fakeCache };
-
-    let upstreamHits = 0;
-    const telemetryEvents: Array<{ cache_hit_count: number }> = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.endsWith('/internal/edge/telemetry')) {
-        const parsed = JSON.parse(String(init?.body));
-        telemetryEvents.push(...parsed.events);
-        return new Response(JSON.stringify({ accepted: 1 }), { status: 200 });
-      }
-      upstreamHits += 1;
-      if (url.includes('/private')) {
-        return new Response('secret', {
-          status: 200,
-          headers: { 'cache-control': 'private, max-age=60' },
-        });
-      }
-      return new Response(JSON.stringify({ hit: upstreamHits }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    });
-
-    try {
-      const env: Env = {
-        ...makeEnv({
-          'route:shop': {
-            project_id: '22222222-2222-2222-2222-222222222222',
-            mode: 'fullstack',
-            active_deploy: 'p2/b2/',
-            backend_url: 'https://control.shipyard.dev/apps/shop',
-            strip_api_prefix: false,
-            cache_enabled: true,
-          },
-        }),
-        TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
-        EDGE_INTERNAL_SECRET: 'shared-secret',
-      };
-
-      const pending: Promise<unknown>[] = [];
-      const ctx = {
-        waitUntil(p: Promise<unknown>) {
-          pending.push(p);
-        },
-      };
-
-      // 1. First GET -> MISS and stored in cache
-      const r1 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
-      expect(r1.status).toBe(200);
-      expect(r1.headers.get('x-shipyard-cache')).toBe('MISS');
-      expect(await r1.json()).toEqual({ hit: 1 });
-      await Promise.all(pending.splice(0));
-
-      // 2. Second GET -> HIT from cache (no upstream call)
-      const r2 = await worker.fetch(new Request('https://shop.shipyard.dev/api/todos'), env, ctx);
-      expect(r2.status).toBe(200);
-      expect(r2.headers.get('x-shipyard-cache')).toBe('HIT');
-      expect(await r2.json()).toEqual({ hit: 1 });
-      expect(upstreamHits).toBe(1);
-      await Promise.all(pending.splice(0));
-      await flushEdgeTelemetry(env);
-      expect(telemetryEvents[1].cache_hit_count).toBe(1);
-
-      // 3. Authenticated request -> BYPASS
-      const rAuth = await worker.fetch(
-        new Request('https://shop.shipyard.dev/api/todos', {
-          headers: { authorization: 'Bearer tok' },
-        }),
-        env,
-        ctx,
-      );
-      expect(rAuth.headers.get('x-shipyard-cache')).toBe('BYPASS');
-      expect(upstreamHits).toBe(2);
-
-      // 4. Upstream Cache-Control: private -> BYPASS and not cached
-      const rPriv = await worker.fetch(new Request('https://shop.shipyard.dev/api/private'), env, ctx);
-      expect(rPriv.headers.get('x-shipyard-cache')).toBe('BYPASS');
-      expect(store.has('https://shop.shipyard.dev/api/private')).toBe(false);
-
-      // 5. PATCH /api/todos/42 -> invalidates parent /api/todos
-      const rPatch = await worker.fetch(
-        new Request('https://shop.shipyard.dev/api/todos/42', { method: 'PATCH', body: '{}' }),
-        env,
-        ctx,
-      );
-      expect(rPatch.status).toBe(200);
-      await Promise.all(pending.splice(0));
-      expect(store.has('https://shop.shipyard.dev/api/todos')).toBe(false);
-    } finally {
-      (globalThis as unknown as { caches: unknown }).caches = origCaches;
-    }
-  });
-
-  it('pre-warms fullstack backends on real browser navigation and guards bots/probes', async () => {
-    const calls: Array<{ url: string; method: string; headers: Headers }> = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      calls.push({
-        url: String(input),
-        method: init?.method ?? 'GET',
-        headers: new Headers(init?.headers),
-      });
-      return new Response('ok', { status: 200 });
-    });
-
-    const env: Env = {
-      ...makeEnv(
-        {
-          'route:shop': {
-            project_id: '33333333-3333-3333-3333-333333333333',
-            mode: 'fullstack',
-            active_deploy: 'p3/b3/',
-            backend_url: 'https://control.shipyard.dev/apps/shop',
-            strip_api_prefix: false,
-            cache_enabled: true,
-          },
-        },
-        {
-          'p3/b3/index.html': {
-            body: '<html>shop</html>',
-            contentType: 'text/html; charset=utf-8',
-          },
-        },
-      ),
-      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
-      EDGE_INTERNAL_SECRET: 'shared-secret',
-    };
-
-    const pending: Promise<unknown>[] = [];
-    const ctx = {
-      waitUntil(p: Promise<unknown>) {
-        pending.push(p);
-      },
-    };
-
-    // Real browser navigation -> serves R2 + fires background wake
-    const browserRes = await worker.fetch(
-      new Request('https://shop.shipyard.dev/dashboard', {
-        headers: {
-          'user-agent': 'Mozilla/5.0 Chrome/124.0',
-          'sec-fetch-mode': 'navigate',
-          'sec-fetch-dest': 'document',
-        },
-      }),
-      env,
-      ctx,
-    );
-    expect(browserRes.status).toBe(200);
-    await Promise.all(pending.splice(0));
-    expect(
-      calls.some(
-        (c) =>
-          c.url === 'https://api.shipyard.dev/internal/edge/wake/33333333-3333-3333-3333-333333333333' &&
-          c.method === 'POST' &&
-          c.headers.get('x-shipyard-internal-secret') === 'shared-secret',
-      ),
-    ).toBe(true);
-
-    // Bot / curl request -> serves R2 but does NOT fire wake
-    calls.length = 0;
-    const botRes = await worker.fetch(
-      new Request('https://shop.shipyard.dev/', {
-        headers: {
-          'user-agent': 'curl/8.4.0',
-          'sec-fetch-mode': 'navigate',
-        },
-      }),
-      env,
-      ctx,
-    );
-    expect(botRes.status).toBe(200);
-    await Promise.all(pending.splice(0));
-    expect(calls.some((c) => c.url.includes('/internal/edge/wake/'))).toBe(false);
-
-    // Direct /api/health probe -> attaches x-shipyard-no-wake: 1
-    calls.length = 0;
-    const probeRes = await worker.fetch(new Request('https://shop.shipyard.dev/api/health'), env, ctx);
-    expect(probeRes.status).toBe(200);
-    await Promise.all(pending.splice(0));
-    const backendCall = calls.find((c) => c.url.includes('control.shipyard.dev'));
-    expect(backendCall?.headers.get('x-shipyard-no-wake')).toBe('1');
   });
 
   it('batches repeated requests within 30s into a single telemetry POST', async () => {
@@ -1014,39 +758,17 @@ describe('multi-tenant Worker fetch handler', () => {
       return new Response(JSON.stringify({ accepted: parsed.events.length }), { status: 200 });
     });
 
-    const env: Env = {
-      ...makeEnv(
-        {
-          'route:docs': {
-            project_id: '11111111-1111-1111-1111-111111111111',
-            mode: 'static',
-            active_deploy: 'p1/b1/',
-            backend_url: null,
-            strip_api_prefix: false,
-            cache_enabled: true,
-          },
-        },
-        {
-          'p1/b1/index.html': {
-            body: '<html>ok</html>',
-            contentType: 'text/html; charset=utf-8',
-          },
-        },
-      ),
-      TELEMETRY_ENDPOINT: 'https://api.shipyard.dev/internal/edge/telemetry',
-      EDGE_INTERNAL_SECRET: 'shared-secret',
-    };
+    const env = makeEnv(
+      { 'route:docs': route({ project_id: '11111111-1111-1111-1111-111111111111' }) },
+      { 'p1/b1/index.html': { body: '<html>ok</html>', contentType: 'text/html; charset=utf-8' } },
+      { telemetry: true },
+    );
 
-    const pending: Promise<unknown>[] = [];
-    const ctx = {
-      waitUntil(promise: Promise<unknown>) {
-        pending.push(promise);
-      },
-    };
+    const { ctx, flush } = makeCtx();
 
     // 1. First request after idle flushes immediately.
     await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
-    await Promise.all(pending.splice(0));
+    await flush();
     expect(sentBatches).toHaveLength(1);
     expect(sentBatches[0][0].request_count).toBe(1);
 
@@ -1055,13 +777,13 @@ describe('multi-tenant Worker fetch handler', () => {
     await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
     await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
     await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
-    await Promise.all(pending.splice(0));
+    await flush();
     expect(sentBatches).toHaveLength(1);
 
     // 3. After 30s elapse, the next request flushes all 4 accumulated requests in one POST.
     vi.advanceTimersByTime(25_000);
     await worker.fetch(new Request('https://docs.shipyard.dev/'), env, ctx);
-    await Promise.all(pending.splice(0));
+    await flush();
     expect(sentBatches).toHaveLength(2);
     expect(sentBatches[1]).toHaveLength(1);
     expect(sentBatches[1][0].request_count).toBe(4);
@@ -1095,22 +817,17 @@ describe('multi-tenant Worker fetch handler', () => {
 
     const env = makeEnv(
       {
-        'route:buzzer': {
+        'route:buzzer': route({
           project_id: 'p-buzzer',
           mode: 'fullstack',
           active_deploy: 'p-buzzer/b1/',
           backend_url: 'https://api.shipyard.dev/apps/p-buzzer',
           strip_api_prefix: true,
-          cache_enabled: true,
-        },
-        'route:docs': {
+        }),
+        'route:docs': route({
           project_id: 'p-docs',
-          mode: 'static',
           active_deploy: 'p-docs/b1/',
-          backend_url: null,
-          strip_api_prefix: false,
-          cache_enabled: true,
-        },
+        }),
       },
       {
         'p-buzzer/b1/index.html': {

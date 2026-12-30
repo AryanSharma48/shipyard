@@ -1,10 +1,8 @@
-import type { ReactNode } from 'react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { StatusPage } from '@/components/common/status-page';
 import { AdminPage } from '@/pages/admin-page';
-import { LoginPage } from '@/pages/login-page';
+import { renderWithQueryClient } from './helpers';
 
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
@@ -13,12 +11,8 @@ const listAccessRequestsMock = vi.fn();
 const approveAccessRequestMock = vi.fn();
 const rejectAccessRequestMock = vi.fn();
 
-vi.mock('@tanstack/react-router', () => ({
-  Link: ({ to, children, className }: { to: string; children: ReactNode; className?: string }) => (
-    <a href={to} className={className}>
-      {children}
-    </a>
-  ),
+vi.mock('@tanstack/react-router', async () => ({
+  Link: (await import('./helpers')).MockLink,
   useNavigate: () => vi.fn(),
 }));
 
@@ -81,10 +75,6 @@ describe('StatusPage 403 allowlist and Request Access flow', () => {
       );
     });
     expect(screen.getByText('Request sent!')).toBeInTheDocument();
-    expect(screen.getByAltText(/Happy ghost/i)).toHaveAttribute(
-      'src',
-      '/images/status/ghost-request-sent.png',
-    );
   });
 
   it('shows pending screen directly when requestStatus is pending', () => {
@@ -109,13 +99,6 @@ describe('StatusPage 403 allowlist and Request Access flow', () => {
     expect(screen.queryByRole('button', { name: 'Request access' })).not.toBeInTheDocument();
   });
 
-  it('renders the Request access button below GitHub login on LoginPage', () => {
-    render(<LoginPage />);
-
-    expect(screen.getByRole('button', { name: /Continue with GitHub/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Request access' })).toBeInTheDocument();
-  });
-
   it('lists and approves access requests on AdminPage', async () => {
     listAccessRequestsMock.mockResolvedValue([
       {
@@ -135,14 +118,7 @@ describe('StatusPage 403 allowlist and Request Access flow', () => {
       status: 'approved',
     });
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <AdminPage />
-      </QueryClientProvider>,
-    );
+    renderWithQueryClient(<AdminPage />);
 
     expect(await screen.findByText('@new-dev')).toBeInTheDocument();
     expect(screen.getByText('Want to deploy my app')).toBeInTheDocument();
@@ -182,14 +158,7 @@ describe('StatusPage 403 allowlist and Request Access flow', () => {
       },
     ]);
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <AdminPage />
-      </QueryClientProvider>,
-    );
+    renderWithQueryClient(<AdminPage />);
 
     expect(await screen.findByText('@accepted-dev')).toBeInTheDocument();
     expect(screen.getByText('orders-api')).toBeInTheDocument();

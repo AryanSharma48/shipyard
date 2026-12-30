@@ -1,41 +1,36 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NewProjectPage } from '@/pages/new-project-page';
-import { api, type Build, type Deployment, type Project, type RepoInspection } from '@/services/api';
+import { api } from '@/services/api';
+import {
+  makeBuild,
+  makeDeployment,
+  makeInspection,
+  makeProject,
+  mockGithubInstallation,
+  renderWithQueryClient,
+} from './helpers';
 
-vi.mock('@tanstack/react-router', () => ({
-  Link: ({
-    to,
-    params,
-    children,
-    className,
-  }: {
-    to: string;
-    params?: Record<string, string>;
-    children: ReactNode;
-    className?: string;
-  }) => {
-    const href = params
-      ? Object.entries(params).reduce((acc, [k, v]) => acc.replace(`$${k}`, v), to)
-      : to;
-    return (
-      <a href={href} className={className}>
-        {children}
-      </a>
-    );
-  },
+vi.mock('@tanstack/react-router', async () => ({
+  Link: (await import('./helpers')).MockLink,
 }));
 
-const MOCK_INSPECTION: RepoInspection = {
-  repo_url: 'https://github.com/acme/monorepo',
-  branch: 'main',
-  root_has_dockerfile: false,
-  root_lockfiles: [],
-  root_deployable: false,
-  needs_root_dir_selection: true,
+const INSTALLED_MONOREPO = {
+  configured: true,
+  installed: true,
+  installation_id: 99,
+  repositories: [
+    {
+      full_name: 'acme/monorepo',
+      html_url: 'https://github.com/acme/monorepo',
+      default_branch: 'main',
+      private: false,
+    },
+  ],
+};
+
+const MOCK_INSPECTION = makeInspection({
   suggested_root_dir: 'apps/api',
   directories: [
     {
@@ -55,67 +50,32 @@ const MOCK_INSPECTION: RepoInspection = {
       deployable: true,
     },
   ],
-};
+});
 
-const MOCK_PROJECT: Project = {
+const MOCK_PROJECT = makeProject({
   id: 'proj-42',
   name: 'monorepo',
   repo_url: 'https://github.com/acme/monorepo',
-  default_branch: 'main',
   root_dir: 'apps/api',
-  owner_username: 'acme',
-  created_at: '2026-01-01T00:00:00Z',
-  updated_at: '2026-01-01T00:00:00Z',
-};
+});
 
-const MOCK_BUILD_BUILDING: Build = {
-  id: 'build-1',
+const MOCK_BUILD_BUILDING = makeBuild({
   project_id: 'proj-42',
-  commit_sha: 'abcdef1234567',
-  branch: 'main',
   status: 'building',
-  image_digest: null,
-  created_at: '2026-01-01T00:00:00Z',
   started_at: '2026-01-01T00:00:01Z',
-  finished_at: null,
-  failure_reason: null,
-};
+});
 
-const MOCK_BUILD_SUCCEEDED: Build = {
+const MOCK_BUILD_SUCCEEDED = makeBuild({
   ...MOCK_BUILD_BUILDING,
   status: 'succeeded',
   image_digest: 'sha256:deadbeef',
   finished_at: '2026-01-01T00:01:00Z',
-};
+});
 
-const MOCK_DEPLOY_HEALTHY: Deployment = {
-  id: 'dep-1',
+const MOCK_DEPLOY_HEALTHY = makeDeployment({
   project_id: 'proj-42',
-  build_id: 'build-1',
-  environment: 'production',
-  target_type: 'ecs',
-  commit_sha: 'abcdef1234567',
-  status: 'healthy',
   target_url: 'https://monorepo.shipyard.app/',
-  created_at: '2026-01-01T00:01:01Z',
-  started_at: '2026-01-01T00:01:02Z',
-  finished_at: '2026-01-01T00:01:30Z',
-  failure_reason: null,
-};
-
-function renderNewProjectPage() {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  return {
-    queryClient,
-    ...render(
-      <QueryClientProvider client={queryClient}>
-        <NewProjectPage />
-      </QueryClientProvider>,
-    ),
-  };
-}
+});
 
 describe('NewProjectPage onboarding flow', () => {
   beforeEach(() => {
@@ -125,23 +85,10 @@ describe('NewProjectPage onboarding flow', () => {
 
   it('auto-inspects when a GitHub repo is selected and has no manual Inspect button', async () => {
     const user = userEvent.setup();
-
-    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
-      configured: true,
-      installed: true,
-      installation_id: 99,
-      repositories: [
-        {
-          full_name: 'acme/monorepo',
-          html_url: 'https://github.com/acme/monorepo',
-          default_branch: 'main',
-          private: false,
-        },
-      ],
-    });
+    mockGithubInstallation(INSTALLED_MONOREPO);
     const inspectSpy = vi.spyOn(api, 'inspectRepo').mockResolvedValue(MOCK_INSPECTION);
 
-    renderNewProjectPage();
+    renderWithQueryClient(<NewProjectPage />);
 
     // No manual Inspect button exists
     expect(screen.queryByRole('button', { name: /^inspect$/i })).not.toBeInTheDocument();
@@ -165,19 +112,7 @@ describe('NewProjectPage onboarding flow', () => {
     const user = userEvent.setup();
     const callOrder: string[] = [];
 
-    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
-      configured: true,
-      installed: true,
-      installation_id: 99,
-      repositories: [
-        {
-          full_name: 'acme/monorepo',
-          html_url: 'https://github.com/acme/monorepo',
-          default_branch: 'main',
-          private: false,
-        },
-      ],
-    });
+    mockGithubInstallation(INSTALLED_MONOREPO);
     vi.spyOn(api, 'inspectRepo').mockResolvedValue(MOCK_INSPECTION);
     vi.spyOn(api, 'createProject').mockImplementation(async () => {
       callOrder.push('createProject');
@@ -195,7 +130,7 @@ describe('NewProjectPage onboarding flow', () => {
     const getBuildSpy = vi.spyOn(api, 'getBuild').mockResolvedValue(MOCK_BUILD_BUILDING);
     vi.spyOn(api, 'listProjectDeployments').mockResolvedValue([MOCK_DEPLOY_HEALTHY]);
 
-    const { queryClient } = renderNewProjectPage();
+    const { queryClient } = renderWithQueryClient(<NewProjectPage />);
 
     await user.click(await screen.findByRole('button', { name: /acme\/monorepo/i }));
     await screen.findByText('/apps/api');
@@ -243,27 +178,19 @@ describe('NewProjectPage onboarding flow', () => {
 
   it('auto-inspects a typed GitHub URL and shows failure state with See Logs if the build fails', async () => {
     const user = userEvent.setup();
-
-    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
-      configured: true,
-      installed: false,
-      installation_id: null,
-      repositories: [],
+    const failedBuild = makeBuild({
+      ...MOCK_BUILD_BUILDING,
+      status: 'failed',
+      failure_reason: 'Dockerfile syntax error on line 4',
     });
+
+    mockGithubInstallation({ configured: true });
     const inspectSpy = vi.spyOn(api, 'inspectRepo').mockResolvedValue(MOCK_INSPECTION);
     vi.spyOn(api, 'createProject').mockResolvedValue(MOCK_PROJECT);
-    vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue({
-      ...MOCK_BUILD_BUILDING,
-      status: 'failed',
-      failure_reason: 'Dockerfile syntax error on line 4',
-    });
-    vi.spyOn(api, 'getBuild').mockResolvedValue({
-      ...MOCK_BUILD_BUILDING,
-      status: 'failed',
-      failure_reason: 'Dockerfile syntax error on line 4',
-    });
+    vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue(failedBuild);
+    vi.spyOn(api, 'getBuild').mockResolvedValue(failedBuild);
 
-    renderNewProjectPage();
+    renderWithQueryClient(<NewProjectPage />);
 
     const repoInput = screen.getByLabelText(/github repository url/i);
     await user.type(repoInput, 'https://github.com/acme/monorepo');
@@ -294,41 +221,32 @@ describe('NewProjectPage onboarding flow', () => {
   it('disables Start Deployment when the selected root directory is not deployable', async () => {
     const user = userEvent.setup();
 
-    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
-      configured: true,
-      installed: false,
-      installation_id: null,
-      repositories: [],
-    });
-    vi.spyOn(api, 'inspectRepo').mockResolvedValue({
-      repo_url: 'https://github.com/acme/fullstack',
-      branch: 'main',
-      root_has_dockerfile: false,
-      root_lockfiles: [],
-      root_deployable: false,
-      needs_root_dir_selection: true,
-      suggested_root_dir: null,
-      directories: [
-        {
-          path: 'frontend',
-          runtime: 'node',
-          has_dockerfile: false,
-          lockfiles: ['package-lock.json'],
-          manifests: ['package.json'],
-          deployable: true,
-        },
-        {
-          path: 'backend',
-          runtime: 'python',
-          has_dockerfile: false,
-          lockfiles: [],
-          manifests: ['requirements.txt'],
-          deployable: true,
-        },
-      ],
-    });
+    mockGithubInstallation({ configured: true });
+    vi.spyOn(api, 'inspectRepo').mockResolvedValue(
+      makeInspection({
+        repo_url: 'https://github.com/acme/fullstack',
+        directories: [
+          {
+            path: 'frontend',
+            runtime: 'node',
+            has_dockerfile: false,
+            lockfiles: ['package-lock.json'],
+            manifests: ['package.json'],
+            deployable: true,
+          },
+          {
+            path: 'backend',
+            runtime: 'python',
+            has_dockerfile: false,
+            lockfiles: [],
+            manifests: ['requirements.txt'],
+            deployable: true,
+          },
+        ],
+      }),
+    );
 
-    renderNewProjectPage();
+    renderWithQueryClient(<NewProjectPage />);
 
     await user.type(
       screen.getByLabelText(/github repository url/i),
@@ -354,26 +272,14 @@ describe('NewProjectPage onboarding flow', () => {
     const user = userEvent.setup();
     window.history.replaceState({}, '', '/projects/new?evals=1');
 
-    vi.spyOn(api, 'getGithubInstallation').mockResolvedValue({
-      configured: true,
-      installed: true,
-      installation_id: 99,
-      repositories: [
-        {
-          full_name: 'acme/monorepo',
-          html_url: 'https://github.com/acme/monorepo',
-          default_branch: 'main',
-          private: false,
-        },
-      ],
-    });
+    mockGithubInstallation(INSTALLED_MONOREPO);
     vi.spyOn(api, 'inspectRepo').mockResolvedValue(MOCK_INSPECTION);
     const createSpy = vi.spyOn(api, 'createProject').mockResolvedValue(MOCK_PROJECT);
     vi.spyOn(api, 'triggerProjectBuild').mockResolvedValue(MOCK_BUILD_BUILDING);
     vi.spyOn(api, 'getBuild').mockResolvedValue(MOCK_BUILD_BUILDING);
     vi.spyOn(api, 'listProjectDeployments').mockResolvedValue([MOCK_DEPLOY_HEALTHY]);
 
-    renderNewProjectPage();
+    renderWithQueryClient(<NewProjectPage />);
 
     await user.click(await screen.findByRole('button', { name: /acme\/monorepo/i }));
     await screen.findByText('/apps/api');

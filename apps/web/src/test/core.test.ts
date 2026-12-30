@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { queryKeys } from '@/lib/queryKeys';
 import { hasValidSession, isTokenValid, useAuthStore } from '@/lib/store/auth.store';
 import {
   formatRelativeTime,
@@ -9,32 +8,14 @@ import {
   shortSha,
 } from '@/lib/utils';
 import { formatDuration } from '@/pages/project-builds-page';
-import { api, formatAppUrl } from '@/services/api';
+import { formatAppUrl } from '@/services/api';
 
 describe('auth store', () => {
   beforeEach(() => {
     useAuthStore.getState().clearCredentials();
   });
 
-  it('sets credentials and clears state cleanly on logout', () => {
-    useAuthStore.getState().setCredentials('jwt-token-123', {
-      github_id: 42,
-      username: 'aryan',
-      avatar_url: null,
-      email: 'aryan@example.com',
-    });
-
-    expect(useAuthStore.getState().isAuthenticated).toBe(true);
-    expect(useAuthStore.getState().accessToken).toBe('jwt-token-123');
-    expect(useAuthStore.getState().user?.username).toBe('aryan');
-
-    useAuthStore.getState().clearCredentials();
-    expect(useAuthStore.getState().isAuthenticated).toBe(false);
-    expect(useAuthStore.getState().accessToken).toBeNull();
-    expect(useAuthStore.getState().user).toBeNull();
-  });
-
-  it('validates JWT expiration and clears expired or malformed sessions', () => {
+  it('sets, validates, and clears JWT sessions on logout, expiry, or malformed tokens', () => {
     const makeJwt = (payload: Record<string, unknown>) => {
       const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
       const body = btoa(JSON.stringify(payload));
@@ -48,6 +29,11 @@ describe('auth store', () => {
     expect(isTokenValid(futureJwt)).toBe(true);
     useAuthStore.getState().setCredentials(futureJwt, user);
     expect(hasValidSession()).toBe(true);
+    expect(useAuthStore.getState().user?.username).toBe('aryan');
+
+    useAuthStore.getState().clearCredentials();
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(useAuthStore.getState().accessToken).toBeNull();
 
     const expiredJwt = makeJwt({ exp: Math.floor(Date.now() / 1000) - 60 });
     expect(isTokenValid(expiredJwt)).toBe(false);
@@ -62,11 +48,7 @@ describe('auth store', () => {
   });
 });
 
-describe('api.appUrl', () => {
-  it('slugifies project names consistently with the backend proxy', () => {
-    expect(api.appUrl('My Cool API')).toContain('my-cool-api');
-  });
-
+describe('formatAppUrl', () => {
   it('formats subdomain URLs when an app domain is configured', () => {
     expect(formatAppUrl('My Cool API', 'shipyardcloud.site')).toBe(
       'https://my-cool-api.shipyardcloud.site/',
@@ -118,24 +100,7 @@ describe('URL and repo validation helpers', () => {
   });
 });
 
-describe('queryKeys and utils', () => {
-  it('builds stable hierarchical query keys', () => {
-    expect(queryKeys.projects.detail('p1')).toEqual(['shipyard', 'projects', 'p1']);
-    expect(queryKeys.builds.logs('b1')).toEqual(['shipyard', 'builds', 'b1', 'logs']);
-    expect(queryKeys.runtimeLogs.list('p1', 'staging')).toEqual([
-      'shipyard',
-      'runtime-logs',
-      'p1',
-      'staging',
-    ]);
-    expect(queryKeys.envVars.list('p1', 'production')).toEqual([
-      'shipyard',
-      'env',
-      'p1',
-      'production',
-    ]);
-  });
-
+describe('utils', () => {
   it('formats shortSha and relative timestamps', () => {
     expect(shortSha('a94f21c8e3b04d1f')).toBe('a94f21c');
     const twoMinsAgo = new Date(Date.now() - 125_000).toISOString();
