@@ -200,7 +200,7 @@ export function HomePage() {
 
   // Rotating hero headline
   useEffect(() => {
-    const id = window.setInterval(() => setHeroIdx((i) => (i + 1) % HERO_TARGETS.length), 4200);
+    const id = window.setInterval(() => setHeroIdx((i) => (i + 1) % HERO_TARGETS.length), 3300);
     return () => window.clearInterval(id);
   }, []);
 
@@ -440,7 +440,7 @@ export function HomePage() {
           <div className="rd-steps-grid">
             {STEPS.map((s, i) => (
               <div key={s.title} className="rd-step rd-rv" style={{ transitionDelay: `${i * 110}ms` }}>
-                <span className="rd-step-num">{i + 1}</span>
+                <span className="rd-step-num" aria-hidden="true" />
                 <h3>{s.title}</h3>
                 <p>{s.body}</p>
                 <div className="rd-step-art" aria-hidden="true">
@@ -476,7 +476,7 @@ export function HomePage() {
         {/* Whatever your stack */}
         <section className="rd-stack rd-rv">
           <div className="rd-stack-copy">
-            <h2 className="rd-h2 rd-h2--sm">Static, backend or full-stack, it ships the same way</h2>
+            <h2 className="rd-h2 rd-h2--sm">Static, backend or full-stack, it ships <span className="rd-hue">the same way</span></h2>
             <a href="#architecture" className="rd-btn rd-btn--solid" onClick={(e) => handleAnchorClick(e, '#architecture')}>
               View platform <ArrowRight size={12} />
             </a>
