@@ -1,627 +1,593 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from '@tanstack/react-router';
+import { Link } from '@tanstack/react-router';
 import Lenis from 'lenis';
 import 'lenis/dist/lenis.css';
 import {
   Activity,
+  ArrowRight,
   Box,
+  Boxes,
+  Braces,
+  Check,
+  ChevronDown,
+  Cloud,
+  Container,
   Cpu,
+  Database,
   FileCode2,
   GitBranch,
+  Globe,
+  HardDrive,
   KeyRound,
   Layers,
   Lock,
+  Network,
   Radio,
   RotateCcw,
   ScrollText,
   Server,
   ShieldCheck,
   Terminal,
+  Webhook,
   Workflow,
   Zap,
   type LucideIcon,
 } from 'lucide-react';
 import { ShipyardLogo } from '@/components/common/shipyard-logo';
-import { SKY_TEAR_ASSETS } from '@/components/landing/sky-tear-assets';
-import { SkyTearCanvas } from '@/components/landing/sky-tear-canvas';
 import { STACK_LOGOS, StackLogoLockup } from '@/components/landing/stack-logos';
+import { ShowcaseArt } from '@/components/landing/showcase-art';
 import { useAuthStore } from '@/lib/store/auth.store';
-import { parseRepoInput, type ParsedRepo } from '@/lib/utils';
 import './home-page.css';
 
-interface FeatureItem {
-  label: string;
-  description: string;
-  icon: LucideIcon;
-}
+const HERO_TARGETS = ['static frontends', 'backend APIs', 'full-stack apps', 'AI backends'] as const;
 
-interface FeatureTab {
-  id: string;
-  label: string;
-  heading: string;
-  paragraph: string;
-  items: readonly [FeatureItem, FeatureItem, FeatureItem, FeatureItem];
-}
+const HERO_LOGS: readonly (readonly string[])[] = [
+  [
+    '==> Build output detected: dist/ (412 files)',
+    '==> Uploading to Cloudflare R2',
+    '==> Edge route updated in Workers KV',
+    '==> Frontend live, served 24/7',
+  ],
+  [
+    '==> Detected Node runtime in backend/',
+    '==> Building image in AWS CodeBuild',
+    '==> Pushed sha256 digest to ECR',
+    '==> ECS Fargate Spot healthy, traffic promoted',
+  ],
+  [
+    '==> Frontend: static build to R2',
+    '==> Backend: container build to ECR',
+    '==> Routing /api/* to Fargate, / to R2',
+    '==> One domain live, zero CORS setup',
+  ],
+  [
+    '==> Found shipyard.eval.json (12 cases)',
+    '==> LLM judge + RAG groundedness: 12/12 passed',
+    '==> Eval gate passed, KV flips traffic',
+    '==> Candidate promoted to live',
+  ],
+];
 
-const FEATURE_TABS: readonly FeatureTab[] = [
+const TILES: readonly { name: string; kind: string; icon: LucideIcon }[] = [
+  { name: 'Frontend', kind: 'Static on R2', icon: Globe },
+  { name: 'Backend', kind: 'Fargate Spot', icon: Server },
+  { name: 'Edge cache', kind: 'Cloudflare', icon: Zap },
+  { name: 'GitHub App', kind: 'Auto deploys', icon: GitBranch },
+  { name: 'Build', kind: 'CodeBuild + ECR', icon: Container },
+  { name: 'Eval gate', kind: 'LLM judge', icon: ShieldCheck },
+  { name: 'Env vars', kind: 'Per environment', icon: KeyRound },
+  { name: 'Logs', kind: 'CloudWatch', icon: ScrollText },
+  { name: 'Rollback', kind: 'Health-gated', icon: RotateCcw },
+];
+
+const MEGA_MENU: readonly { title: string; links: readonly [string, string][] }[] = [
   {
-    id: 'builds',
-    label: 'Builds',
-    heading: 'Zero-config container builds',
-    paragraph:
-      'Push to GitHub and Shipyard inspects your root or monorepo directory, synthesizing hardened containers inside isolated AWS CodeBuild.',
-    items: [
-      { label: 'CodeBuild', description: 'Isolated container builds', icon: Box },
-      { label: 'Node & Python', description: 'Auto-detected runtimes', icon: Cpu },
-      { label: 'Dockerfile', description: 'Custom repo passthrough', icon: FileCode2 },
-      { label: 'ECR Digests', description: 'Immutable sha256 images', icon: Layers },
+    title: 'Host',
+    links: [
+      ['Static frontends', 'Served from Cloudflare R2, 24/7'],
+      ['Backend services', 'Containers on Fargate Spot'],
+      ['Full-stack apps', 'One domain, / to R2, /api to Fargate'],
     ],
   },
   {
-    id: 'rollouts',
-    label: 'Rollouts',
-    heading: 'Health-gated automatic rollbacks',
-    paragraph:
-      'Every container task passes HTTP health verification before promotion, automatically restoring the last healthy revision on failure.',
-    items: [
-      { label: 'Health Gates', description: 'Verified before promotion', icon: ShieldCheck },
-      { label: 'Auto Rollback', description: 'Restores prior revision', icon: RotateCcw },
-      { label: 'Compute Runtime', description: 'Serverless containers', icon: Server },
-      { label: 'State Machine', description: 'Durable release history', icon: Workflow },
+    title: 'Ship',
+    links: [
+      ['GitHub App', 'Deploy on push, private repos too'],
+      ['Monorepo detection', 'Pick frontend and backend dirs'],
+      ['Eval-gated rollouts', 'Failing evals never get traffic'],
     ],
   },
   {
-    id: 'proxy',
-    label: 'Proxy',
-    heading: 'Idle scale-to-zero and instant wake',
-    paragraph:
-      'Inactive services scale down to zero containers after 15 minutes and wake seamlessly on the next incoming HTTP request.',
-    items: [
-      { label: 'Wake Proxy', description: 'Routes /apps/<project>/', icon: Zap },
-      { label: 'Idle Reaper', description: '15-min scale-to-zero', icon: Activity },
-      { label: 'SQS & DLQ', description: 'Crash-safe job queue', icon: Radio },
-      { label: 'Webhook Guard', description: 'HMAC-SHA256 verified', icon: GitBranch },
+    title: 'Run',
+    links: [
+      ['Scale to zero', 'Wake on first request'],
+      ['Edge cache', 'Cache GET /api/* at the edge'],
+      ['Auto rollback', 'Restore last healthy deploy'],
     ],
   },
   {
-    id: 'secrets',
-    label: 'Secrets',
-    heading: 'Scoped runtime secrets and logs',
-    paragraph:
-      'Environment variables stay redacted on read, inject only into the target container, and pair PostgreSQL build logs with CloudWatch.',
-    items: [
-      { label: 'Env Isolation', description: 'Redacted on API read', icon: KeyRound },
-      { label: 'Build Logs', description: 'Persisted in PostgreSQL', icon: ScrollText },
-      { label: 'CloudWatch', description: 'Live container stdout', icon: Terminal },
-      { label: 'Tag Guard', description: 'Protected active images', icon: Lock },
+    title: 'Observe',
+    links: [
+      ['Build and runtime logs', 'Postgres plus CloudWatch'],
+      ['Usage and traffic', 'Fargate hours, cache hit rate'],
+      ['Access requests', 'Approve who can deploy'],
     ],
   },
 ];
 
+const STEPS = [
+  {
+    title: 'Install the GitHub App',
+    body: 'Sign in, grant access to the repos you want, and import a frontend, backend or monorepo.',
+  },
+  {
+    title: 'Push your code',
+    body: 'Every push triggers a signed webhook. Shipyard detects your runtime, builds and deploys it.',
+  },
+  {
+    title: 'Shipyard does the rest',
+    body: 'Edge routing, health checks, rollbacks, scale-to-zero and logs. All handled.',
+  },
+] as const;
+
+const STACK_ICONS: readonly LucideIcon[] = [
+  Braces, Container, FileCode2, Cloud, GitBranch, Database, Terminal, Boxes, Webhook, Cpu,
+  Server, Globe, Layers, Box, Zap, Network, HardDrive, Radio,
+];
+
+const SHOWCASE: readonly {
+  title: string;
+  body: string;
+  cta: string;
+  art: 'route' | 'eval' | 'cache' | 'scale';
+}[] = [
+  {
+    title: 'Full-stack apps under one domain',
+    body: 'Cloudflare serves your SPA from R2 around the clock and proxies /api/* straight to your Fargate backend. No CORS setup, and the backend is pre-warmed on page load.',
+    cta: 'Full-stack docs',
+    art: 'route',
+  },
+  {
+    title: 'Eval-gated rollouts for AI backends',
+    body: 'Add shipyard.eval.json to your repo. LLM-as-a-judge rubrics and RAG groundedness checks run before promotion, so failing evals never get traffic.',
+    cta: 'Eval docs',
+    art: 'eval',
+  },
+  {
+    title: 'Edge cache that saves compute hours',
+    body: 'Unauthenticated GET /api/* responses are cached at the Cloudflare edge, cutting latency and Fargate seconds. Watch hit rate and error rate on your dashboard.',
+    cta: 'Edge docs',
+    art: 'cache',
+  },
+  {
+    title: 'Scale to zero, wake on request',
+    body: 'Idle backends stop paying for compute and wake on the next request. Track monthly Fargate hours, wake counts and active tasks per user.',
+    cta: 'Usage docs',
+    art: 'scale',
+  },
+];
+
+const BUILDER_FEATURES: readonly { title: string; body: string; icon: LucideIcon; badge?: string }[] = [
+  { title: 'Three project modes', body: 'Static, backend or full-stack. Pick one per project and Shipyard wires the right pipeline.', icon: Layers },
+  { title: 'Monorepo aware', body: 'Inspect a repo, auto-suggest frontend and backend directories, or point at two separate repos.', icon: Boxes },
+  { title: 'Zero-config builds', body: 'Node and Python detected automatically, or bring your own Dockerfile. Built in AWS CodeBuild.', icon: Container },
+  { title: 'Immutable images', body: 'Every backend build lands in ECR as a sha256 digest, ready to roll forward or back.', icon: HardDrive },
+  { title: 'Subdomain per project', body: 'Each project gets its own subdomain, routed at the edge through Workers KV.', icon: Globe },
+  { title: 'Per-environment secrets', body: 'Set runtime variables per environment. They are redacted on read and injected only into your container.', icon: KeyRound },
+  { title: 'Custom API prefix', body: 'Optionally strip /api so /api/users reaches /users on your backend.', icon: Workflow },
+  { title: 'Static deploy history', body: 'Recent static releases are kept in R2 so you can always step back.', icon: GitBranch },
+];
+
+const SECURE_FEATURES: readonly { title: string; body: string; icon: LucideIcon }[] = [
+  { title: 'GitHub App access', body: 'Short-lived installation tokens, scoped to the repos you choose. Private repos work out of the box.', icon: GitBranch },
+  { title: 'Signed webhooks', body: 'Every push event is verified with HMAC-SHA256 before it can start a build.', icon: Webhook },
+  { title: 'Approved access only', body: 'GitHub sign-in with an access request queue. Admins approve who can deploy.', icon: Lock },
+  { title: 'Health-gated rollbacks', body: 'Backends are verified before promotion. A failed rollout restores the last healthy revision.', icon: RotateCcw },
+  { title: 'Eval gate', body: 'AI backends must pass their eval suite before Cloudflare shifts traffic to the new version.', icon: ShieldCheck },
+  { title: 'Usage limits', body: 'Monthly Fargate budgets per user keep surprise compute bills off the table.', icon: Activity },
+];
+
 export function HomePage() {
-  const navigate = useNavigate();
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [hintHidden, setHintHidden] = useState(false);
-
-  const [activeTab, setActiveTab] = useState(0);
-  const [displayTab, setDisplayTab] = useState(0);
-  const [isSwapping, setIsSwapping] = useState(false);
-
-  const [introRevealed, setIntroRevealed] = useState(false);
-  const [featuresRevealed, setFeaturesRevealed] = useState(false);
-  const [nightRevealed, setNightRevealed] = useState(false);
-
-  const [visualTilt, setVisualTilt] = useState({ x: 0, y: 0 });
-
-  const [repoValue, setRepoValue] = useState('');
-  const [repoSubmitted, setRepoSubmitted] = useState<ParsedRepo | null>(null);
-  const [repoError, setRepoError] = useState<string | null>(null);
-
-  const introRef = useRef<HTMLDivElement | null>(null);
-  const featuresTrackRef = useRef<HTMLElement | null>(null);
-  const featuresStickyRef = useRef<HTMLDivElement | null>(null);
-  const nightRef = useRef<HTMLElement | null>(null);
-  const swapTimerRef = useRef<number | null>(null);
-  const activeTabRef = useRef(0);
+  const [heroIdx, setHeroIdx] = useState(0);
+  const [openMenu, setOpenMenu] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const lenisRef = useRef<Lenis | null>(null);
 
-  // Scroll-triggered reveals
+  const primaryHref = isAuthenticated ? '/dashboard' : '/login';
+  const primaryLabel = isAuthenticated ? 'Open Dashboard' : 'Start for free';
+
+  // Rotating hero headline
   useEffect(() => {
-    if (typeof IntersectionObserver === 'undefined') {
-      setIntroRevealed(true);
-      setFeaturesRevealed(true);
-      setNightRevealed(true);
-      return;
-    }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          if (entry.target === introRef.current) setIntroRevealed(true);
-          if (entry.target === featuresStickyRef.current) setFeaturesRevealed(true);
-          if (entry.target === nightRef.current) setNightRevealed(true);
-          observer.unobserve(entry.target);
-        }
-      },
-      { threshold: 0.14 },
-    );
-
-    if (introRef.current) observer.observe(introRef.current);
-    if (featuresStickyRef.current) observer.observe(featuresStickyRef.current);
-    if (nightRef.current) observer.observe(nightRef.current);
-
-    return () => observer.disconnect();
+    const id = window.setInterval(() => setHeroIdx((i) => (i + 1) % HERO_TARGETS.length), 4200);
+    return () => window.clearInterval(id);
   }, []);
 
-  // Smooth blurred text swap on tab change
+  // Scroll reveals
   useEffect(() => {
-    if (activeTab === displayTab) return;
-    setIsSwapping(true);
-    if (swapTimerRef.current !== null) window.clearTimeout(swapTimerRef.current);
-    swapTimerRef.current = window.setTimeout(() => {
-      setDisplayTab(activeTab);
-      setIsSwapping(false);
-    }, 220);
+    const els = Array.from(rootRef.current?.querySelectorAll<HTMLElement>('.rd-rv') ?? []);
+    if (typeof IntersectionObserver === 'undefined') {
+      els.forEach((el) => el.classList.add('is-in'));
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          e.target.classList.add('is-in');
+          io.unobserve(e.target);
+        }
+      },
+      { threshold: 0.15 },
+    );
+    els.forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, []);
 
-    return () => {
-      if (swapTimerRef.current !== null) window.clearTimeout(swapTimerRef.current);
-    };
-  }, [activeTab, displayTab]);
-
-  // Smooth Lenis scrolling + scroll-driven sticky section locking & tab stepping
+  // Smooth scroll, and nav state
   useEffect(() => {
     const reduced =
-      typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced) return;
 
-    let rafId = 0;
-
-    const updateFromScroll = () => {
-      rafId = 0;
-      const track = featuresTrackRef.current;
-      if (!track) return;
-
-      const scrollable = track.offsetHeight - window.innerHeight;
-      if (scrollable <= 40) return;
-
-      const rect = track.getBoundingClientRect();
-      const rawProgress = -rect.top / scrollable;
-      const progress = Math.max(0, Math.min(1, rawProgress));
-
-      const scaled = progress * FEATURE_TABS.length;
-      const nextTab = Math.min(FEATURE_TABS.length - 1, Math.floor(scaled));
-
-      if (nextTab !== activeTabRef.current) {
-        activeTabRef.current = nextTab;
-        setActiveTab(nextTab);
-      }
-    };
-
-    const onScrollOrResize = () => {
-      if (!rafId) {
-        rafId = window.requestAnimationFrame(updateFromScroll);
-      }
+    const update = () => {
+      setScrolled(window.scrollY > 8);
     };
 
     let lenis: Lenis | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      lenis = new Lenis({
-        autoRaf: true,
-        lerp: 0.085,
-        wheelMultiplier: 0.9,
-        smoothWheel: true,
-        anchors: true,
-      });
+    if (!reduced && typeof ResizeObserver !== 'undefined') {
+      lenis = new Lenis({ autoRaf: true, lerp: 0.09, smoothWheel: true, anchors: true });
       lenisRef.current = lenis;
-      lenis.on('scroll', onScrollOrResize);
+      lenis.on('scroll', update);
     }
-
-    updateFromScroll();
-    window.addEventListener('scroll', onScrollOrResize, { passive: true });
-    window.addEventListener('resize', onScrollOrResize, { passive: true });
-
+    update();
+    window.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update, { passive: true });
     return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('scroll', onScrollOrResize);
-      window.removeEventListener('resize', onScrollOrResize);
-      if (lenis) {
-        lenis.destroy();
-        lenisRef.current = null;
-      }
+      window.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      lenis?.destroy();
+      lenisRef.current = null;
     };
   }, []);
 
-  const handleTabClick = (idx: number) => {
-    activeTabRef.current = idx;
-    setActiveTab(idx);
-
-    const track = featuresTrackRef.current;
-    if (!track) return;
-    const scrollable = track.offsetHeight - window.innerHeight;
-    if (scrollable > 40) {
-      const trackTopDoc = window.scrollY + track.getBoundingClientRect().top;
-      const targetY = trackTopDoc + ((idx + 0.08) / FEATURE_TABS.length) * scrollable;
-      if (lenisRef.current) {
-        lenisRef.current.scrollTo(targetY, { duration: 0.9 });
-      } else {
-        window.scrollTo?.({ top: targetY, behavior: 'smooth' });
-      }
-    }
-  };
-
   const handleAnchorClick = (e: React.MouseEvent<HTMLAnchorElement>, selector: string) => {
     e.preventDefault();
-    setMenuOpen(false);
+    setOpenMenu(false);
     const target = document.querySelector<HTMLElement>(selector);
     if (!target) return;
-    if (lenisRef.current) {
-      lenisRef.current.scrollTo(target, { duration: 1.15 });
-    } else {
-      target.scrollIntoView?.({ behavior: 'smooth' });
-    }
+    if (lenisRef.current) lenisRef.current.scrollTo(target, { duration: 1.1 });
+    else target.scrollIntoView?.({ behavior: 'smooth' });
   };
-
-  const handleRepoSubmit = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const parsed = parseRepoInput(repoValue);
-    if (!parsed) {
-      setRepoSubmitted(null);
-      setRepoError('Enter a GitHub repository, like github.com/owner/repo.');
-      return;
-    }
-    setRepoError(null);
-    setRepoSubmitted(parsed);
-    const canonicalRepoUrl = `https://github.com/${parsed.owner}/${parsed.repo}`;
-    navigate({
-      to: isAuthenticated ? '/projects/new' : '/login',
-      search: { repo_url: canonicalRepoUrl },
-    });
-  };
-
-  const handleVisualMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
-    setVisualTilt({ x: nx, y: ny });
-  };
-
-  const primaryHref = isAuthenticated ? '/dashboard' : '/login';
-  const primaryLabel = isAuthenticated ? 'Open Dashboard' : 'Deploy Now';
 
   return (
-    <div className="st-page">
-      <div className="st-sheet">
-        {/* Hero */}
-        <section
-          className="st-hero"
-          style={{ backgroundImage: `url(${SKY_TEAR_ASSETS.skyPlaceholder})` }}
-        >
-          <SkyTearCanvas
-            mode="hero"
-            showHand={false}
-            className="st-canvas"
-            onFirstMove={() => setHintHidden(true)}
-          />
-
-          <header className="st-nav">
-            <div className="st-nav-box">
-              <Link to="/" className="st-brand">
-                <ShipyardLogo variant="mark" className="st-brand-mark" />
-                <span className="st-brand-word">Shipyard</span>
-              </Link>
-
+    <div className="rd-page" ref={rootRef}>
+      {/* Nav */}
+      <header className={`rd-nav ${scrolled ? 'is-scrolled' : ''}`}>
+        <div className="rd-nav-inner">
+          <Link to="/" className="rd-brand">
+            <ShipyardLogo variant="mark" className="rd-brand-mark" />
+            <span>Shipyard</span>
+          </Link>
+          <nav className="rd-nav-links" aria-label="Primary navigation">
+            <div
+              className="rd-nav-item"
+              onMouseEnter={() => setOpenMenu(true)}
+              onMouseLeave={() => setOpenMenu(false)}
+            >
               <button
                 type="button"
-                className="st-menu-btn"
-                aria-label="Toggle navigation menu"
-                aria-expanded={menuOpen}
-                onClick={() => setMenuOpen((o) => !o)}
+                className={`rd-nav-link ${openMenu ? 'is-open' : ''}`}
+                aria-expanded={openMenu}
+                onClick={() => setOpenMenu((o) => !o)}
               >
-                <span className="st-menu-line" />
-                <span className="st-menu-line" />
+                Product <ChevronDown size={12} />
               </button>
-
-              {menuOpen ? (
-                <nav className="st-menu-drawer" aria-label="Primary navigation">
-                  <a
-                    href="#architecture"
-                    className="st-menu-item"
-                    onClick={(e) => handleAnchorClick(e, '#architecture')}
-                  >
-                    <span>Platform Architecture</span>
-                    <span>01</span>
-                  </a>
-                  <a
-                    href="#night-cta"
-                    className="st-menu-item"
-                    onClick={(e) => handleAnchorClick(e, '#night-cta')}
-                  >
-                    <span>Production Pipeline</span>
-                    <span>02</span>
-                  </a>
-                  <a
-                    href="https://github.com/aryansharma48/shipyard"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="st-menu-item"
-                    onClick={() => setMenuOpen(false)}
-                  >
-                    <span>GitHub Repository</span>
-                    <span>↗</span>
-                  </a>
-                  <Link
-                    to={primaryHref}
-                    className="st-menu-item"
-                    onClick={() => setMenuOpen(false)}
-                  >
-                    <span>{isAuthenticated ? 'Console Dashboard' : 'Sign In'}</span>
-                    <span>→</span>
-                  </Link>
-                </nav>
-              ) : null}
             </div>
-
-            <div className="st-nav-actions">
-              <Link to={primaryHref} className="st-signin-link">
-                {isAuthenticated ? 'Dashboard' : 'Sign In'}
-              </Link>
-              <Link to={primaryHref} className="st-cta-btn">
-                {primaryLabel}
-              </Link>
-            </div>
-          </header>
-
-          <div className={`st-tear-hint ${hintHidden ? 'is-hidden' : ''}`} aria-hidden="true">
-            Move to tear the sky
-          </div>
-        </section>
-
-        {/* Intro & Logo Strip */}
-        <section className="st-intro">
-          <div className="st-intro-sticky">
-            <div
-              ref={introRef}
-              className={introRevealed ? 'is-revealed' : ''}
+            <a href="#architecture" className="rd-nav-link" onClick={(e) => handleAnchorClick(e, '#architecture')}>
+              Platform
+            </a>
+            <a href="#security" className="rd-nav-link" onClick={(e) => handleAnchorClick(e, '#security')}>
+              Security
+            </a>
+            <a
+              href="https://github.com/aryansharma48/shipyard"
+              target="_blank"
+              rel="noreferrer"
+              className="rd-nav-link"
             >
-              <div className="st-intro-row">
-                <span className="st-fade-line st-fade-line--left" aria-hidden="true" />
-                <div className="st-badge">
-                  <span className="st-badge-text">Powered by Rust, AWS and the love of building</span>
-                </div>
-                <span className="st-fade-line st-fade-line--right" aria-hidden="true" />
-              </div>
-
-              <h1 className="st-serif-display st-intro-headline">
-                <span className="st-line-mask">
-                  <span className="st-line-inner">Deploy From GitHub</span>
-                </span>
-                <span className="st-line-mask">
-                  <span className="st-line-inner">to AWS in Seconds</span>
-                </span>
-              </h1>
-            </div>
-
-            <div className="st-deploy-strip">
-              <form className="st-deploy-form" onSubmit={handleRepoSubmit} noValidate>
-                <label className="sr-only" htmlFor="st-repo-input">
-                  GitHub repository to deploy
-                </label>
-
-                <div className="st-deploy-row">
-                  <div className={repoValue ? 'st-deploy-field has-value' : 'st-deploy-field'}>
-                    <span className="st-deploy-prefix" aria-hidden="true">
-                      github.com/
-                    </span>
-                    <input
-                      id="st-repo-input"
-                      className="st-deploy-input"
-                      type="text"
-                      name="repo"
-                      autoComplete="off"
-                      spellCheck={false}
-                      placeholder="owner/repo"
-                      value={repoValue}
-                      aria-invalid={repoError ? true : undefined}
-                      aria-describedby={repoError ? 'st-repo-error' : undefined}
-                      onChange={(e) => {
-                        setRepoValue(e.target.value);
-                        if (repoError) setRepoError(null);
-                      }}
-                    />
-                  </div>
-
-                  <button type="submit" className="st-deploy-submit">
-                    Deploy Now
-                  </button>
-                </div>
-
-                {repoError ? (
-                  <p className="st-deploy-error" id="st-repo-error" role="alert">
-                    {repoError}
-                  </p>
-                ) : null}
-              </form>
-
-              <div className="st-deploy-result" aria-live="polite">
-                {repoSubmitted ? (
-                  <Link
-                    to={isAuthenticated ? '/projects/new' : '/login'}
-                    search={{
-                      repo_url: `https://github.com/${repoSubmitted.owner}/${repoSubmitted.repo}`,
-                    }}
-                    className="st-deploy-result-link"
-                  >
-                    {isAuthenticated ? 'Continue to New Project' : 'Sign in to deploy'} →
-                  </Link>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="st-marquee" aria-label="Core infrastructure stack">
-              <div className="st-marquee-track">
-                {[0, 1, 2].map((copyIdx) =>
-                  STACK_LOGOS.map((logo) => (
-                    <div
-                      key={`${copyIdx}-${logo.id}`}
-                      className="st-logo-cell"
-                      aria-hidden={copyIdx > 0 ? true : undefined}
-                    >
-                      <StackLogoLockup logo={logo} />
-                    </div>
-                  )),
-                )}
-              </div>
-            </div>
+              Docs
+            </a>
+          </nav>
+          <div className="rd-nav-actions">
+            <a
+              href="https://github.com/aryansharma48/shipyard"
+              target="_blank"
+              rel="noreferrer"
+              className="rd-btn rd-btn--outline rd-hide-sm"
+            >
+              <GitBranch size={13} /> Star on GitHub
+            </a>
+            <Link to={primaryHref} className="rd-btn rd-btn--solid">
+              {isAuthenticated ? 'Dashboard' : 'Sign In'}
+            </Link>
           </div>
-        </section>
-
-        {/* Features (Scroll-Pinned Sticky Track) */}
-        <section
-          id="architecture"
-          ref={featuresTrackRef}
-          className={`st-features-track ${featuresRevealed ? 'is-revealed' : ''}`}
+        </div>
+        <div
+          className={`rd-mega ${openMenu ? 'is-open' : ''}`}
+          onMouseEnter={() => setOpenMenu(true)}
+          onMouseLeave={() => setOpenMenu(false)}
         >
-          <div ref={featuresStickyRef} className="st-features-sticky">
-            <div className="st-features-grid">
-              <div className="st-features-left">
-                <div
-                  className="st-tabbar st-reveal st-reveal--1"
-                  role="tablist"
-                  aria-label="Shipyard capabilities"
-                >
-                  <div
-                    className="st-tab-slab"
-                    style={{ transform: `translateX(${activeTab * 100}%)` }}
-                    aria-hidden="true"
-                  />
-                  {FEATURE_TABS.map((tab, idx) => {
-                    const isActive = idx === activeTab;
+          <div className="rd-mega-grid">
+            {MEGA_MENU.map((col) => (
+              <div key={col.title}>
+                <div className="rd-mega-title">{col.title}</div>
+                {col.links.map(([name, desc]) => (
+                  <a key={name} href="#architecture" className="rd-mega-link" onClick={(e) => handleAnchorClick(e, '#architecture')}>
+                    <strong>{name}</strong>
+                    <span>{desc}</span>
+                  </a>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      </header>
+
+      <main>
+        {/* Hero */}
+        <section className="rd-hero">
+          <div className="rd-grid-bg" aria-hidden="true" />
+          <h1 className="rd-hero-title">
+            <span className="rd-hero-line">Your fastest path to production</span>
+            <span className="rd-hero-line rd-hero-swap">
+              for{' '}
+              <span className="rd-swap-mask">
+                <span key={heroIdx} aria-label={HERO_TARGETS[heroIdx]}>
+                  {Array.from(HERO_TARGETS[heroIdx]).map((ch, i) => (
+                    <span
+                      key={i}
+                      aria-hidden="true"
+                      className="rd-swap-ch"
+                      style={{ ['--i' as string]: i }}
+                    >
+                      {ch === ' ' ? '\u00a0' : ch}
+                    </span>
+                  ))}
+                </span>
+              </span>
+            </span>
+          </h1>
+          <p className="rd-hero-sub">
+            Deploy static sites, backends and full-stack apps from GitHub. Frontends run 24/7 on the edge, backends scale to zero.
+          </p>
+          <div className="rd-hero-cta">
+            <Link to={primaryHref} className="rd-btn rd-btn--solid rd-btn--lg">
+              {primaryLabel} <ArrowRight size={13} />
+            </Link>
+            <a href="#architecture" className="rd-btn rd-btn--outline rd-btn--lg" onClick={(e) => handleAnchorClick(e, '#architecture')}>
+              See how it works
+            </a>
+            <a href="#cta" className="rd-link-muted" onClick={(e) => handleAnchorClick(e, '#cta')}>
+              Talk to us
+            </a>
+          </div>
+
+          <div className="rd-console rd-rv">
+            <div className="rd-console-glow" aria-hidden="true" />
+            <div className="rd-console-body">
+              <div className="rd-console-crumb">
+                <span>Acme</span> <span className="rd-dim">/</span> <span>Production</span>
+              </div>
+              <div className="rd-console-split">
+                <div className="rd-tiles">
+                  {TILES.map((t, i) => {
+                    const Icon = t.icon;
                     return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
-                        className={`st-tab ${isActive ? 'is-active' : ''}`}
-                        onClick={() => handleTabClick(idx)}
-                      >
-                        <span>{tab.label}</span>
-                      </button>
+                      <div key={t.name} className="rd-tile" style={{ animationDelay: `${i * 0.18}s` }}>
+                        <Icon size={13} className="rd-tile-icon" />
+                        <div>
+                          <div className="rd-tile-name">{t.name}</div>
+                          <div className="rd-tile-kind">{t.kind}</div>
+                        </div>
+                        <span className="rd-live" style={{ animationDelay: `${0.8 + i * 0.35}s` }}>
+                          Live
+                        </span>
+                      </div>
                     );
                   })}
                 </div>
-
-              <div className="st-feature-copy-stack st-reveal st-reveal--2">
-                {FEATURE_TABS.map((tab, idx) => {
-                  const isPanelActive = idx === displayTab && !isSwapping;
-                  return (
-                    <div
-                      key={tab.id}
-                      aria-hidden={idx !== displayTab}
-                      className={`st-feature-copy ${isPanelActive ? 'is-active' : ''}`}
-                    >
-                      <h2 className="st-serif-display st-feature-heading">{tab.heading}</h2>
-                      <p className="st-feature-desc">{tab.paragraph}</p>
+                <div className="rd-log" key={heroIdx}>
+                  <div className="rd-log-head">
+                    <span>deploy c38f0a2</span>
+                    <span className="rd-log-status">Live</span>
+                  </div>
+                  {HERO_LOGS[heroIdx].map((line, i) => (
+                    <div key={line} className="rd-log-line" style={{ animationDelay: `${0.3 + i * 0.7}s` }}>
+                      {line}
                     </div>
-                  );
-                })}
-              </div>
-
-              <div className="st-feature-items-stack st-reveal st-reveal--3">
-                {FEATURE_TABS.map((tab, idx) => {
-                  const isPanelActive = idx === displayTab && !isSwapping;
-                  return (
-                    <div
-                      key={tab.id}
-                      aria-hidden={idx !== displayTab}
-                      className={`st-feature-items ${isPanelActive ? 'is-active' : ''}`}
-                    >
-                      {tab.items.map((item) => {
-                        const Icon = item.icon;
-                        return (
-                          <div key={item.label} className="st-feature-item">
-                            <Icon className="st-feature-icon" aria-hidden="true" />
-                            <div className="st-feature-item-title">{item.label}</div>
-                            <div className="st-feature-item-desc">{item.description}</div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-              <div
-                className="st-visual-wrap st-reveal st-reveal--4"
-                onPointerMove={handleVisualMove}
-                onPointerLeave={() => setVisualTilt({ x: 0, y: 0 })}
-              >
-                <img
-                  src={SKY_TEAR_ASSETS.statues}
-                  alt="Classical sandstone statues beneath a cloudy sky"
-                  crossOrigin="anonymous"
-                  className="st-statues-img"
-                  style={{
-                    transform: `translate3d(${(-visualTilt.x * 8).toFixed(2)}px, ${(-visualTilt.y * 8).toFixed(2)}px, 0) scale(1.18)`,
-                  }}
-                />
+                  ))}
+                  <div className="rd-log-bar">
+                    <span />
+                  </div>
+                </div>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Night Band */}
-        <section
-          id="night-cta"
-          ref={nightRef}
-          className={`st-night ${nightRevealed ? 'is-revealed' : ''}`}
-          style={{ backgroundImage: `url(${SKY_TEAR_ASSETS.skyPlaceholder})` }}
-        >
-          <SkyTearCanvas mode="night" className="st-canvas" />
-
-          <div className="st-night-overlay">
-            <h2 className="st-serif-display st-night-headline">
-              <span className="st-line-mask">
-                <span className="st-line-inner">Push Code Into</span>
-              </span>
-              <span className="st-line-mask">
-                <span className="st-line-inner">Production</span>
-              </span>
-            </h2>
-
-            <div className="st-night-bottom">
-              <p className="st-night-desc">
-                Every webhook, container build, and rollback in one control plane, so every deploy stays predictable.
-              </p>
-              <Link to={primaryHref} className="st-night-btn">
-                {primaryLabel}
-              </Link>
-            </div>
-          </div>
-        </section>
-
-        {/* Footer */}
-        <footer className="st-footer">
-          <span>© 2026 Shipyard</span>
-          <div className="st-footer-links">
+        {/* Built on */}
+        <section className="rd-trusted rd-rv">
+          <div className="rd-trusted-head">
+            <span>Powered by Rust, AWS and Cloudflare</span>
             <a href="https://github.com/aryansharma48/shipyard" target="_blank" rel="noreferrer">
-              GitHub
+              View source <ArrowRight size={11} />
             </a>
-            <span aria-hidden="true">·</span>
-            <a href="#architecture" onClick={(e) => handleAnchorClick(e, '#architecture')}>
-              Architecture
-            </a>
-            <span aria-hidden="true">·</span>
-            <Link to={primaryHref}>Console</Link>
           </div>
-        </footer>
-      </div>
+          <div className="rd-trusted-row">
+            {STACK_LOGOS.map((logo) => (
+              <div key={logo.id} className="rd-trusted-logo">
+                <StackLogoLockup logo={logo} />
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Click, click, done */}
+        <section className="rd-section rd-steps">
+          <h2 className="rd-h2 rd-rv">Click, click, done.</h2>
+          <div className="rd-steps-grid">
+            {STEPS.map((s, i) => (
+              <div key={s.title} className="rd-step rd-rv" style={{ transitionDelay: `${i * 110}ms` }}>
+                <span className="rd-step-num">{i + 1}</span>
+                <h3>{s.title}</h3>
+                <p>{s.body}</p>
+                <div className="rd-step-art" aria-hidden="true">
+                  {i === 0 && (
+                    <>
+                      <div className="rd-art-row">+ Import from GitHub</div>
+                      <div className="rd-art-row">Static frontend</div>
+                      <div className="rd-art-row is-hot">Full-stack app</div>
+                      <div className="rd-art-row">Backend service</div>
+                    </>
+                  )}
+                  {i === 1 && (
+                    <>
+                      <div className="rd-art-row">Frontend dir · apps/web</div>
+                      <div className="rd-art-row">Backend dir · apps/api</div>
+                      <div className="rd-art-row">Webhook · push to main</div>
+                      <div className="rd-art-row rd-mono">✓ Signature verified</div>
+                    </>
+                  )}
+                  {i === 2 && (
+                    <>
+                      <div className="rd-art-row"><Check size={11} className="rd-ok" /> Frontend live on R2</div>
+                      <div className="rd-art-row"><Check size={11} className="rd-ok" /> Backend healthy on Fargate</div>
+                      <div className="rd-art-row"><Check size={11} className="rd-ok" /> Edge route updated</div>
+                    </>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Whatever your stack */}
+        <section className="rd-stack rd-rv">
+          <div className="rd-stack-copy">
+            <h2 className="rd-h2 rd-h2--sm">Static, backend or full-stack, it ships the same way</h2>
+            <a href="#architecture" className="rd-btn rd-btn--solid" onClick={(e) => handleAnchorClick(e, '#architecture')}>
+              View platform <ArrowRight size={12} />
+            </a>
+          </div>
+          <div className="rd-stack-rail" aria-hidden="true">
+            <div className="rd-stack-track">
+              {[0, 1].map((c) =>
+                STACK_ICONS.map((Icon, i) => (
+                  <span key={`${c}-${i}`} className="rd-stack-icon">
+                    <Icon size={20} />
+                  </span>
+                )),
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Zero ops showcase */}
+        <section id="architecture" className="rd-section">
+          <h2 className="rd-h2 rd-rv">Frontend, backend and AI workloads with zero ops</h2>
+          <div className="rd-showcase">
+            {SHOWCASE.map((c) => (
+              <article key={c.title} className="rd-card rd-rv">
+                <h3>{c.title}</h3>
+                <p>{c.body}</p>
+                <a href="#architecture" className="rd-card-link" onClick={(e) => handleAnchorClick(e, '#architecture')}>
+                  {c.cta} <ArrowRight size={11} />
+                </a>
+                <div className="rd-card-art" aria-hidden="true">
+                  <ShowcaseArt kind={c.art} />
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        {/* Builders */}
+        <section className="rd-section">
+          <h2 className="rd-h2 rd-h2--grad rd-rv">Everything you need to ship, built in</h2>
+          <p className="rd-lead rd-rv">One control plane for builds, routing, secrets and rollouts.</p>
+          <div className="rd-feat-grid rd-feat-grid--4">
+            {BUILDER_FEATURES.map((f, i) => {
+              const Icon = f.icon;
+              return (
+                <div key={f.title} className="rd-feat rd-rv" style={{ transitionDelay: `${(i % 4) * 80}ms` }}>
+                  <Icon size={16} className="rd-feat-icon" />
+                  <h3>
+                    {f.title}
+                    {f.badge ? <em>{f.badge}</em> : null}
+                  </h3>
+                  <p>{f.body}</p>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Security */}
+        <section id="security" className="rd-section">
+          <h2 className="rd-h2 rd-rv">Secure and resilient by default</h2>
+          <p className="rd-lead rd-rv">Safe deploys without the babysitting.</p>
+          <div className="rd-feat-grid rd-feat-grid--3">
+            {SECURE_FEATURES.map((f, i) => {
+              const Icon = f.icon;
+              return (
+                <div key={f.title} className="rd-feat rd-rv" style={{ transitionDelay: `${(i % 3) * 80}ms` }}>
+                  <Icon size={16} className="rd-feat-icon" />
+                  <h3>{f.title}</h3>
+                  <p>{f.body}</p>
+                </div>
+              );
+            })}
+          </div>
+          <div className="rd-pills rd-rv">
+            <Link to={primaryHref} className="rd-btn rd-btn--solid">
+              Console <ArrowRight size={12} />
+            </Link>
+            <a href="https://github.com/aryansharma48/shipyard" target="_blank" rel="noreferrer" className="rd-btn rd-btn--outline">
+              Source on GitHub
+            </a>
+          </div>
+        </section>
+
+        {/* CTA */}
+        <section id="cta" className="rd-cta">
+          <div className="rd-cta-glow" aria-hidden="true" />
+          <div className="rd-cta-copy rd-rv">
+            <h2 className="rd-h2">Start building with Shipyard</h2>
+            <p>Zero ops, zero surprises.</p>
+            <Link to={primaryHref} className="rd-btn rd-btn--solid rd-btn--lg">
+              Deploy your app for free <ArrowRight size={13} />
+            </Link>
+          </div>
+        </section>
+      </main>
+
+      {/* Footer */}
+      <footer className="st-footer">
+        <span>© 2026 Shipyard</span>
+        <div className="st-footer-links">
+          <a href="https://github.com/aryansharma48/shipyard" target="_blank" rel="noreferrer">
+            GitHub
+          </a>
+          <span aria-hidden="true">·</span>
+          <a href="#architecture" onClick={(e) => handleAnchorClick(e, '#architecture')}>
+            Architecture
+          </a>
+          <span aria-hidden="true">·</span>
+          <Link to={primaryHref}>Console</Link>
+        </div>
+      </footer>
     </div>
   );
 }
